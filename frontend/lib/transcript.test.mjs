@@ -25,6 +25,17 @@ test('routine receipts fold retries into one actionable result card', () => {
   assert.equal(t.items[0].requestId, 'receipt');
 });
 
+test('skill receipts fold retries into one card and ignore malformed events', () => {
+  reset();
+  const data = { request_id: 'sk', action: 'update', skill: { name: 'brief', description: 'Second', warnings: ['x'], before: { description: 'First' } }, undo_note: 'Undo restores.' };
+  const t = run([ev('skill.change.applied', data), ev('skill.change.applied', data), ev('skill.change.applied', { request_id: 'bad' })]);
+  assert.equal(t.items.length, 1);
+  assert.equal(t.items[0].kind, 'skill_change');
+  assert.equal(t.items[0].name, 'brief');
+  assert.equal(t.items[0].previousDescription, 'First');
+  assert.deepEqual(t.items[0].warnings, ['x']);
+});
+
 test('a plain turn reads in order and ends with nothing running', () => {
   reset();
   const t = run([
@@ -374,4 +385,96 @@ test('a retried setup receipt keeps one card and its field-level changes', () =>
   const state = run([ev('team.setup.applied',payload),ev('team.setup.applied',payload)]);
   assert.equal(state.items.length,1);
   assert.deepEqual(state.items[0].rows[0].changes,[{field:'instructions',before:'Old brief',after:'Product Hunt launches'}]);
+});
+
+test('a turn from a named member keeps who sent it; others carry no name', () => {
+  reset();
+  const named = run([ev('turn.started', { prompt_text: 'hi', person: { id: 7, label: 'Sam' } })]);
+  assert.equal(named.items[0].person, 'Sam');
+  const plain = run([ev('turn.started', { prompt_text: 'hi' })]);
+  assert.equal('person' in plain.items[0], false);
+  const blank = run([ev('turn.started', { prompt_text: 'hi', person: { id: 7, label: '  ' } })]);
+  assert.equal('person' in blank.items[0], false);
+});
+
+test('an approval answered by a member keeps who answered it', () => {
+  reset();
+  const asked = ev('approval.requested', { approval_id: 'a1', tool: 'Bash', kind: 'command', summary: 'ls', input: {} });
+  const named = run([asked, ev('approval.resolved', { approval_id: 'a1', status: 'allowed', person: { id: 3, label: 'Sam' } })]);
+  assert.equal(named.items[0].status, 'allowed');
+  assert.equal(named.items[0].resolvedPerson, 'Sam');
+  reset();
+  const plain = run([ev('approval.requested', { approval_id: 'a2', tool: 'Bash', kind: 'command', summary: 'ls', input: {} }),
+    ev('approval.resolved', { approval_id: 'a2', status: 'denied' })]);
+  assert.equal('resolvedPerson' in plain.items[0], false);
+});
+
+test('page.shown adds a page, replaces it in place on a higher rev and keeps ten revisions', () => {
+  reset();
+  const page = (rev, extra = {}) => ev('page.shown', { page_id: 'p1', rev, title: `T${rev}`, html: `<p>${rev}</p>`, uses: ['state'], ...extra });
+  let t = run([ev('turn.started', { prompt_text: 'hi' }), page(1), ev('assistant.message', { text: 'done' })]);
+  assert.deepEqual(kinds(t), ['user', 'page', 'assistant']);
+  assert.equal(t.items[1].height, 360);
+  assert.equal(t.items[1].frameless, false);
+  assert.deepEqual(t.items[1].uses, ['state']);
+  t = run([page(2, { height: 9999, frameless: true })], t);
+  assert.deepEqual(kinds(t), ['user', 'page', 'assistant']);
+  assert.equal(t.items[1].rev, 2);
+  assert.equal(t.items[1].height, 720);
+  assert.equal(t.items[1].frameless, true);
+  assert.equal(t.items[1].key, 'e2');
+  assert.deepEqual(t.items[1].versions.map((v) => v.rev), [1, 2]);
+  t = run([page(2, { title: 'again' }), page(1)], t);
+  assert.equal(t.items[1].title, 'T2');
+  for (let r = 3; r <= 14; r++) t = run([page(r)], t);
+  assert.equal(t.items[1].rev, 14);
+  assert.deepEqual(t.items[1].versions.map((v) => v.rev), [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+  assert.equal(t.items.filter((i) => i.kind === 'page').length, 1);
+});
+
+test('page.shown clamps small heights, separates pages by id and ignores malformed events', () => {
+  reset();
+  const t = run([
+    ev('page.shown', { page_id: 'a', rev: 1, html: 'x', height: 10 }),
+    ev('page.shown', { page_id: 'b', rev: 1, html: 'y' }),
+    ev('page.shown', { rev: 1, html: 'z' }),
+    ev('page.shown', { page_id: 'c', rev: 1 }),
+  ]);
+  assert.equal(t.items.length, 2);
+  assert.equal(t.items[0].height, 80);
+  assert.equal(t.items[0].title, 'Page');
+});
+
+
+test('a check-back is one card that later events with the same id replace where it stands', () => {
+  let t = emptyTranscript();
+  const card = (id, status, extra = {}) => ev('card.check_back', { id, status, due_at: '2026-12-03T09:00:00+00:00', note: 'see the build', detail: null, ...extra }, null);
+  t = applyEvent(t, card('cb_1', 'pending'));
+  t = applyEvent(t, card('cb_2', 'pending', { note: 'other' }));
+  assert.deepEqual(t.items.map((i) => [i.kind, i.id, i.status]), [['check_back', 'cb_1', 'pending'], ['check_back', 'cb_2', 'pending']]);
+  const firstKey = t.items[0].key;
+  t = applyEvent(t, card('cb_1', 'fired'));
+  assert.equal(t.items.length, 2);
+  assert.equal(t.items[0].key, firstKey);
+  assert.equal(t.items[0].status, 'fired');
+  assert.equal(t.items[0].note, 'see the build');
+  t = applyEvent(t, card('cb_2', 'missed', { detail: 'It was more than an hour late, so it did not run.' }));
+  assert.equal(t.items[1].status, 'missed');
+  assert.match(t.items[1].detail, /more than an hour late/);
+  // A card with no id is ignored, never shown half-empty.
+  assert.equal(applyEvent(t, ev('card.check_back', { status: 'pending' }, null)).items.length, 2);
+});
+
+test('an automatic continue is one note that a later event with the same id replaces, and a note with no id is ignored', () => {
+  let t = emptyTranscript();
+  const note = (id, status, extra = {}) => ev('card.auto_continue', { id, status, n: 1, cap: 3, detail: null, ...extra }, null);
+  t = applyEvent(t, note('auto-5', 'continued'));
+  assert.deepEqual(t.items.map((i) => [i.kind, i.id, i.status, i.n, i.cap]), [['auto_continue', 'auto-5', 'continued', 1, 3]]);
+  const key = t.items[0].key;
+  t = applyEvent(t, note('auto-5', 'stopped', { n: 3, detail: 'Stopped continuing by itself after 3 tries. Press Continue to go on.' }));
+  assert.equal(t.items.length, 1);
+  assert.equal(t.items[0].key, key);
+  assert.equal(t.items[0].status, 'stopped');
+  assert.match(t.items[0].detail, /Press Continue/);
+  assert.equal(applyEvent(t, ev('card.auto_continue', { status: 'continued' }, null)).items.length, 1);
 });

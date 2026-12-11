@@ -15,6 +15,13 @@ import { Kbd } from "@/components/ui/Kbd";
 type Command = { id: string; group: string; label: string; hint?: string; keywords?: readonly string[]; icon: ReactNode; run: () => void };
 
 const MAX_RESULTS = 30;
+const OPEN_PALETTE_EVENT = "suparagent:open-command-palette";
+
+export function openCommandPalette(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(OPEN_PALETTE_EVENT));
+  }
+}
 
 // Ctrl/Cmd+K: jump to a conversation, an agent or settings from the keyboard. Mounted once
 // by the chat page so the shortcut works whether the sidebar is inline or in its drawer.
@@ -36,6 +43,11 @@ export function CommandPalette({
   const listRef = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
+    const onOpen = () => {
+      setQuery("");
+      setActive(0);
+      setOpen(true);
+    };
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -45,7 +57,11 @@ export function CommandPalette({
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener(OPEN_PALETTE_EVENT, onOpen);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener(OPEN_PALETTE_EVENT, onOpen);
+    };
   }, []);
 
   const commands = useMemo<Command[]>(() => {

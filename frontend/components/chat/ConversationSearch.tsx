@@ -6,10 +6,12 @@ import Link from "next/link";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, ApiError, type SearchHit } from "@/lib/api";
 import { snippetSegments } from "@/lib/everyday";
+import { chatRouteHref, type Panel } from "@/lib/panel";
+import { useT } from "@/lib/use-i18n";
 
 const MIN_CHARS = 2;
 const WAIT_MS = 250;
-const KIND_LABEL: Record<SearchHit["kind"], string> = { title: "Title", user: "You", assistant: "Agent" };
+const KIND_LABEL: Record<SearchHit["kind"], string> = { title: "search.kindTitle", user: "search.kindYou", assistant: "search.kindAgent" };
 
 function when(iso: string): string {
   const date = new Date(iso);
@@ -20,15 +22,20 @@ function when(iso: string): string {
 // typed, its hits replace the conversation list in the scrollable body.
 export function ConversationSearch({
   agentNames,
+  activePanel = null,
+  onOpenThread,
   onActive,
   onNavigate,
   children,
 }: {
   agentNames?: Map<number, string>;
+  activePanel?: Panel | null;
+  onOpenThread?: (threadId: number) => void;
   onActive?: (active: boolean) => void;
   onNavigate?: () => void;
   children?: ReactNode;
 }) {
+  const t = useT();
   const [query, setQuery] = useState("");
   const [archived, setArchived] = useState(false);
   const [agentId, setAgentId] = useState<number | null>(null);
@@ -64,11 +71,11 @@ export function ConversationSearch({
   return (
     <>
       <div className="px-3 pb-2">
-        <div className="relative flex items-center">
+        <div className="relative flex h-8 items-center rounded-full bg-raised/90 px-3 ring-1 ring-inset ring-ink/[0.08] transition-colors duration-(--dur-fast) focus-within:ring-accent/60">
           <Search
             size={14}
             aria-hidden="true"
-            className="pointer-events-none absolute left-2.5 text-muted"
+            className="pointer-events-none mr-2 shrink-0 text-muted"
           />
           <input
             ref={inputRef}
@@ -81,14 +88,14 @@ export function ConversationSearch({
               setHits(null);
             }}
             onKeyDown={(e) => e.key === "Escape" && setQuery("")}
-            placeholder="Search conversations…"
-            aria-label="Search conversations"
-            className="w-full rounded-field border border-line bg-raised py-1.5 pl-8 pr-3 text-sm placeholder:text-faint transition-colors duration-(--dur-fast) focus:border-accent/60 focus:outline-none"
+            placeholder={t("search.placeholder")}
+            aria-label={t("search.label")}
+            className="min-w-0 flex-1 bg-transparent text-[13px] text-ink placeholder:text-faint focus:outline-none"
           />
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {active ? (
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-3 px-1 pt-1 text-xs text-muted">
@@ -98,16 +105,16 @@ export function ConversationSearch({
                   checked={archived}
                   onChange={(e) => setArchived(e.target.checked)}
                 />
-                <span>Include archived</span>
+                <span>{t("search.includeArchived")}</span>
               </label>
               {agentNames && agentNames.size > 0 && (
                 <Select
                   value={agentId ?? ""}
                   onChange={(e) => setAgentId(e.target.value === "" ? null : Number(e.target.value))}
-                  aria-label="Only conversations with this agent"
+                  aria-label={t("search.onlyAgent")}
                   className="max-w-36 truncate rounded border border-line bg-raised px-1 py-0.5"
                 >
-                  <option value="">Any agent</option>
+                  <option value="">{t("search.anyAgent")}</option>
                   {[...agentNames.entries()].map(([id, name]) => (
                     <option key={id} value={id}>
                       {name}
@@ -117,30 +124,35 @@ export function ConversationSearch({
               )}
             </div>
 
-            <ul aria-label="Search results" className="space-y-1">
-              {hits === null && <li className="px-2 py-2 text-xs text-muted">Searching…</li>}
+            <ul aria-label={t("search.results")} className="space-y-1">
+              {hits === null && <li className="px-2 py-2 text-xs text-muted">{t("search.searching")}</li>}
               {error && <li className="px-2 py-2 text-xs text-danger">{error}</li>}
               {hits?.length === 0 && !error && (
                 <li className="px-2 py-2 text-xs text-muted">
-                  No conversation mentions “{q}”
-                  {archived ? "" : ". Archived ones are not searched unless you include them."}
+                  {t("search.noResultsWithQuery", { query: q })}{archived ? "" : t("search.archivedHint")}
                 </li>
               )}
               {hits?.map((hit, index) => (
                 <li key={`${hit.thread_id}-${hit.seq ?? "t"}-${index}`}>
                   <Link
-                    href={`/chat?thread=${hit.thread_id}`}
-                    onClick={onNavigate}
+                    href={chatRouteHref(`thread=${hit.thread_id}`, activePanel)}
+                    onClick={(event) => {
+                      if (onOpenThread && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                        event.preventDefault();
+                        onOpenThread(hit.thread_id);
+                      }
+                      onNavigate?.();
+                    }}
                     className="block rounded-field px-2.5 py-1.5 transition-colors duration-(--dur-fast) hover:bg-hover/60"
                   >
                     <span className="flex items-baseline gap-2 text-xs text-muted">
                       <span className="min-w-0 flex-1 truncate font-medium text-ink">
-                        {hit.thread_title || `Conversation ${hit.thread_id}`}
+                        {hit.thread_title || t("search.conversation", { id: hit.thread_id })}
                       </span>
                       <span className="shrink-0">{when(hit.at)}</span>
                     </span>
                     <span className="mt-0.5 line-clamp-3 break-words text-xs text-muted">
-                      <span className="mr-1 text-faint">{KIND_LABEL[hit.kind]}:</span>
+                      <span className="mr-1 text-faint">{t(KIND_LABEL[hit.kind])}:</span>
                       {snippetSegments(hit.snippet, hit.highlights).map((part, i) =>
                         part.mark ? (
                           <mark key={i} className="rounded-sm bg-warning/30 px-0.5 text-ink">
@@ -155,7 +167,7 @@ export function ConversationSearch({
                       <span className="mt-0.5 block text-[11px] text-faint">
                         {[
                           hit.agent_id != null ? agentNames?.get(hit.agent_id) : null,
-                          hit.archived ? "archived" : null,
+                          hit.archived ? t("search.archived") : null,
                         ]
                           .filter(Boolean)
                           .join(" · ")}

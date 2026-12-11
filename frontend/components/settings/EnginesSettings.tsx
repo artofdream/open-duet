@@ -16,14 +16,16 @@ import { SavedConfirmation, useSavedConfirmation } from "./SavedConfirmation";
 
 declare global {
   interface Window {
-    openDots?: {
+    suparagent?: {
       desktopPermissions?(action: "status" | "accessibility" | "screen_recording"): Promise<{ supported: boolean; accessibility: boolean; screen_recording: boolean }>;
       choosePath(kind: "file" | "folder"): Promise<string | null>;
       openEngineSignIn?(url: string): Promise<void>;
       openGoogleSignIn(url: string): Promise<void>;
       openComposioLink(url: string): Promise<void>;
       nativeControl(request: import("@/components/chat/NativeComputer").NativeRequest): Promise<import("@/components/chat/NativeComputer").NativeStatus | { held: boolean }>;
+      screenFrame?(): Promise<string | null>;
       updates?: import("@/components/AppUpdates").UpdatesBridge;
+      environments?: import("@/components/settings/ConnectedWorkspacesSettings").EnvironmentsBridge;
       copyText?(text: string): Promise<boolean>;
     };
   }
@@ -32,8 +34,10 @@ declare global {
 const fields: Record<string, { label: string; help: string; type: "file" | "folder" | "checkbox" | "number"; min?: number; max?: number }> = {
   LOCAL_CLAUDE_CLI_PATH: { label: "Claude executable", help: "Leave empty for automatic detection from PATH. A selected executable runs as your account. Windows npm claude.cmd shims are supported.", type: "file" },
   LOCAL_WORKSPACE_ROOT: { label: "Workspace root", help: "New conversations use a workspace subfolder here. Existing conversations keep their original folder. Leave empty for the app default.", type: "folder" },
+  LOCAL_TASK_WORKSPACE_ISOLATION: { label: "Isolate per-thread folders", help: "Give each new non-project thread its own task-workspaces folder so parallel threads never share files.", type: "checkbox" },
   LOCAL_TOOLS_ENABLED: { label: "Allow local tools", help: "Allows file reads, file changes and commands on this computer. Calls Claude asks about still require Allow or Deny; your existing Claude permission rules also apply. When off, Claude can only chat.", type: "checkbox" },
-  LOCAL_TASK_TIMEOUT_SECONDS: { label: "Answer timeout (seconds)", help: "Waiting for approval pauses this timer.", type: "number", min: 30, max: 3600 },
+  EXPERIMENTAL_ENGINES: { label: "Show experimental engines", help: "These engines are new and may not work with every setup.", type: "checkbox" },
+  LOCAL_TASK_TIMEOUT_SECONDS: { label: "Answer timeout (seconds)", help: "0 disables the hard time limit. Silent turns are still stopped by the inactivity watchdog. Waiting for approval pauses this timer.", type: "number", min: 0, max: 3600 },
   LOCAL_APPROVAL_TIMEOUT_SECONDS: { label: "Approval timeout (seconds)", help: "New approvals use this limit. Questions already waiting keep their deadline. Unanswered questions are denied.", type: "number", min: 30, max: 3600 },
   LOCAL_MAX_OUTPUT_BYTES: { label: "Answer output limit (bytes)", help: "Bounds the answer text retained from each run.", type: "number", min: 1024, max: 16000000 },
 };
@@ -42,6 +46,7 @@ const settingAnchors: Record<string, string> = {
   LOCAL_CLAUDE_CLI_PATH: "setting-engine-claude-executable",
   LOCAL_WORKSPACE_ROOT: "setting-engine-workspace-root",
   LOCAL_TOOLS_ENABLED: "setting-engine-local-tools",
+  EXPERIMENTAL_ENGINES: "setting-engine-experimental",
   LOCAL_TASK_TIMEOUT_SECONDS: "setting-engine-answer-timeout",
   LOCAL_APPROVAL_TIMEOUT_SECONDS: "setting-engine-approval-timeout",
   LOCAL_MAX_OUTPUT_BYTES: "setting-engine-output-limit",
@@ -62,6 +67,7 @@ export function EnginesSettings() {
   const [checking, setChecking] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [headless, setHeadless] = useState(false);
+  const [listKey, setListKey] = useState(0);
   const settingUp = false;
 
   useEffect(() => {
@@ -75,7 +81,7 @@ export function EnginesSettings() {
     }).catch((err: unknown) => {
       if (cancelled) return;
       if (err instanceof ApiError && err.status === 404) { setHeadless(true); setError(null); }
-      else setError(isLaunchTokenMissing(err) ? "Open Settings inside the Open Duet app window." : err instanceof ApiError ? err.message : "Could not reach the backend. Check that the app is running.");
+      else setError(isLaunchTokenMissing(err) ? "Open Settings inside the Suparagent app window." : err instanceof ApiError ? err.message : "Could not reach the backend. Check that the app is running.");
     });
     return () => { cancelled = true; };
   }, [loadTick]);
@@ -106,7 +112,8 @@ export function EnginesSettings() {
       const saved = await api.saveDesktopSetting(row.key, value, row.version);
       updateSavedRow(row, saved);
       confirmation.showSaved(row.key);
-      toast(`${fields[row.key].label} saved. Applies to ${applies(saved).toLowerCase()}.`);
+      toast(row.applies === "immediate" ? `${fields[row.key].label} saved. Applies now.` : `${fields[row.key].label} saved. Applies to ${applies(saved).toLowerCase()}.`);
+      if (row.key === "EXPERIMENTAL_ENGINES") setListKey((n) => n + 1);
     } catch (err) {
       setDrafts((previous) => ({ ...previous, [row.key]: row.value }));
       setRowErrors((previous) => ({ ...previous, [row.key]: err instanceof ApiError ? err.message : "Could not save this change." }));
@@ -116,8 +123,8 @@ export function EnginesSettings() {
   const browse = async (row: ApplicationSetting) => {
     setBusy(row.key); setError(null);
     try {
-      if (!window.openDots) throw new Error("Browse is available inside the desktop app.");
-      const selected = await window.openDots.choosePath(fields[row.key].type === "file" ? "file" : "folder");
+      if (!window.suparagent) throw new Error("Browse is available inside the desktop app.");
+      const selected = await window.suparagent.choosePath(fields[row.key].type === "file" ? "file" : "folder");
       if (selected !== null) {
         setDrafts((previous) => ({ ...previous, [row.key]: selected }));
         setRowErrors((previous) => ({ ...previous, [row.key]: "" }));
@@ -141,6 +148,7 @@ export function EnginesSettings() {
         <span id="setting-engine-claude-executable" />
         <span id="setting-engine-workspace-root" />
         <span id="setting-engine-local-tools" />
+        <span id="setting-engine-experimental" />
         <span id="setting-engine-answer-timeout" />
         <span id="setting-engine-approval-timeout" />
         <span id="setting-engine-output-limit" />
@@ -153,7 +161,7 @@ export function EnginesSettings() {
         <SettingsCard title="Claude Code" className="space-y-5">
           {data.settings.map((row) => {
             const field = fields[row.key];
-            if (!field) return null;
+            if (!field || row.key === "EXPERIMENTAL_ENGINES") return null;
             const value = drafts[row.key];
             const dirty = JSON.stringify(value) !== JSON.stringify(row.value);
             const formId = `local-setting-${row.key}`;
@@ -183,6 +191,14 @@ export function EnginesSettings() {
           {status && <p role="status" className="text-sm">{status}</p>}
           <p className="text-xs text-muted">Checks saved settings. To sign in, use Sign in to Claude under Engines (or run <code>claude auth login</code> in a terminal), then check again.</p>
         </SettingsCard>
+        {data.settings.filter((row) => row.key === "EXPERIMENTAL_ENGINES").map((row) => <div key={row.key} data-setting-id={settingAnchors[row.key]} data-setting-container tabIndex={-1}>
+          <SettingsCard title="Experimental engines" className="space-y-2">
+            <Checkbox id={row.key} label={fields[row.key].label} disabled={busy !== null} checked={drafts[row.key] === true} onChange={(event) => void saveInstant(row, event.target.checked)} />
+            <p className="text-xs text-muted">{fields[row.key].help}</p>
+            <SavedConfirmation visible={confirmation.saved.has(row.key)} />
+            {rowErrors[row.key] && <p role="alert" className="text-xs text-danger">{rowErrors[row.key]}</p>}
+          </SettingsCard>
+        </div>)}
         <div id="setting-engine-storage" data-setting-id="setting-engine-storage" data-setting-container tabIndex={-1}>
           <SettingsCard title="Storage" description="Managed by the desktop app. These locations cannot be changed here."><dl className="space-y-3 text-sm">{Object.entries(data.storage).map(([name, value]) => <div key={name}><dt className="font-medium capitalize">{name.replaceAll("_", " ")}</dt><dd className="mt-1 break-all text-xs text-muted">{value}</dd></div>)}</dl></SettingsCard>
         </div>
@@ -193,7 +209,7 @@ export function EnginesSettings() {
           <span id="setting-engine-api-key" />
           <span id="setting-engine-endpoint" />
         </div>
-        <EngineSettings />
+        <EngineSettings key={listKey} />
       </div>}
     </div>;
 }

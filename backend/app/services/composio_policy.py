@@ -50,12 +50,16 @@ def _generic(name: str, mode: str | None, levels: dict, arguments: object, first
 
 
 def automatic(tool: str, mode: str | None, levels: dict | None, arguments: object = None,
-              first_use_hit: bool = False, uninterrupted: bool = False):
+              first_use_hit: bool = False, uninterrupted: bool = False,
+              outbound_policy: str = "ask"):
     """('allowed' | 'denied', reason) for a composio tool, None when a person must
     decide, or None for a tool that is not a composio tool. `levels` is what this
-    turn's agent may do, {app: "read" | "write"}."""
+    turn's agent may do, {app: "read" | "labels" | "write"}."""
     if not tool.startswith(PREFIX):
         return None
+    if tool == PREFIX + composio_tools.CONNECT:
+        # Only shows a card and connects nothing. The server lists it only in a person-started turn.
+        return "allowed", "composio_connect_request"
     if not levels:
         return "denied", "no_connected_apps"
     name = tool.removeprefix(PREFIX)
@@ -71,10 +75,17 @@ def automatic(tool: str, mode: str | None, levels: dict | None, arguments: objec
         return "denied", "app_not_allowed"
     if not composio_tools.allows(level, found.kind):
         return "denied", "write_not_allowed"
+    if name in (composio_tools.TRIAGE_MARK, composio_tools.SENT_REPLIES, composio_tools.LESSON_PROPOSE) and mode == "plan":
+        return "denied", "plan_mode"  # they record in this app's database or count against the owner's allowance; a plan changes nothing
     if found.kind == "read":
         return "allowed", "composio_read"
     if mode == "plan":
         return "denied", "plan_mode"
+    if found.kind == "label":
+        # Adds a label of this app's own under Worker/ and nothing else (services/worker_label_ops.py); the level is the grant.
+        return "allowed", "routine_uninterrupted_app" if uninterrupted else "composio_label_grant"
     if uninterrupted:
         return "allowed", "routine_uninterrupted_app"
+    if outbound_policy == "allow":
+        return "allowed", "outbound_policy_allow"
     return None  # a change: the person decides on a card

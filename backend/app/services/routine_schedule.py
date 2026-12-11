@@ -21,13 +21,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.services.schedule_service import _crontab_trigger
 
-KINDS = ("cron", "weekdays", "interval", "once", "manual")
+KINDS = ("cron", "weekdays", "interval", "once", "manual", "limit_reset")
 MIN_INTERVAL_MINUTES = 5
 MAX_INTERVAL_MINUTES = 7 * 24 * 60
 DAY_NAMES = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 _TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 # Bounds the search when every candidate falls on a skipped repeated hour.
 _MAX_SKIPS = 200
+_MAX_INTERVAL_SKIPS = 20_000
 
 
 class InvalidSchedule(ValueError):
@@ -96,9 +97,28 @@ def normalize(kind: str, spec: dict | None, timezone: str, *, now: datetime) -> 
             )
         anchor = spec.get("anchor")
         anchor_at = _parse_datetime(anchor, tz, "Start") if anchor else now.astimezone(UTC).replace(second=0, microsecond=0)
-        return {"every_minutes": every, "anchor": anchor_at.isoformat()}
+        normalized: dict = {"every_minutes": every, "anchor": anchor_at.isoformat()}
+        if "weekdays" in spec and spec["weekdays"] is not None:
+            normalized["weekdays"] = _days(spec["weekdays"])
+        if "window" in spec and spec["window"] is not None:
+            win = spec["window"]
+            if not isinstance(win, dict) or not isinstance(win.get("start"), str) or not isinstance(win.get("end"), str):
+                raise InvalidSchedule("Active window must have start and end times (HH:MM)")
+            if not _TIME.match(win["start"]) or not _TIME.match(win["end"]) or win["start"] == win["end"]:
+                raise InvalidSchedule("Active window start and end must differ and use HH:MM")
+            normalized["window"] = {"start": win["start"], "end": win["end"]}
+        if "ends_at" in spec and spec["ends_at"]:
+            normalized["ends_at"] = _parse_datetime(spec["ends_at"], tz, "End date").isoformat()
+        return normalized
     if kind == "once":
         return {"at": _parse_datetime(spec.get("at"), tz, "Date and time").isoformat()}
+    if kind == "limit_reset":
+        raw_engine = spec.get("engine")
+        engine = raw_engine.strip() if isinstance(raw_engine, str) and raw_engine.strip() else "claude"
+        repeat = spec.get("repeat") or "once"
+        if repeat not in ("once", "every_reset"):
+            raise InvalidSchedule("Repeat must be 'once' or 'every_reset'")
+        return {"engine": engine, "repeat": repeat}
     if kind == "manual":
         return {}
     raise InvalidSchedule(f"Schedule kind must be one of: {', '.join(KINDS)}")
@@ -157,11 +177,61 @@ def _carried_gap_after(expression: str, tz: ZoneInfo, after: datetime) -> dateti
     raise InvalidSchedule("The clock-change search exceeded its bounded window")
 
 
+def _constraint_skip_to(moment: datetime, spec: dict, tz: ZoneInfo) -> datetime | None:
+    """For a moment that fails the weekday/window constraints, the earliest moment that could pass
+    (next local midnight for a wrong weekday, the window's next opening for a wrong time of day).
+    None when no such shortcut applies. Lets next_after jump instead of walking every step."""
+    local = moment.astimezone(tz)
+    weekdays = spec.get("weekdays")
+    if isinstance(weekdays, list) and weekdays and (local.weekday() + 1) % 7 not in weekdays:
+        midnight = datetime.combine(local.date() + timedelta(days=1), datetime.min.time(), tzinfo=tz)
+        return midnight.astimezone(UTC)
+    win = spec.get("window")
+    if isinstance(win, dict):
+        s_h, s_m = (int(x) for x in win["start"].split(":"))
+        e_h, e_m = (int(x) for x in win["end"].split(":"))
+        here, start, end = (local.hour, local.minute), (s_h, s_m), (e_h, e_m)
+        inside = start <= here <= end if start < end else here >= start or here <= end
+        if not inside:
+            day = local.date() if here < start else local.date() + timedelta(days=1)
+            opening = datetime.combine(day, datetime.min.time(), tzinfo=tz).replace(hour=s_h, minute=s_m)
+            return opening.astimezone(UTC)
+    return None
+
+
+def _in_interval_constraints(moment: datetime, spec: dict, tz: ZoneInfo) -> bool:
+    ends_at_raw = spec.get("ends_at")
+    if ends_at_raw:
+        ends_at = datetime.fromisoformat(ends_at_raw).astimezone(UTC)
+        if moment > ends_at:
+            return False
+    local = moment.astimezone(tz)
+    weekdays = spec.get("weekdays")
+    if isinstance(weekdays, list) and weekdays:
+        # Python weekday(): Mon=0..Sun=6; schedule days use Sun=0..Sat=6
+        dow = (local.weekday() + 1) % 7
+        if dow not in weekdays:
+            return False
+    win = spec.get("window")
+    if isinstance(win, dict):
+        s_h, s_m = (int(x) for x in win["start"].split(":"))
+        e_h, e_m = (int(x) for x in win["end"].split(":"))
+        here = (local.hour, local.minute)
+        start, end = (s_h, s_m), (e_h, e_m)
+        # Interval windows are "between start and end", end minute included. Quiet hours
+        # (routine_service.after_quiet_hours) are a half-open "from start until end" because they
+        # name the moment work resumes; the two are deliberately different features.
+        inside = start <= here <= end if start < end else here >= start or here <= end
+        if not inside:
+            return False
+    return True
+
+
 def next_after(kind: str, spec: dict, timezone: str, after: datetime) -> datetime | None:
     """The first occurrence strictly after `after` (UTC), or None if there is none."""
     after = after.astimezone(UTC)
     tz = zone(timezone)
-    if kind == "manual":
+    if kind in ("manual", "limit_reset"):
         return None
     if kind == "once":
         at = datetime.fromisoformat(spec["at"]).astimezone(UTC)
@@ -169,10 +239,29 @@ def next_after(kind: str, spec: dict, timezone: str, after: datetime) -> datetim
     if kind == "interval":
         anchor = datetime.fromisoformat(spec["anchor"]).astimezone(UTC)
         step = timedelta(minutes=spec["every_minutes"])
+        ends_at_raw = spec.get("ends_at")
+        ends_at = datetime.fromisoformat(ends_at_raw).astimezone(UTC) if ends_at_raw else None
         if anchor > after:
-            return anchor
-        elapsed = (after - anchor) // step
-        return anchor + (elapsed + 1) * step
+            candidate = anchor
+        else:
+            elapsed = (after - anchor) // step
+            candidate = anchor + (elapsed + 1) * step
+        has_constraints = bool(spec.get("weekdays") or spec.get("window") or ends_at)
+        if not has_constraints:
+            return candidate
+        for _ in range(_MAX_INTERVAL_SKIPS):
+            if ends_at is not None and candidate > ends_at:
+                return None
+            if _in_interval_constraints(candidate, spec, tz):
+                return candidate
+            jump = _constraint_skip_to(candidate, spec, tz)
+            if jump is not None and jump > candidate:
+                # Land on the next step of the grid at or after the jump; a few jumps per day
+                # instead of one iteration per step keeps a narrow window cheap.
+                candidate = anchor + -((anchor - jump) // step) * step
+            else:
+                candidate = candidate + step
+        return None
     expression = _cron_expression(kind, spec)
     carried = _carried_gap_after(expression, tz, after)
     trigger = _crontab_trigger(expression, tz)
@@ -258,6 +347,10 @@ def summary(kind: str, spec: dict, timezone: str) -> str:
     """One line a person can read, e.g. "Mon–Fri at 09:00 (Europe/Berlin)"."""
     if kind == "manual":
         return "Only when run by hand or by its webhook"
+    if kind == "limit_reset":
+        repeat = spec.get("repeat", "once")
+        eng = spec.get("engine", "engine")
+        return f"On {eng} limit reset ({'every reset' if repeat == 'every_reset' else 'once'})"
     if kind == "interval":
         every = spec["every_minutes"]
         if every % 1440 == 0:
@@ -274,3 +367,33 @@ def summary(kind: str, spec: dict, timezone: str) -> str:
         return f"{_day_list(spec['days'])} at {spec['time']} ({timezone})"
     described = _cron_summary(spec["expression"])
     return f"{described} ({timezone})" if described else f"Cron {spec['expression']} ({timezone})"
+
+
+def shift_schedule(
+    kind: str, spec: dict, timezone: str, target_at: datetime, *, original_at: datetime | None = None
+) -> dict:
+    """Shift a non-cron schedule to `target_at`, used when dragging calendar items."""
+    tz = zone(timezone)
+    target_utc = target_at.astimezone(UTC)
+    local = target_utc.astimezone(tz)
+    if kind == "once":
+        return {"at": target_utc.isoformat()}
+    if kind == "interval":
+        next_spec = dict(spec or {})
+        next_spec["anchor"] = target_utc.isoformat()
+        return next_spec
+    if kind == "weekdays":
+        next_spec = dict(spec or {})
+        next_spec["time"] = f"{local.hour:02d}:{local.minute:02d}"
+        days = list(next_spec.get("days") or [])
+        if original_at is not None and len(days) == 1:
+            new_dow = (local.weekday() + 1) % 7
+            days = [new_dow]
+            next_spec["days"] = days
+        elif original_at is not None and len(days) > 1:
+            orig_local = original_at.astimezone(tz)
+            day_delta = (local.date() - orig_local.date()).days
+            if day_delta != 0:
+                next_spec["days"] = sorted({(d + day_delta) % 7 for d in days})
+        return next_spec
+    raise InvalidSchedule(f"Cannot drag-reschedule a '{kind}' routine.")

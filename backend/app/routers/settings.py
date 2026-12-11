@@ -7,7 +7,10 @@ from app.core import app_settings
 from app.db.session import get_db
 from app.desktop import profile
 from app.services import local_claude_runner
+from app.services.engine_registry import sync_experimental_engines
 from app.services.local_access_policy import require_local_access
+from app.services.thread_runtime import ThreadRuntime
+from app.services.thread_runtime import runtime as default_runtime
 
 
 def desktop_only():
@@ -16,6 +19,10 @@ def desktop_only():
 
 
 router = APIRouter(prefix="/settings", tags=["Settings"], dependencies=[Depends(desktop_only), Depends(require_local_access)])
+
+
+def get_runtime() -> ThreadRuntime:
+    return default_runtime
 
 
 class SettingChange(BaseModel):
@@ -39,9 +46,11 @@ async def read_settings():
 
 
 @router.put("/{key}")
-async def change_setting(key: str, change: SettingChange, db: AsyncSession = Depends(get_db)):
+async def change_setting(key: str, change: SettingChange, db: AsyncSession = Depends(get_db), rt: ThreadRuntime = Depends(get_runtime)):
     try:
         result = await app_settings.save(db, key, change.value, change.expected_version)
+        if key == "EXPERIMENTAL_ENGINES":
+            sync_experimental_engines(rt.adapters, {run.engine_id for run in rt._runs.all_values()})
         return app_settings.as_dict(result)
     except KeyError:
         raise HTTPException(404, "Unknown setting.") from None

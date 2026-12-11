@@ -554,3 +554,102 @@ def test_viewers_cap_and_tickets_expire(monkeypatch):
     ticket.until = 0  # lapsed before use
     assert manager.consume(token, -1, who) is None
     assert all(manager.reserve(-1, object()) for _ in range(3)) and manager.reserve(-1, object()) is None
+
+
+def test_reload_translates_to_page_reload():
+    assert tr({"t": "reload"}) == ("Page.reload", {})
+
+
+async def test_navigation_events_and_history_relay():
+    s, cdp, client, _ = session()
+    await s.on_chrome(json.dumps({"method": "Page.frameStartedLoading", "params": {"frameId": "f1"}}))
+    assert client.texts[-1] == {"t": "nav", "url": "", "title": "", "loading": True, "canGoBack": False, "canGoForward": False}
+    await s.on_chrome(json.dumps({"method": "Page.frameNavigated", "params": {"frame": {"id": "f1", "url": "https://example.com/a"}}}))
+    assert client.texts[-1]["url"] == "https://example.com/a"
+    req_id = cdp.sent[-1]["id"]
+    await s.on_chrome(json.dumps({
+        "id": req_id,
+        "result": {
+            "currentIndex": 1,
+            "entries": [
+                {"id": 10, "url": "https://example.com/", "title": "Home"},
+                {"id": 11, "url": "https://example.com/a", "title": "Page A"},
+            ],
+        },
+    }))
+    assert client.texts[-1] == {"t": "nav", "url": "https://example.com/a", "title": "Page A", "loading": True, "canGoBack": True, "canGoForward": False}
+    await s.on_chrome(json.dumps({"method": "Page.loadEventFired", "params": {}}))
+    assert client.texts[-1]["loading"] is False
+    assert await s.on_client('{"t":"history","delta":-1}') is None
+    hist_id = cdp.sent[-1]["id"]
+    await s.on_chrome(json.dumps({
+        "id": hist_id,
+        "result": {
+            "currentIndex": 1,
+            "entries": [
+                {"id": 10, "url": "https://example.com/", "title": "Home"},
+                {"id": 11, "url": "https://example.com/a", "title": "Page A"},
+            ],
+        },
+    }))
+    assert cdp.sent[-1]["method"] == "Page.navigateToHistoryEntry"
+    assert cdp.sent[-1]["params"] == {"entryId": 10}
+
+
+async def test_view_only_refuses_reload_history_and_tab_actions():
+    s, cdp, _, _ = session(view_only=True)
+    for msg in ('{"t":"reload"}', '{"t":"history","delta":-1}', '{"t":"tab","action":"new"}'):
+        assert await s.on_client(msg) == live.VIEW_ONLY_REFUSAL
+    assert cdp.sent == []
+
+
+async def test_subframe_loading_ignored_and_frame_stopped_clears_loading():
+    s, cdp, client, _ = session()
+    await s.enable_extras()
+    ft_id = next(c["id"] for c in cdp.sent if c["method"] == "Page.getFrameTree")
+    await s.on_chrome(json.dumps({"id": ft_id, "result": {"frameTree": {"frame": {"id": "top-1"}}}}))
+
+    # Subframe starting load must not spin the top-level reload indicator
+    await s.on_chrome(json.dumps({"method": "Page.frameStartedLoading", "params": {"frameId": "iframe-9"}}))
+    assert client.texts == []
+
+    # Top frame starts then stops (or navigates within SPA)
+    await s.on_chrome(json.dumps({"method": "Page.frameStartedLoading", "params": {"frameId": "top-1"}}))
+    assert client.texts[-1]["loading"] is True
+    await s.on_chrome(json.dumps({"method": "Page.frameStoppedLoading", "params": {"frameId": "top-1"}}))
+    assert client.texts[-1]["loading"] is False
+
+    # Same-document SPA navigation updates url and clears loading
+    await s.on_chrome(json.dumps({"method": "Page.navigatedWithinDocument", "params": {"frameId": "top-1", "url": "https://example.com/app"}}))
+    assert client.texts[-1]["url"] == "https://example.com/app"
+    assert client.texts[-1]["loading"] is False
+
+
+def test_the_debug_port_prefers_the_agent_browser_over_the_ui_one(tmp_path):
+    from app.computers.local_browser import UI_CDP_FILE
+    (tmp_path / UI_CDP_FILE).write_text(json.dumps({"port": 9444, "pid": os.getpid()}))
+    assert live.debug_port(tmp_path) == 9444
+    (tmp_path / CDP_FILE).write_text(json.dumps({"port": 9333, "pid": os.getpid()}))
+    assert live.debug_port(tmp_path) == 9333
+    (tmp_path / CDP_FILE).write_text(json.dumps({"port": 9333, "pid": 2 ** 22 + 12345}))  # dead: fall back
+    assert live.debug_port(tmp_path) == 9444
+
+
+def test_prune_folder_drops_old_entries_then_the_oldest_over_the_cap(tmp_path):
+    now = 1_000_000.0
+    def make(name, size, age):
+        p = tmp_path / name
+        p.write_bytes(b"x" * size)
+        os.utime(p, (now - age, now - age))
+    make("old", 10, 5000)
+    make("a", 100, 300)
+    make("b", 100, 200)
+    make("c", 100, 100)
+    assert live.prune_folder(tmp_path, max_age=1000, max_bytes=250, now=now) == 2  # "old" by age, "a" by size
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["b", "c"]
+    token = tmp_path / "tok"
+    token.mkdir()
+    (token / "f").write_bytes(b"1")
+    os.utime(token, (now - 9999, now - 9999))
+    assert live.prune_folder(tmp_path, max_age=1000, now=now) == 1 and not token.exists()
+    assert live.prune_folder(tmp_path / "missing", max_age=1) == 0

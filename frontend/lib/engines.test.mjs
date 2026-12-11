@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { engineConfig, engineDraft, engineGroups, firstReadyEngine } from "./engines.ts";
+import { engineConfig, engineDraft, byFirstRunOrder, engineGroups, firstReadyEngine } from "./engines.ts";
 
 const engines = [
   { id: "claude", available: false },
@@ -8,9 +8,9 @@ const engines = [
   { id: "cursor", available: true },
 ];
 
-test("ready engines come first, preserving registry order within groups", () => {
+test("ready engines come first, each group in first-run order (Claude, Codex, Cursor, then the rest)", () => {
   assert.deepEqual(engineGroups(engines).map(g => [g.label, g.engines.map(e => e.id)]), [
-    ["Ready", ["openrouter", "cursor"]], ["Needs setup", ["claude"]],
+    ["Ready", ["cursor", "openrouter"]], ["Needs setup", ["claude"]],
   ]);
   assert.deepEqual(engineGroups([]), []);
 });
@@ -31,4 +31,9 @@ test("generated forms never prefill a secret or submit fields the engine does no
   assert.deepEqual(engineDraft(engine), { api_key: "", model: "vendor/model" });
   assert.deepEqual(engineConfig(engine, { api_key: "", model: " v/m ", base_url: "https://wrong.test" }), { model: "v/m" });
   assert.deepEqual(engineConfig(engine, { api_key: "new-key", model: "" }), { api_key: "new-key" });
+});
+
+test("byFirstRunOrder puts Claude and Codex ahead of Cursor whatever order the server lists them", () => {
+  const ids = byFirstRunOrder([{ id: "cursor" }, { id: "opencode" }, { id: "codex" }, { id: "claude" }]).map((e) => e.id);
+  assert.deepEqual(ids, ["claude", "codex", "cursor", "opencode"]);
 });

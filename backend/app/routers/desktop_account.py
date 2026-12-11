@@ -5,7 +5,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.desktop import account, profile, boat_credentials
+from app.computers.provider import CLOUD_PROVIDERS
+from app.desktop import account, profile, boat_credentials, boxd_credentials
 from app.auth.routes import require_admin
 from app.services.local_access_policy import require_local_access
 from app.db.session import get_db
@@ -31,6 +32,11 @@ class EmailVerify(BaseModel):
     model_config = ConfigDict(extra="forbid")
     email: str = Field(min_length=3, max_length=254)
     code: str = Field(pattern=r"^\d{6}$")
+    adopt_local_data: bool
+
+
+class GoogleSignIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     adopt_local_data: bool
 
 
@@ -61,6 +67,12 @@ def _error(err: account.DesktopAccountError) -> HTTPException:
         "local_reset_failed": "Local data could not be erased. Nothing was unlinked; try again.",
         "account_deleted_local_cleanup_failed": "Your account was deleted, but local data could not be fully erased. Choose Reset this profile to finish.",
         "rate_limited": "Too many attempts. Wait a little and try again.",
+        "google_sign_in_unavailable": "Google sign-in is not available right now. Use an email code instead.",
+        "google_sign_in_timeout": "Google sign-in took too long. Try again.",
+        "google_sign_in_cancelled": "Google sign-in was cancelled.",
+        "google_sign_in_failed": "Google sign-in did not finish. Try again.",
+        "google_signup_closed": "New accounts are not open yet.",
+        "browser_unavailable": "Suparagent could not open your browser. Use an email code instead.",
     }
     return HTTPException(status_code=err.status, detail={"error_code": err.code,
                                                            "message": messages.get(err.code, "Account sign-in failed. Try again.")})
@@ -90,6 +102,20 @@ async def email_verify(data: EmailVerify):
         raise _error(err)
 
 
+@router.post("/google")
+async def google_sign_in(data: GoogleSignIn):
+    """Opens the browser and waits (up to 10 minutes) for the person to finish signing in with Google."""
+    try:
+        return await _manager().google_sign_in(data.adopt_local_data)
+    except account.DesktopAccountError as err:
+        raise _error(err)
+
+
+@router.post("/google/cancel")
+async def google_cancel():
+    return {"cancelled": _manager().google_cancel()}
+
+
 @router.post("/logout")
 async def logout(db: AsyncSession = Depends(get_db)):
     _manager()
@@ -109,7 +135,7 @@ async def _refuse_while_running(db: AsyncSession, action: str) -> None:
 
 
 async def _refuse_while_cloud_computers_exist(db: AsyncSession) -> None:
-    cloud_computer = await db.scalar(select(Computer.id).where(Computer.provider == "boat").limit(1))
+    cloud_computer = await db.scalar(select(Computer.id).where(Computer.provider.in_(CLOUD_PROVIDERS)).limit(1))
     if cloud_computer is not None:
         raise HTTPException(
             409,
@@ -131,7 +157,7 @@ async def reset_profile(data: Confirm, db: AsyncSession = Depends(get_db)):
     manager = _manager()
     _require_confirm(data, "RESET")
     await _refuse_while_running(db, "resetting this profile")
-    async with boat_credentials.configuration_lock:
+    async with boat_credentials.configuration_lock, boxd_credentials.configuration_lock:
         await _refuse_while_cloud_computers_exist(db)
         try:
             return await manager.reset_profile(lambda: wipe_local_data(db))
@@ -145,7 +171,7 @@ async def delete_account(data: Confirm, db: AsyncSession = Depends(get_db)):
     manager = _manager()
     _require_confirm(data, "DELETE")
     await _refuse_while_running(db, "deleting your account")
-    async with boat_credentials.configuration_lock:
+    async with boat_credentials.configuration_lock, boxd_credentials.configuration_lock:
         await _refuse_while_cloud_computers_exist(db)
         try:
             return await manager.delete_account(lambda: wipe_local_data(db))

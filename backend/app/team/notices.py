@@ -257,6 +257,24 @@ class Notices:
             kind = 'routine_failed'
         await self.file(kind=kind, agent_id=agent_id, thread_id=thread_id, detail=error, already_notified=routine, replay=replay)
 
+    async def routine_run_ended(self, agent_id, thread_id, routine_name, detail, kind='routine_failed'):
+        """A routine run ended badly without a turn failing (it never started, was cut off
+        before a turn was recorded, or hit its run limit). The person already has their own
+        feed entry, so this only reaches the lead. A run that never made a thread gets one
+        so the report has a subject."""
+        try:
+            async with self.rt.session() as db:
+                route = await self._route(db, await db.get(Agent, agent_id))
+                thread = await db.get(Thread, thread_id) if thread_id else None
+            if route is None:
+                return None
+            if thread is None or thread.agent_id != agent_id:
+                thread_id = (await self.rt.create_thread(agent_id=agent_id, title=fold(routine_name, 100) or 'Routine run')).id
+            return await self.file(kind=kind, agent_id=agent_id, thread_id=thread_id, detail=detail, already_notified=True)
+        except Exception:  # noqa: BLE001
+            logger.exception('could not file a routine notice', agent_id=agent_id)
+            return None
+
     async def tick(self):
         """Pending reports for a lead that is free now, and (escalations on) approvals
         that have waited for the person too long."""

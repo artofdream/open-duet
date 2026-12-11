@@ -104,6 +104,7 @@ ROUTES = [
     ("PATCH", "/api/v1/threads/1", {"title": "renamed"}),
     ("DELETE", "/api/v1/threads/1", None),
     ("POST", "/api/v1/threads/1/stop", None),
+    ("POST", "/api/v1/threads/1/branch", {"turn_id": 1, "prompt_text": "hi"}),
 ]
 
 
@@ -228,6 +229,58 @@ async def test_a_second_message_continues_the_same_session(api, cli):
         await wait_for_terminals(api, thread["id"], 1 if prompt == "first" else 2)
     assert [mode for mode, _ in cli.launches()] == ["new", "resume"]
     assert len({sid for _, sid in cli.launches()}) == 1
+
+
+async def test_a_past_message_can_be_edited_into_a_branch(api, cli):
+    thread = await create(api)
+    cli.script({"type": "chat", "text": "one"}, {"type": "chat", "text": "two"}, {"type": "chat", "text": "three"})
+    for n, prompt in enumerate(("first", "second"), start=1):
+        assert (await api.post(f"/api/v1/threads/{thread['id']}/turns", json={"prompt_text": prompt})).status_code == 202
+        await wait_for_terminals(api, thread["id"], n)
+    detail = (await api.get(f"/api/v1/threads/{thread['id']}")).json()
+    second = detail["turns"][1]["id"]
+
+    branched = await api.post(
+        f"/api/v1/threads/{thread['id']}/branch", json={"turn_id": second, "prompt_text": "second, reworded"}
+    )
+    assert branched.status_code == 201, branched.text
+    branch = branched.json()
+    assert branch["id"] != thread["id"] and branch["branched_from_thread_id"] == thread["id"]
+    await wait_for_terminals(api, branch["id"], 2)
+    prompts = [t["prompt_text"] for t in (await api.get(f"/api/v1/threads/{branch['id']}")).json()["turns"]]
+    assert prompts == ["first", "second, reworded"]
+    # The original is untouched.
+    original = (await api.get(f"/api/v1/threads/{thread['id']}")).json()
+    assert [t["prompt_text"] for t in original["turns"]] == ["first", "second"]
+    assert original["branched_from_thread_id"] is None
+
+    missing = await api.post(f"/api/v1/threads/{thread['id']}/branch", json={"turn_id": 10**9, "prompt_text": "x"})
+    assert missing.status_code == 404
+
+
+async def test_branch_inclusive_without_prompt_creates_ready_side_branch(api, cli):
+    thread = await create(api)
+    cli.script({"type": "chat", "text": "one"}, {"type": "chat", "text": "two"}, {"type": "chat", "text": "three"})
+    for n, prompt in enumerate(("first", "second"), start=1):
+        assert (await api.post(f"/api/v1/threads/{thread['id']}/turns", json={"prompt_text": prompt})).status_code == 202
+        await wait_for_terminals(api, thread["id"], n)
+    second = (await api.get(f"/api/v1/threads/{thread['id']}")).json()["turns"][1]["id"]
+
+    branched = await api.post(
+        f"/api/v1/threads/{thread['id']}/branch",
+        json={"turn_id": second, "inclusive": True},
+    )
+    assert branched.status_code == 201, branched.text
+    branch = branched.json()
+    assert branch["branched_from_thread_id"] == thread["id"]
+    detail = (await api.get(f"/api/v1/threads/{branch['id']}")).json()
+    assert [t["prompt_text"] for t in detail["turns"]] == ["first", "second"]
+
+    sent = await api.post(f"/api/v1/threads/{branch['id']}/turns", json={"prompt_text": "branch follow-up"})
+    assert sent.status_code == 202
+    await wait_for_terminals(api, branch["id"], 3)
+    prompts = [t["prompt_text"] for t in (await api.get(f"/api/v1/threads/{branch['id']}")).json()["turns"]]
+    assert prompts == ["first", "second", "branch follow-up"]
 
 
 async def test_a_blank_or_oversized_message_is_a_422_and_starts_nothing(api, sessions):
@@ -500,6 +553,21 @@ async def test_rename_sets_the_title_and_trims_it(api):
     assert (await api.get(f"/api/v1/threads/{thread['id']}")).json()["title"] == "A better name"
 
 
+async def test_reasoning_effort_can_be_changed_and_cleared(api):
+    thread = await create(api, model="sonnet", effort="medium")
+
+    changed = await api.patch(f"/api/v1/threads/{thread['id']}", json={"effort": "high"})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["model"] == "sonnet" and changed.json()["effort"] == "high"
+
+    cleared = await api.patch(
+        f"/api/v1/threads/{thread['id']}", json={"model": "sonnet", "effort": None}
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["effort"] is None
+    assert (await api.get(f"/api/v1/threads/{thread['id']}")).json()["effort"] is None
+
+
 @pytest.mark.parametrize("body", [{}, {"title": "   "}, {"title": ""}, {"title": "x" * 201}, {"archived": "maybe"}])
 async def test_a_bad_update_is_a_422_and_changes_nothing(api, body):
     thread = await create(api, title="keep me")
@@ -652,3 +720,46 @@ async def test_delete_removes_only_this_apps_records_and_touches_no_files_or_oth
     await wait_for_terminals(api, keep["id"], 2)
     second = (await api.get(f"/api/v1/threads/{keep['id']}")).json()["turns"][1]
     assert second["status"] == "succeeded", (second["error_code"], second["error"])
+
+
+async def test_thread_pin_folder_close_snooze_and_bulk_delete(api, cli, sessions, owner):
+    from app.services import agent_store
+
+    async with sessions() as db:
+        agent = await agent_store.create_agent(
+            db,
+            owner_id=owner,
+            name="Organizer",
+            folders=[{"id": "work", "name": "Work", "emoji": "💼"}],
+        )
+    agent_id = agent.id
+
+    t1 = (await api.post("/api/v1/threads", json={"agent_id": agent_id, "title": "First", "pinned": True, "folder_id": "work"})).json()
+    assert t1["pinned"] is True and t1["folder_id"] == "work"
+
+    bad_folder = await api.patch(f"/api/v1/threads/{t1['id']}", json={"folder_id": "missing"})
+    assert bad_folder.status_code == 422 and code_of(bad_folder) == "unknown_folder"
+
+    snooze_res = await api.patch(f"/api/v1/threads/{t1['id']}", json={"closed": True, "snoozed_until": "2030-01-01T00:00:00Z"})
+    assert snooze_res.status_code == 200
+    assert snooze_res.json()["closed_at"] is not None and snooze_res.json()["snoozed_until"] is not None
+
+    cli.script({"type": "chat", "text": "resumed"})
+    await api.post(f"/api/v1/threads/{t1['id']}/turns", json={"prompt_text": "wake up"})
+    await wait_for_terminals(api, t1["id"])
+    woke = (await api.get(f"/api/v1/threads/{t1['id']}")).json()
+    assert woke["closed_at"] is None and woke["snoozed_until"] is None
+
+    t2 = (await api.post("/api/v1/threads", json={"agent_id": agent_id, "title": "Closed unpinned"})).json()
+    await api.patch(f"/api/v1/threads/{t2['id']}", json={"closed": True})
+    t3 = (await api.post("/api/v1/threads", json={"agent_id": agent_id, "title": "Open one"})).json()
+
+    bulk_closed = await api.post("/api/v1/threads/bulk-delete", json={"thread_ids": [t1["id"], t2["id"], t3["id"], 999999], "scope": "closed"})
+    assert bulk_closed.status_code == 200
+    assert bulk_closed.json()["deleted_ids"] == [t2["id"]]
+    assert set(bulk_closed.json()["not_closed_ids"]) == {t1["id"], t3["id"]}
+    assert bulk_closed.json()["missing_ids"] == [999999]
+
+    bulk_all = await api.post("/api/v1/threads/bulk-delete", json={"thread_ids": [t1["id"], t3["id"]], "scope": "all"})
+    assert bulk_all.status_code == 200
+    assert set(bulk_all.json()["deleted_ids"]) == {t1["id"], t3["id"]}

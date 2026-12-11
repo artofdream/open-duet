@@ -4,8 +4,80 @@
 export type FrameSize = { w: number; h: number };
 export type Rect = { left: number; top: number; width: number; height: number };
 export type KeyEventLike = { key: string; shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean };
+export type BrowserTab = { id: string; title: string; url: string; active: boolean };
+export type BrowserNavState = {
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+};
+
+export const EMPTY_NAV_STATE: BrowserNavState = {
+  url: "",
+  title: "",
+  loading: false,
+  canGoBack: false,
+  canGoForward: false,
+};
 
 export const NAMED_KEYS = ["Enter", "Backspace", "Tab", "Escape", "Delete", "Home", "End", "PageUp", "PageDown", "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"];
+
+export type ViewportPreset = "fullHd" | "desktop" | "tablet" | "phone";
+export type ViewportSetting =
+  | { mode: "fill" }
+  | { mode: "preset"; preset: ViewportPreset };
+
+export type DialogState = {
+  dialogType: string;
+  message: string;
+  defaultPrompt: string;
+};
+
+export type FileChooserState = {
+  mode: string;
+  backendNodeId: number;
+};
+
+export type DownloadItem = {
+  id: number;
+  guid: string;
+  fileName: string;
+};
+
+export const ZOOM_LEVELS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5] as const;
+
+export function nextZoom(current: number, direction: 1 | -1): number {
+  if (direction > 0) return ZOOM_LEVELS.find((level) => level > current + 0.001) ?? ZOOM_LEVELS.at(-1)!;
+  return [...ZOOM_LEVELS].reverse().find((level) => level < current - 0.001) ?? ZOOM_LEVELS[0];
+}
+
+export function letterbox(box: { width: number; height: number }, canvas: { width: number; height: number }) {
+  const fit = Math.min(box.width / Math.max(1, canvas.width), box.height / Math.max(1, canvas.height));
+  const width = canvas.width * fit;
+  const height = canvas.height * fit;
+  return { width, height, left: (box.width - width) / 2, top: (box.height - height) / 2 };
+}
+
+export function mapToPage(
+  rect: Rect,
+  size: FrameSize,
+  clientX: number,
+  clientY: number,
+  clamp = false,
+): { x: number; y: number } | null {
+  if (rect.width <= 0 || rect.height <= 0 || size.w <= 0 || size.h <= 0) return null;
+  const shown = letterbox({ width: rect.width, height: rect.height }, { width: size.w, height: size.h });
+  if (shown.width <= 0 || shown.height <= 0) return null;
+  const x = ((clientX - rect.left - shown.left) * size.w) / shown.width;
+  const y = ((clientY - rect.top - shown.top) * size.h) / shown.height;
+  const inside = x >= 0 && y >= 0 && x <= size.w && y <= size.h;
+  if (!inside && !clamp) return null;
+  return {
+    x: Math.round(Math.min(Math.max(x, 0), size.w) * 10) / 10,
+    y: Math.round(Math.min(Math.max(y, 0), size.h) * 10) / 10,
+  };
+}
 
 export function framePoint(rect: Rect, size: FrameSize, clientX: number, clientY: number): { x: number; y: number } | null {
   if (rect.width <= 0 || rect.height <= 0 || size.w <= 0 || size.h <= 0) return null;
@@ -47,16 +119,121 @@ export function textMessage(text: string) {
 export function navMessage(address: string) {
   const trimmed = address.trim();
   if (!trimmed) return null;
-  const url = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const url = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   return { t: "nav", url };
 }
 
-// The first message of a frame stream names its size; every binary message is one JPEG frame.
-export function parseServerText(raw: string): { kind: "size"; size: FrameSize } | { kind: "refused"; text: string } | null {
+export function reloadMessage() {
+  return { t: "reload" as const };
+}
+
+export function historyMessage(delta: -1 | 1) {
+  return { t: "history" as const, delta };
+}
+
+export function tabActionMessage(action: "activate" | "new" | "close", id?: string, url?: string) {
+  return {
+    t: "tab" as const,
+    action,
+    ...(id ? { id } : {}),
+    ...(url ? { url } : {}),
+  };
+}
+
+export function formatAddressDisplay(url: string): string {
+  if (!url || url === "about:blank") return "";
+  return url.replace(/^https:\/\//i, "").replace(/\/$/, "");
+}
+
+export function tabLabel(tab: Pick<BrowserTab, "title" | "url">): string {
+  const title = tab.title.trim();
+  if (title && title !== "about:blank") return title;
+  if (!tab.url || tab.url === "about:blank") return "New tab";
+  try {
+    return new URL(tab.url).hostname || tab.url;
+  } catch {
+    return tab.url;
+  }
+}
+
+export type ServerTextMessage =
+  | { kind: "size"; size: FrameSize }
+  | { kind: "refused"; text: string }
+  | { kind: "nav"; nav: BrowserNavState }
+  | { kind: "tabs"; tabs: BrowserTab[] }
+  | { kind: "viewport"; setting: ViewportSetting; zoom: number }
+  | { kind: "dialog"; dialog: DialogState }
+  | { kind: "dialogClosed" }
+  | { kind: "fileChooser"; fileChooser: FileChooserState }
+  | { kind: "download"; guid: string; fileName: string };
+
+// Server-to-client control messages sent as JSON text alongside binary JPEG frames.
+export function parseServerText(raw: string): ServerTextMessage | null {
   try {
     const message = JSON.parse(raw);
-    if (message?.t === "size" && Number.isFinite(message.w) && Number.isFinite(message.h) && message.w > 0 && message.h > 0) return { kind: "size", size: { w: message.w, h: message.h } };
-    if (message?.t === "refused" && typeof message.text === "string") return { kind: "refused", text: message.text };
+    if (message?.t === "size" && Number.isFinite(message.w) && Number.isFinite(message.h) && message.w > 0 && message.h > 0) {
+      return { kind: "size", size: { w: message.w, h: message.h } };
+    }
+    if (message?.t === "refused" && typeof message.text === "string") {
+      return { kind: "refused", text: message.text };
+    }
+    if (message?.t === "nav" && typeof message.url === "string") {
+      return {
+        kind: "nav",
+        nav: {
+          url: message.url,
+          title: typeof message.title === "string" ? message.title : "",
+          loading: message.loading === true,
+          canGoBack: message.canGoBack === true,
+          canGoForward: message.canGoForward === true,
+        },
+      };
+    }
+    if (message?.t === "tabs" && Array.isArray(message.tabs)) {
+      const tabs: BrowserTab[] = [];
+      for (const item of message.tabs) {
+        if (!item || typeof item.id !== "string" || !item.id) continue;
+        tabs.push({
+          id: item.id,
+          title: typeof item.title === "string" ? item.title : "",
+          url: typeof item.url === "string" ? item.url : "",
+          active: item.active === true,
+        });
+      }
+      return { kind: "tabs", tabs };
+    }
+    if (message?.t === "viewport" && message.setting && typeof message.zoom === "number") {
+      const s = message.setting;
+      const setting: ViewportSetting = s.mode === "preset" && typeof s.preset === "string"
+        ? { mode: "preset", preset: s.preset as ViewportPreset }
+        : { mode: "fill" };
+      return { kind: "viewport", setting, zoom: message.zoom };
+    }
+    if (message?.t === "dialog" && typeof message.message === "string") {
+      return {
+        kind: "dialog",
+        dialog: {
+          dialogType: typeof message.dialogType === "string" ? message.dialogType : "alert",
+          message: message.message,
+          defaultPrompt: typeof message.defaultPrompt === "string" ? message.defaultPrompt : "",
+        },
+      };
+    }
+    if (message?.t === "dialogClosed") {
+      return { kind: "dialogClosed" };
+    }
+    if (message?.t === "fileChooser" && typeof message.backendNodeId === "number") {
+      return {
+        kind: "fileChooser",
+        fileChooser: {
+          mode: typeof message.mode === "string" ? message.mode : "selectSingle",
+          backendNodeId: message.backendNodeId,
+        },
+      };
+    }
+    if (message?.t === "download" && typeof message.guid === "string" && typeof message.fileName === "string") {
+      return { kind: "download", guid: message.guid, fileName: message.fileName };
+    }
   } catch {
     // not a message the view understands
   }
@@ -100,3 +277,13 @@ export function viewNote(state: ViewState): string {
 export function canDrive(state: ViewState): boolean {
   return state === "driving";
 }
+
+// Watching costs the server a stream and the browser a decode per frame, so it only runs while someone can see it:
+// the panel is on screen and the page is in the foreground. A held control session never pauses, because closing it
+// would drop the lease.
+export function shouldStream(panelShown: boolean, pageVisible: boolean, state: ViewState): boolean {
+  if (state === "driving" || state === "taking") return true;
+  return panelShown && pageVisible;
+}
+
+export const PAUSED_NOTE = "Paused while this view is hidden. It resumes when you come back.";

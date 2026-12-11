@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 import httpx
 
-from app.computers import docker_cli, screen
+from app.computers import background_jobs, docker_cli, screen
 from app.computers.docker_cli import Spec
 from app.computers.provider import ComputerError, Health, McpLaunch, Status
 from app.core.config import settings
@@ -32,7 +32,7 @@ _READY_STATES = {"ready", "idle", "running"}
 _STOPPED_STATES = {"archived"}
 _MAX_OUTPUT = 2_000_000
 _MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
-_SCREENSHOT_PATH = "/tmp/open-dots-screen.png"
+_SCREENSHOT_PATH = "/tmp/suparagent-screen.png"
 
 
 class BoatProvider:
@@ -164,14 +164,14 @@ class BoatProvider:
                 setup += "\nif ! command -v xdotool >/dev/null 2>&1 || ! command -v scrot >/dev/null 2>&1; then sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xdotool scrot; fi"
             # Idle stopping is managed by the local lifecycle service. Provider
             # TTLs may delete the sandbox, so they must not mirror idle_minutes.
-            idem = str(uuid.uuid5(uuid.NAMESPACE_URL, f"open-dots:{spec.instance}:{spec.computer_id}:{spec.provider_generation}"))
+            idem = str(uuid.uuid5(uuid.NAMESPACE_URL, f"suparagent:{spec.instance}:{spec.computer_id}:{spec.provider_generation}"))
             data = self._request(
                 "POST",
                 "/sandboxes",
                 body={
                     "type": "default",
                     "name": spec.name[:120],
-                    "labels": {"open-dots/instance": spec.instance, "open-dots/computer": str(spec.computer_id)},
+                    "labels": {"suparagent/instance": spec.instance, "suparagent/computer": str(spec.computer_id)},
                     "noEnv": True,
                     "visibility": "private",
                     "monitoring": False,
@@ -367,6 +367,8 @@ class BoatProvider:
         path_id = quote(sandbox_id, safe="")
         if name == "exec":
             return self._exec(path_id, arguments)
+        if name == "exec_status":
+            return self._exec_status(path_id, arguments)
         if name == "read_file":
             return self._read_file(path_id, arguments)
         if name == "write_file":
@@ -433,8 +435,21 @@ class BoatProvider:
         command = args.get("command")
         if not isinstance(command, str) or not command.strip() or len(command) > docker_cli.MAX_COMMAND_CHARS:
             raise ComputerError("The command is empty or too long.", "invalid_computer_tool")
-        seconds = docker_cli.exec_seconds(args.get("timeout_seconds"))
         cwd = _boat_cwd(args.get("cwd"))
+        if args.get("background") is True:
+            data = self._request(
+                "POST", f"/sandboxes/{sandbox_id}/commands",
+                body={"command": command, "cwd": cwd, "detached": True},
+            )
+            pid = data.get("processId")
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid >= 1:
+                return _text(json.dumps({"process_id": background_jobs.process_id_for(sandbox_id, pid), "status": "running"}))
+            if isinstance(data.get("exitCode"), int):
+                stdout, _ = background_jobs.tail_text(data.get("stdout", ""))
+                stderr, _ = background_jobs.tail_text(data.get("stderr", ""), background_jobs.STDERR_TAIL_CHARS)
+                return _text(json.dumps({"status": "finished", "exitCode": data["exitCode"], "stdout": stdout, "stderr": stderr}), error=data["exitCode"] != 0)
+            raise ComputerError("The cloud computer did not confirm the background process id.", "boat_invalid_response")
+        seconds = docker_cli.exec_seconds(args.get("timeout_seconds"))
         result = self._command(sandbox_id, command, seconds, cwd=cwd)
         stdout = _clip(result.get("stdout", ""))
         stderr = _clip(result.get("stderr", ""))
@@ -445,6 +460,30 @@ class BoatProvider:
         if stderr:
             output += ["--- stderr ---", stderr.rstrip("\n")]
         return _text("\n".join(output), error=exit_code not in (None, 0))
+
+    def _exec_status(self, sandbox_id: str, args: dict) -> dict:
+        raw_id = args.get("process_id")
+        pid = background_jobs.parse_process_id(sandbox_id, raw_id)
+        if pid is None:
+            return _text("Unknown or mismatched `process_id` for this cloud computer.", error=True)
+        wait = min(max(int(args.get("wait_seconds") or 0), 0), 60)
+        deadline = time.monotonic() + wait
+        while True:
+            data = self._request("GET", f"/sandboxes/{sandbox_id}/commands/{pid}")
+            running = bool(data.get("running"))
+            if not running or time.monotonic() >= deadline:
+                stdout, cut_out = background_jobs.tail_text(data.get("stdout", ""))
+                stderr, cut_err = background_jobs.tail_text(data.get("stderr", ""), background_jobs.STDERR_TAIL_CHARS)
+                status = "running" if running else ("lost" if data.get("status") == "lost" else "finished")
+                return _text(json.dumps({
+                    "process_id": raw_id,
+                    "status": status,
+                    "exitCode": None if running else data.get("exitCode"),
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "outputCut": cut_out or cut_err,
+                }))
+            time.sleep(min(2.0, max(0.2, deadline - time.monotonic())))
 
     def _read_file(self, sandbox_id: str, args: dict) -> dict:
         guest = _boat_file_path(args.get("path"))
@@ -507,7 +546,7 @@ class BoatProvider:
                 ]
             }
         args_list = screen.input_args(name, args)
-        command = 'd=$(cat /tmp/open-dots-display 2>/dev/null); export DISPLAY="${d:-${DISPLAY:-:0}}"; ' + shlex.join(["xdotool", *args_list])
+        command = 'd=$(cat /tmp/suparagent-display 2>/dev/null); export DISPLAY="${d:-${DISPLAY:-:0}}"; ' + shlex.join(["xdotool", *args_list])
         result = self._command(sandbox_id, command, 25)
         if result.get("exitCode") != 0:
             raise ComputerError("The cloud screen action failed. Check that the desktop is ready.", "boat_screen_failed")
@@ -530,7 +569,7 @@ def _screenshot_command(area: tuple[int, int, int, int] | None = None) -> str:
         'for display in "${DISPLAY:-}" :0 :1; do '
         '[ -n "$display" ] || continue; export DISPLAY="$display"; '
         f'{capture}; '
-        'if test -s "$f"; then printf "%s\\n" "$DISPLAY" > /tmp/open-dots-display; echo captured; exit 0; fi; '
+        'if test -s "$f"; then printf "%s\\n" "$DISPLAY" > /tmp/suparagent-display; echo captured; exit 0; fi; '
         'done; echo "The desktop display is not ready." >&2; exit 1'
     )
 

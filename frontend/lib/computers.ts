@@ -2,6 +2,7 @@
 import type { Computer, ComputerNetwork, ComputerSummary } from "./api";
 
 export const COMPUTER_TOOL_PREFIX = "mcp__computer__";
+export const HOST_MOTION_TOOL_PREFIX = "mcp__motion__";
 
 export const NETWORK_MODES: { value: ComputerNetwork; label: string; description: string }[] = [
   { value: "none", label: "No network", description: "The computer cannot reach the internet or anything else." },
@@ -80,8 +81,28 @@ const TOOL_LABEL: Record<string, string> = {
   list_files: "list a folder",
 };
 
+// The motion graphics tools (backend/app/computers/host_motion_server.py) arrive under the motion server prefix (mcp__motion__)
+// but run on THIS machine, not in an isolated container.
+export const HOST_MOTION_RENDERER_VERSION = "0.9.104"; // keep equal to PINNED_VERSION in backend/app/computers/host_motion.py
+
+const HOST_MOTION_TOOLS: Record<string, string> = {
+  motion_install: `install the video renderer (HyperFrames ${HOST_MOTION_RENDERER_VERSION}) on this computer, once. It downloads from npm into your user folder and needs Node, Chrome and ffmpeg already installed`,
+  motion_render: "render a video on this computer using its Chrome and ffmpeg, from a project folder in the workspace to a file in the workspace",
+};
+
+export function isHostMotionTool(tool: string | null | undefined): boolean {
+  return typeof tool === "string" && tool.startsWith(HOST_MOTION_TOOL_PREFIX) && tool.slice(HOST_MOTION_TOOL_PREFIX.length) in HOST_MOTION_TOOLS;
+}
+
+// "Your agent wants to ..." sentence for an approval card; empty for any other tool.
+export function hostMotionRequest(tool: string): string {
+  if (!isHostMotionTool(tool)) return "";
+  return `Your agent wants to ${HOST_MOTION_TOOLS[tool.slice(HOST_MOTION_TOOL_PREFIX.length)]}. This runs on this computer, not in an isolated machine.`;
+}
+
 // "run a command in its computer" for mcp__computer__exec; the name itself otherwise.
 export function toolLabel(tool: string): string {
+  if (isHostMotionTool(tool)) return tool.endsWith("motion_install") ? "install the video renderer on this computer" : "render a video on this computer";
   if (!isComputerTool(tool)) return tool;
   const name = tool.slice(COMPUTER_TOOL_PREFIX.length);
   return `${TOOL_LABEL[name] ?? name} in its computer`;
@@ -120,4 +141,73 @@ export function lastCommandText(computer: Pick<Computer, "last_command">): strin
 // An older backend has no computer routes: it answers 404 for all of them.
 export function computersUnsupported(status: number, code: string | null): boolean {
   return status === 404 && code !== "no_computer";
+}
+
+export type ComputeEnvironmentOption = "docker-desktop" | "docker-shell" | "boat" | "boxd" | "muapi";
+
+export function activeEnvironmentOption(computer: Pick<Computer, "provider" | "kind">): ComputeEnvironmentOption {
+  if (computer.provider === "boat") return "boat";
+  if (computer.provider === "boxd") return "boxd";
+  if (computer.provider === "muapi") return "muapi";
+  return computer.kind === "desktop" ? "docker-desktop" : "docker-shell";
+}
+
+const ENVIRONMENT_LABELS: Record<ComputeEnvironmentOption, { label: string; badge: string; description: string }> = {
+  "docker-desktop": {
+    label: "Local desktop",
+    badge: "Docker",
+    description: "Isolated Linux desktop with screen and browser.",
+  },
+  "docker-shell": {
+    label: "Local shell",
+    badge: "Docker",
+    description: "Isolated Linux terminal and workspace.",
+  },
+  boat: {
+    label: "Boat cloud",
+    badge: "Cloud",
+    description: "Managed cloud desktop sandbox.",
+  },
+  boxd: {
+    label: "Boxd cloud",
+    badge: "Cloud",
+    description: "Managed cloud sandbox.",
+  },
+  muapi: {
+    label: "Muapi cloud",
+    badge: "Cloud",
+    description: "Cloud execution container.",
+  },
+};
+
+export function environmentDetails(option: ComputeEnvironmentOption) {
+  return ENVIRONMENT_LABELS[option];
+}
+
+export function isDesktopComputer(computer: Pick<Computer, "provider" | "kind"> | null | undefined): boolean {
+  if (!computer) return false;
+  return computer.kind === "desktop" || computer.provider === "boat";
+}
+
+export function isCloudProvider(provider: string | null | undefined): provider is "boat" | "boxd" | "muapi" {
+  return provider === "boat" || provider === "boxd" || provider === "muapi";
+}
+
+export type WorksOnPlace = "auto" | "cloud" | "private" | "local" | "browser" | "off";
+
+export function initialWorksOnPlace(
+  computer: Pick<Computer, "provider" | "state" | "live_state"> | null | undefined,
+  toolsOff: readonly string[] | null | undefined,
+  savedWorksOn?: WorksOnPlace | null,
+): WorksOnPlace {
+  if (savedWorksOn && ["auto", "cloud", "private", "local", "browser", "off"].includes(savedWorksOn)) {
+    return savedWorksOn;
+  }
+  if (computer) {
+    return isCloudProvider(computer.provider) ? "cloud" : "private";
+  }
+  if (toolsOff?.includes("computers")) {
+    return "off";
+  }
+  return "auto";
 }

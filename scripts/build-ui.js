@@ -21,6 +21,8 @@ const SERVER_PAGES = [
   path.join("onboarding", "index.html"),
   path.join("login", "index.html"),
   path.join("pair", "index.html"),
+  path.join("join", "index.html"),
+  path.join("docs", "index.html"),
 ];
 
 class UiBuildError extends Error {}
@@ -97,7 +99,7 @@ function main(argv) {
   }
   try {
     const out = buildUi({ frontend, basePath });
-    console.log(`\nBuilt ${out}\nServe it with: OPEN_DOTS_UI_DIR=${out} python -m app.server`);
+    console.log(`\nBuilt ${out}\nServe it with: SUPARAGENT_UI_DIR=${out} python -m app.server`);
     return 0;
   } catch (error) {
     if (!(error instanceof UiBuildError)) throw error;

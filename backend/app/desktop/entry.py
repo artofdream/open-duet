@@ -32,7 +32,7 @@ EXIT_KEY_MISMATCH = 3
 EXIT_DATABASE = 4
 EXIT_UI_MISSING = 5
 
-READY_PREFIX = "OPEN_DOTS_READY "
+READY_PREFIX = "SUPARAGENT_READY "
 
 # After the launcher has gone, the server gets this long to finish cleanly.
 SHUTDOWN_BACKSTOP_SECONDS = 20
@@ -135,8 +135,10 @@ def main(stdin=None, handshake_timeout: float = handshake.DEFAULT_TIMEOUT_SECOND
     # App-managed engines are separate from any CLI installed by the person.
     # These stable paths also discover a completed install without an app restart.
     import os
-    managed = [str(desktop.data_dir / "engine-runtimes" / name / "current" / "bin")
-               for name in ("claude", "codex", "opencode")]
+    managed = []
+    for name in ("claude", "codex", "opencode"):
+        managed.append(str(desktop.data_dir / "engine-runtimes" / name / "current" / "bin"))
+        managed.append(str(desktop.data_dir / "engine-runtimes" / name / "current"))
     os.environ["PATH"] = os.pathsep.join([*managed, os.environ.get("PATH", "")])
     profile.activate(desktop)
     launch_auth.install(message.token)
@@ -160,6 +162,14 @@ def main(stdin=None, handshake_timeout: float = handshake.DEFAULT_TIMEOUT_SECOND
 
 def _prepared_and_served(desktop, message, lifeline, sock, port) -> int:
     from app.desktop import database
+    from app.server import backup as workspace_backup
+
+    try:
+        restored = workspace_backup.apply_pending_restore(desktop.data_dir, desktop.backup_dir)
+        if restored is not None:
+            log("Applied staged workspace backup before startup.")
+    except Exception as exc:  # noqa: BLE001
+        log(f"Could not apply staged workspace restore (kept previous data): {exc}")
 
     try:
         backup = database.prepare(desktop)

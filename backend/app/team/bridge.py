@@ -4,6 +4,7 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -12,6 +13,29 @@ from sqlalchemy import select, update
 from app.db.models import Approval, Turn, Agent
 from app.db.transactions import begin_write
 from app.team import fence, management, notices, policy, service, setup
+from app.team.mcp_server import TOOLS as _TEAM_TOOLS
+
+_TEAM_TOOL_NAMES = frozenset(entry['name'] for entry in _TEAM_TOOLS)
+
+
+def match_acp_team_tool(*, title: str | None = None, kind: str | None = None) -> str | None:
+    """Return the team tool name when an ACP tool call targets the `team` MCP server."""
+    if kind == 'execute' or not isinstance(title, str):
+        return None
+    text = title.strip()
+    if not text or len(text) > 200:
+        return None
+    for prefix in ('mcp__team__', 'team/', 'team_'):
+        if text.startswith(prefix):
+            candidate = text[len(prefix):]
+            return candidate if candidate in _TEAM_TOOL_NAMES else None
+    if text in _TEAM_TOOL_NAMES:
+        return text
+    match = re.match(r'^([a-z_]+)\s*\(([^)]*)\)$', text, re.IGNORECASE)
+    if match and 'team' in match.group(2).lower():
+        candidate = match.group(1).lower()
+        return candidate if candidate in _TEAM_TOOL_NAMES else None
+    return None
 
 
 def canonical(value):
@@ -40,16 +64,18 @@ async def consume_allowed_approval(db, turn_id, owner_token, tool, arguments):
 
 
 class TeamBridge:
-    def __init__(self, runtime, run):
-        self.runtime, self.run = runtime, run
+    def __init__(self, runtime, run, *, routines_only: bool = False):
+        self.runtime, self.run, self.routines_only = runtime, run, routines_only
         # A fresh private folder outside all agent workspaces. Not backed up.
-        self.folder = Path(tempfile.mkdtemp(prefix=f'open-dots-team-{run.turn_id}-'))
+        self.folder = Path(tempfile.mkdtemp(prefix=f'suparagent-team-{run.turn_id}-'))
         self.task = None
         self.calls = set()
 
     @property
     def launch(self):
-        extra = ['--escalations'] if notices.escalations_on() else []
+        extra = ['--escalations'] if notices.escalations_on() and not self.routines_only else []
+        if self.routines_only:
+            extra.append('--routines-only')
         if getattr(sys, 'frozen', False):
             return SimpleNamespace(command=sys.executable, args=['--team-mcp', '--mailbox', str(self.folder), *extra], env={})
         root = str(Path(__file__).resolve().parents[2])
@@ -106,6 +132,14 @@ class TeamBridge:
 
     async def execute(self, name, args):
         rt, run = self.runtime, self.run
+        if name in ('board_add', 'board_list', 'board_update'):
+            from app.services import work_board_tools
+            return await work_board_tools.call(rt, run, name, args)
+        if self.routines_only or run.ctx.team is None:
+            if name in ('routine_report_outcome', 'routine_record_run', 'list_management_capabilities',
+                        'list_routines', 'preview_schedule', 'create_routine', 'manage_routine'):
+                return await management.call(rt, run, name, args)
+            raise service.TeamError('no_team', 'Team tools are only available to team members.')
         if name == 'refresh_today':
             async with rt.session() as db:
                 caller = await service.member(db, rt.owner_id, run.agent_id, team_id=run.ctx.team.team_id)

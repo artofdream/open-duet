@@ -49,7 +49,7 @@ class FilePreview(BaseModel):
     name: str
     bytes: int
     mime: str
-    # text | image | binary
+    # text | image | video | binary
     kind: str
     # The first 256 KB of a text file; null otherwise.
     text: str | None = None
@@ -101,7 +101,7 @@ async def preview_file(
     rt: ThreadRuntime = Depends(get_runtime),
 ):
     """A preview: the start of a text file, or the metadata of an image (fetch
-    its bytes from /files/raw)."""
+    its bytes from /files/raw), or the metadata of a video (MP4, WebM, MOV; fetch it from /files/raw)."""
     workspace = await _workspace(rt, thread_id)
     try:
         found = await run_in_threadpool(files.preview, workspace, path)
@@ -120,21 +120,25 @@ async def preview_file(
 
 
 @router.get("/{thread_id}/files/raw")
-async def raw_image(
+async def raw_media(
     thread_id: int,
     path: str = Query(..., min_length=1, max_length=files.PATH_MAX_CHARS),
     rt: ThreadRuntime = Depends(get_runtime),
 ):
-    """An image's bytes for the preview (PNG, JPEG, GIF, WebP up to 10 MB)."""
+    """An image's or video's bytes for the preview (images PNG, JPEG, GIF, WebP up to 10 MB;
+    videos MP4, WebM, MOV up to 200 MB)."""
     workspace = await _workspace(rt, thread_id)
     try:
-        opened = await run_in_threadpool(
-            files.read_file, workspace, path, max_bytes=files.IMAGE_PREVIEW_BYTES, whole=True
-        )
+        await run_in_threadpool(files.resolve, workspace, path)  # missing workspace, escapes and secrets refuse first
+        wanted = files.mime_of(path)
+        if wanted not in files.IMAGE_MIMES and wanted not in files.VIDEO_MIMES:
+            raise files.FileAccessError(
+                415, "not_media", "Only images and videos are shown here; download other files."
+            )
+        limit = files.IMAGE_PREVIEW_BYTES if wanted in files.IMAGE_MIMES else files.VIDEO_PREVIEW_BYTES
+        opened = await run_in_threadpool(files.read_file, workspace, path, max_bytes=limit, whole=True)
     except files.FileAccessError as error:
         raise _refuse(error) from None
-    if opened.mime not in files.IMAGE_MIMES:
-        raise _refuse(files.FileAccessError(415, "not_an_image", "Only images are shown here; download other files."))
     return Response(content=opened.data, media_type=opened.mime, headers=_SAFE_HEADERS)
 
 

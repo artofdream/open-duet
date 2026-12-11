@@ -1,67 +1,44 @@
-# Native desktop (macOS preview)
+# Native desktop (Windows, macOS & Linux)
 
-The desktop app can give a named Claude agent access to this Mac's real screen
-and accessible app controls. It is off by default. In the agent's Computer
-panel, choose **Enable for this agent…**, confirm the native dialog, and grant
-Accessibility and Screen Recording to Open Duet in System Settings. Retry after
-changing permissions. Docker computers remain the isolated default.
+The desktop app can give a named Antigravity (Gemini), Claude, or Codex agent access to launch external
+applications and interact with real app windows on this computer. It is off by
+default. In the agent's Workspace (`Screen` → **Where it works** → **This computer**)
+panel, choose **Enable for this agent…**, confirm the native dialog, and on macOS
+grant Accessibility and Screen Recording to Suparagent in System Settings. Retry
+after changing permissions. Docker computers remain the isolated default.
 
 An enabled agent uses native tools for new turns, even if it also has a Docker
 computer configured. An unavailable native provider fails the turn. Disable it
 explicitly to use the configured Docker computer again. Other engines fail
 before starting; there is no host shell or file tool in this provider.
 
-Native tools list apps and windows, capture desktop/window state (including an
-accessibility tree), and click, type, press keys or scroll. Prefer the element
-tokens from a fresh window snapshot. Every input requires its own approval,
+Native tools launch apps (`launch_app` with sanitized `name`, `bundle_id`/`aumid`,
+and public `http(s)` `urls`: addresses on this computer, a private network or a metadata address are refused, like the browser), list apps and windows, bring windows to focus, capture
+desktop/window state and accessibility trees, and click, double-click, right-click,
+drag, type, press keys/hotkeys, or scroll. Prefer the element tokens from a fresh
+window snapshot. Launching apps and every input require explicit approval,
 including in Accept edits; Plan refuses input. Read observations are recorded
 as automatic approvals. A fresh desktop or window observation is required
-before every input, and stale semantic tokens are rejected by the driver.
-
-Only one turn owns the shared native desktop at a time. **Take control** stops
-the native daemon and refuses pending/future model calls. **Hand control back**
-starts a new driver generation; approvals from before takeover cannot run,
-including cards answered late. The agent must obtain a fresh observation and
-new approval. No action is automatically retried after an error or timeout.
-Disabling the owner agent or ending its turn revokes the connection.
-
-Owner controls exist only in the Electron main frame. The loopback bridge has
-separate launch and turn capabilities; the launch capability is passed to the
-backend through stdin, never to the renderer or engine. Web/hosted backends
-have no native connection. Desktop HTTP requests still require the desktop
-launch token, so paired-device tokens cannot use this path.
-
-Durable tool/approval records redact typed text, keys and element tokens; native
-tool results (screenshots and accessibility contents) are omitted from app
-history. Private per-turn permit files contain exact arguments until consumed
-or turn cleanup. The selected engine receives live observations and inputs;
-its own session storage and text the assistant repeats are outside this tool
-record redaction policy. Use a disposable OS account for acceptance testing.
+before every pointer/keyboard input, and stale semantic tokens are rejected by the driver.
 
 ## Build resources
 
-The maintained build stages a reviewed driver/SDK pair in
-`desktop/native-control/`, outside ASAR. Its `manifest.json` covers every file;
-the matching manifest digest, version, architecture and platform are pinned in
-`desktop/src/native-control-pin.json`. The bundle includes `driver`, `sdk.mjs`,
-licenses/notices and a CycloneDX SBOM. Startup rejects missing, altered, extra
-or symlinked files and unsupported architectures. Nothing is downloaded at
-runtime, and a workspace cannot select a different driver or MCP descriptor.
+Setup (`npm run setup`) and packaging (`npm run package`) stage the verified
+driver/SDK bundle into `desktop/native-control/`, outside ASAR, using
+`node scripts/prepare-native.js` (`win32-x64`, `darwin-arm64`, `darwin-x64`, and
+`linux-x64` X11). Its `manifest.json` covers every file; matching manifest digests
+are pinned per platform in `desktop/src/native-control-pin.json`. Startup rejects
+missing, altered, extra, or symlinked files.
 
-The desktop app validates the staged resources before starting the native
-driver. Native resources must be signed before generating their manifest; the
-outer packager must leave them intact. A release pipeline that includes native
-preview must use its Developer ID for the driver and native libraries,
-regenerate the pin, then sign/notarize the enclosing app.
-The current staged development bundle is ad-hoc signed and arm64 only. Intel
-needs its own reviewed bundle and matching pin; Linux/Windows are unavailable.
+The "This computer" live screen preview in the Workspace panel follows the same consent:
+it only works after native control has been enabled for an agent in the confirmation dialog.
 
-The `v0.4.0` macOS installer omits this bundle, so native desktop preview is
-unavailable in that packaged app. It remains available from a source checkout
-when the reviewed bundle is staged; a future installer can include it after
-Developer ID signing and notarization are configured.
+### The driver pin
 
-Automated checks use a fake driver for approval/lease/permission contracts and
-a real loopback bridge. Real OS permission grant/revoke, semantic clicks in a
-disposable fixture app, packaged offline startup, Developer ID signing,
-notarization, Intel and a real model GUI turn have not been run.
+`npm run package` verifies the staged bundle against the committed pin and **fails** on a missing
+entry, a version that differs from `RELEASES`, or a different manifest digest; it never rewrites the pin.
+`npm run setup` stages with `--update-pin`, which rewrites `native-control-pin.json` for the local platform
+and says so; review that diff and do not commit a pin you generated on an untrusted machine. Update the
+committed pin deliberately with `npm run prepare:native -- --update-pin` on a trusted machine.
+
+Linux has no committed pin yet, so native control is reported unsupported there until one is added.

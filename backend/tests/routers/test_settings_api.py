@@ -3,6 +3,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import select
 
+from app.core.app_settings import REGISTRY
 from app.core.config import settings
 from app.db.models import SettingAudit
 from app.db.session import get_db
@@ -37,7 +38,7 @@ async def test_read_and_write_require_the_launch_token(client):
 
 async def test_api_versions_validation_and_audit(client, configured):
     before = await client.get("/api/v1/settings", headers=TOKEN)
-    assert len(before.json()["settings"]) == 10
+    assert len(before.json()["settings"]) == len(REGISTRY)  # every registered setting is listed
     assert "encryption_key" in before.json()["storage"]
     path = "/api/v1/settings/LOCAL_TOOLS_ENABLED"
     change = {"value": False, "expected_version": 0}
@@ -79,3 +80,22 @@ async def test_onboarding_completion_is_versioned_durable_and_desktop_only(clien
     assert app_settings.get(key, live=True) is True
     assert (await client.put(f"/api/v1/settings/{key}", json={"value": False, "expected_version": 0}, headers=TOKEN)).status_code == 409
     assert (await client.put(f"/api/v1/settings/{key}", json={"value": "true", "expected_version": 1}, headers=TOKEN)).status_code == 422
+
+
+async def test_experimental_engines_setting_adds_and_removes_the_engines(client, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.routers import settings as settings_router
+
+    monkeypatch.delenv("SUPARAGENT_PRESET_ENGINES", raising=False)
+    runtime = SimpleNamespace(adapters={}, _runs=SimpleNamespace(all_values=lambda: []))
+    monkeypatch.setattr(settings_router, "default_runtime", runtime)
+    path = "/api/v1/settings/EXPERIMENTAL_ENGINES"
+    before = {row["key"]: row for row in (await client.get("/api/v1/settings", headers=TOKEN)).json()["settings"]}
+    assert before["EXPERIMENTAL_ENGINES"]["effective_value"] is False and before["EXPERIMENTAL_ENGINES"]["applies"] == "immediate"
+    on = await client.put(path, json={"value": True, "expected_version": 0}, headers=TOKEN)
+    assert on.status_code == 200 and on.json()["effective_value"] is True
+    assert set(runtime.adapters) == {"copilot", "vibe", "devin", "kimi"}
+    off = await client.put(path, json={"value": False, "expected_version": 1}, headers=TOKEN)
+    assert off.status_code == 200 and runtime.adapters == {}
+    assert (await client.put(path, json={"value": "yes", "expected_version": 2}, headers=TOKEN)).status_code == 422

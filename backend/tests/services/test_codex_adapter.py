@@ -57,9 +57,13 @@ class FakeCodex:
 def codex(monkeypatch, tmp_path):
     folder = tmp_path / "codex"
     folder.mkdir()
-    exe = tmp_path / "codex-bin"
-    exe.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE} \"$@\"\n")
-    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    if sys.platform == "win32":
+        exe = tmp_path / "codex-bin.cmd"
+        exe.write_text(f'@echo off\r\n"{sys.executable}" "{FAKE}" %*\r\n')
+    else:
+        exe = tmp_path / "codex-bin"
+        exe.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE} \"$@\"\n")
+        exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("FAKE_CODEX_DIR", str(folder))
     monkeypatch.setattr(codex_adapter, "resolve_codex_executable", lambda: exe)
     workspace = tmp_path / "ws"
@@ -107,6 +111,22 @@ def test_policy_mapping():
     assert codex_policy("ask", False).sandbox == "read-only"
 
 
+def _turn(mode, **launches):
+    fields = dict(approval_mode=mode, computer=None, team_launch=None, composio_launch=None, browser=None, host_motion=None,
+                  community_launch=None, workspace=None)
+    ctx = SimpleNamespace(**{**fields, **launches})
+    return codex_adapter._CodexTurn(ctx=ctx, sink=None, gate=None, exe=None, codex_thread=None)
+
+
+def test_approve_for_me_keeps_attached_apps_on_the_app_gate():
+    # Codex's own reviewer would approve these calls itself and the app gate would refuse them (not_approved).
+    plain = _turn("approve_for_me")
+    assert plain.mode == "approve_for_me"
+    for launch in ("composio_launch", "team_launch", "browser", "host_motion", "community_launch"):
+        turn = _turn("approve_for_me", **{launch: SimpleNamespace()})
+        assert turn.mode == "ask" and turn.policy.reviewer == "user", launch
+
+
 async def test_codex_waits_for_the_exact_routine_connected_app_server(crt, sessions, codex, monkeypatch):
     thread = await crt.create_thread(provider="codex")
     adapter = crt.adapters["codex"]
@@ -123,7 +143,7 @@ async def test_codex_waits_for_the_exact_routine_connected_app_server(crt, sessi
     await finished(sessions, thread.id)
 
     started = codex.received("thread/start")[0]["params"]
-    server = started["config"]["mcp_servers"]["open_dots_composio"]
+    server = started["config"]["mcp_servers"]["suparagent_composio"]
     assert server["enabled_tools"] == ["gmail_fetch_emails"]
     assert server["required"] is True and server["startup_timeout_sec"] == 10
     assert server["default_tools_approval_mode"] == "prompt"
@@ -232,7 +252,9 @@ async def test_plan_mode_is_read_only_and_declines_without_a_card(crt, sessions,
     await crt.send_turn(thread.id, "go")
     await finished(sessions, thread.id)
     started = codex.received("thread/start")[0]["params"]
-    assert (started["approvalPolicy"], started["sandbox"]) == ("never", "read-only")
+    # An agent now always has the gated team server attached, and Codex refuses MCP elicitation with
+    # approvalPolicy "never" (codex_adapter, has_gated_mcp), so plan mode asks ("untrusted") but stays read-only.
+    assert (started["approvalPolicy"], started["sandbox"]) == ("untrusted", "read-only")
     assert codex.answers()[0]["result"] == {"decision": "decline"}
     async with sessions() as db:
         assert await store.list_approvals(db, thread.id) == []
@@ -346,6 +368,18 @@ async def test_probe_reports_signed_in_with_live_models(codex):
     assert probe.ready and probe.installed and probe.signed_in is True
     assert probe.version == "codex-cli 0.162.1"
     assert [(m.id, m.default) for m in probe.models] == [("gpt-fake", True), ("gpt-fake-mini", False)]
+    gpt_fake = probe.models[0]
+    assert gpt_fake.default_reasoning_effort == "medium"
+    assert gpt_fake.supported_reasoning_efforts == ("low", "medium", "high")
+    assert gpt_fake.reasoning_effort_configurable is True
+
+
+async def test_codex_turn_passes_reasoning_effort(crt, sessions, owner, codex):
+    thread = await crt.create_thread(provider="codex", effort="high")
+    await crt.send_turn(thread.id, "analyze this deeply")
+    await finished(sessions, thread.id)
+    turn = codex.received("turn/start")[0]["params"]
+    assert turn.get("effort") == "high" 
 
 
 async def test_probe_reports_signed_out(codex):
@@ -383,7 +417,7 @@ async def test_team_mcp_create_uses_one_use_gate_with_host_tools_off(crt, sessio
     async with sessions() as db:
         lead = await agent_store.create_agent(db, owner_id=owner, name='Coordinator', provider='codex')
         await service.set_lead(db, owner, lead.id)
-    codex.plan({'type': 'team', 'tool': 'create_agent', 'arguments': {'name': 'File reader', 'instructions': 'Summarize local files in concise bullets.'}})
+    codex.plan({'type': 'team', 'tool': 'create_agent', 'arguments': {'name': 'File reader', 'instructions': 'Summarize local files in concise bullets.', 'first_task': 'Summarize the README.'}})
     thread = await crt.create_thread(provider='codex', agent_id=lead.id)
     await crt.send_turn(thread.id, 'Create a file reader agent')
     await finished(sessions, thread.id)
@@ -392,13 +426,13 @@ async def test_team_mcp_create_uses_one_use_gate_with_host_tools_off(crt, sessio
     assert started['sandbox'] == 'read-only'  # team access never enables host writes
     assert started['approvalPolicy'] == 'untrusted'  # the CLI must be able to ask about MCP calls
     async with sessions() as db:
+        # The tool only prepares a card for review; the specialist exists after the person approves it.
         worker = await db.scalar(select(Agent).where(Agent.owner_id == owner, Agent.name == 'File reader'))
-        assert worker is not None and worker.approval_mode == 'ask'
-        approved = await db.scalar(select(Approval).where(Approval.turn_id == (await crt_turns(sessions, thread.id))[0], Approval.tool == 'mcp__team__create_agent'))
-        assert approved.status == 'allowed' and approved.consumed_at is not None
-        assert await db.scalar(select(TeamSetupRequest).where(TeamSetupRequest.owner_id == owner))
+        assert worker is None
+        request = await db.scalar(select(TeamSetupRequest).where(TeamSetupRequest.owner_id == owner))
+        assert request is not None and request.state == 'pending'
     events = await events_of(sessions, thread.id)
-    assert data_of(events, 'team.setup.applied')[0]['results'][0]['changes']
+    assert data_of(events, 'team.setup.proposed')
 
 
 @pytest.mark.parametrize('mode,origin', [('plan', 'person'), ('ask', 'outside'), ('ask', 'routine')])
@@ -416,3 +450,19 @@ async def test_codex_team_mutations_preserve_policy_floor(crt, sessions, owner, 
     assert codex.answers()[0]['result']['action'] == 'decline'
     async with sessions() as db:
         assert not await db.scalar(select(Agent).where(Agent.owner_id == owner, Agent.name == 'Forbidden worker'))
+
+
+def test_codex_usage_carries_the_last_calls_context_size_not_the_thread_sum():
+    import asyncio
+
+    from app.services.codex_adapter import _CodexTurn
+
+    turn = _CodexTurn.__new__(_CodexTurn)
+    turn.thread_id = "t1"
+    turn.usage = None
+    asyncio.run(turn._notification({"method": "thread/tokenUsage/updated", "params": {"threadId": "t1", "tokenUsage": {
+        "total": {"inputTokens": 900_000, "outputTokens": 4_000, "cachedInputTokens": 700_000},
+        "last": {"totalTokens": 31_000},
+    }}}))
+    assert turn.usage["context_tokens"] == 31_000
+    assert turn.usage["input_tokens"] == 900_000

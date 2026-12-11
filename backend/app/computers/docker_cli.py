@@ -24,7 +24,7 @@ DEFAULT_IMAGE = (
     "@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258"
 )
 
-DESKTOP_IMAGE = "open-dots-desktop:local"
+DESKTOP_IMAGE = "suparagent-desktop:local"
 COMPUTER_KINDS = ("shell", "desktop")
 
 GUEST_WORKSPACE = "/workspace"
@@ -33,10 +33,10 @@ GUEST_HOME = "/tmp/home"
 # Every container this app creates carries these labels. Ownership is decided
 # by them, never by a name alone: a container someone else made under the same
 # name is refused, not reused or removed.
-LABEL_MANAGED = "dev.open-dots.computer"
-LABEL_ID = "dev.open-dots.computer.id"
-LABEL_INSTANCE = "dev.open-dots.instance"
-LABEL_CONFIG = "dev.open-dots.config"
+LABEL_MANAGED = "dev.suparagent.computer"
+LABEL_ID = "dev.suparagent.computer.id"
+LABEL_INSTANCE = "dev.suparagent.instance"
+LABEL_CONFIG = "dev.suparagent.config"
 
 NETWORK_MODES = ("none", "default")
 
@@ -77,6 +77,8 @@ class Spec:
     idle_minutes: int = 30
     provider_generation: str = "legacy"
     provider_delete_id: str | None = None
+    # Remote VPS containers can mount a persistent named Docker volume instead of a local bind path.
+    workspace_volume: str | None = None
 
     @property
     def name(self) -> str:
@@ -100,7 +102,7 @@ def default_user() -> str:
 def container_name(instance: str, computer_id: int) -> str:
     if not _INSTANCE.match(instance) or not isinstance(computer_id, int) or computer_id <= 0:
         raise InvalidSpec("invalid computer identity")
-    return f"open-dots-computer-{instance[:8]}-{computer_id}"
+    return f"suparagent-computer-{instance[:8]}-{computer_id}"
 
 
 def check_name(name: str) -> str:
@@ -160,6 +162,11 @@ def run_args(spec: Spec) -> list[str]:
     agent's workspace), and a non-root user. It sleeps until told otherwise;
     every command is a `docker exec`."""
     validate(spec)
+    mount_spec = (
+        f"type=volume,source={spec.workspace_volume},target={GUEST_WORKSPACE}"
+        if spec.workspace_volume
+        else f"type=bind,source={spec.workspace},target={GUEST_WORKSPACE}"
+    )
     args = [
         "run", "-d",
         "--name", spec.name,
@@ -181,7 +188,7 @@ def run_args(spec: Spec) -> list[str]:
         "--network", "none" if spec.network == "none" else "bridge",
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
         "-e", f"HOME={GUEST_HOME}",
-        "--mount", f"type=bind,source={spec.workspace},target={GUEST_WORKSPACE}",
+        "--mount", mount_spec,
         "-w", GUEST_WORKSPACE,
         spec.image,
         "sleep", "infinity",
@@ -297,7 +304,7 @@ _EXTRA_PATHS = (
 
 
 def docker_executable() -> str | None:
-    configured = os.environ.get("OPEN_DOTS_DOCKER", "").strip()
+    configured = os.environ.get("SUPARAGENT_DOCKER", "").strip()
     if configured:
         return configured if Path(configured).is_file() else None
     found = shutil.which("docker")
@@ -336,7 +343,8 @@ def _kill(proc: subprocess.Popen) -> None:
 
 
 def run(args: list[str], *, timeout: float, input_bytes: bytes | None = None,
-        docker: str | None = None, max_bytes: int = 16_000_000) -> Completed:
+        docker: str | None = None, max_bytes: int = 16_000_000,
+        extra_env: dict[str, str] | None = None) -> Completed:
     """One docker CLI call. Never raises for a failing command (the exit code
     says it); raises DockerMissing when there is no docker CLI. On a timeout
     the CLI process is killed and `timed_out` is set."""
@@ -350,6 +358,8 @@ def run(args: list[str], *, timeout: float, input_bytes: bytes | None = None,
         kwargs["start_new_session"] = True
     env = dict(os.environ)
     env["PATH"] = os.pathsep.join([env.get("PATH", ""), *_EXTRA_PATHS])
+    if extra_env:
+        env.update(extra_env)
     host_exec.ensure_allowed("a Docker command")
     try:
         proc = subprocess.Popen(

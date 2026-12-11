@@ -18,6 +18,7 @@ Line-delimited JSON-RPC 2.0 on stdin/stdout, standard library only. Started as
 import argparse
 import json
 import os
+import secrets
 import stat
 import sys
 import time
@@ -25,12 +26,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from app.computers import browser, docker_cli, grants, screen
+from app.computers import background_jobs, browser, docker_cli, grants, screen
+from app.computers.provider import CLOUD_PROVIDERS
 
 PROTOCOL_VERSION = "2025-06-18"
 LAST_COMMAND_FILE = "last-command.json"
 NOT_APPROVED = (
-    "This call was not approved in open-dots, so it was not run. "
+    "This call was not approved in suparagent, so it was not run. "
     "Ask again; every computer call needs an approval."
 )
 
@@ -52,10 +54,23 @@ TOOLS = [
                 "command": {"type": "string", "minLength": 1, "maxLength": docker_cli.MAX_COMMAND_CHARS},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": docker_cli.EXEC_MAX_SECONDS},
                 "cwd": {"type": "string", "maxLength": 4096},
+                "background": {"type": "boolean"},
             },
             ["command"],
         ),
         "annotations": {"title": "Run a command in the computer", "destructiveHint": True, "openWorldHint": True},
+    },
+    {
+        "name": "exec_status",
+        "description": "Check a command started with `exec` (`background: true`), optionally waiting up to 60 seconds for it to finish.",
+        "inputSchema": _schema(
+            {
+                "process_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 60},
+            },
+            ["process_id"],
+        ),
+        "annotations": {"title": "Check a background command", "readOnlyHint": True},
     },
     {
         "name": "read_file",
@@ -117,7 +132,7 @@ class Server:
                 result = {
                     "protocolVersion": params.get("protocolVersion") or PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "open-dots-computer", "version": "1"},
+                    "serverInfo": {"name": "suparagent-computer", "version": "1"},
                 }
             elif method == "ping":
                 result = {}
@@ -143,9 +158,9 @@ class Server:
             return _text(problem, error=True)
         # The local bridge consumes cloud-tool permits after checking the
         # turn capability; the child cannot consume one on behalf of itself.
-        if self.provider != "boat" and not grants.consume(self.grants_dir, name, arguments):
+        if self.provider not in CLOUD_PROVIDERS and not grants.consume(self.grants_dir, name, arguments):
             return _text(NOT_APPROVED, error=True)
-        if name not in ("read_file", "list_files") and screen.held(self.state_dir):
+        if name not in ("read_file", "list_files", "exec_status") and screen.held(self.state_dir):
             self.screen.needs_observation = True
             return _text(screen.CONTROL_REFUSAL, error=True)
         if name in screen.DEFINITIONS:
@@ -155,12 +170,27 @@ class Server:
         return getattr(self, f"_{name}")(arguments)
 
     def _exec(self, args: dict) -> dict:
-        if self.provider == "boat":
+        if self.provider in CLOUD_PROVIDERS:
             return self._provider_tool("exec", args)
-        seconds = docker_cli.exec_seconds(args.get("timeout_seconds"))
         cwd = args.get("cwd")
         if cwd is not None:
             docker_cli.check_guest_path(cwd)
+        if args.get("background") is True:
+            job_id = secrets.token_hex(6)
+            script = background_jobs.start_shell_script(
+                args["command"], job_id, cwd=cwd, default_cwd=docker_cli.GUEST_WORKSPACE
+            )
+            command = docker_cli.exec_args(self.container, script, 30, self.user, cwd=cwd)
+            if self.kind == "desktop":
+                command[command.index(f"HOME={docker_cli.GUEST_HOME}")] = "HOME=/home/agent"
+                command[1:1] = ["-e", "DISPLAY=:1"]
+            done = docker_cli.run(command, timeout=45, docker=self.docker)
+            if done.code != 0 or done.timed_out:
+                return _text(done.stderr.strip() or "Failed to start background command.", error=True)
+            process_id = background_jobs.process_id_for(self.container, job_id)
+            self._remember("exec", args["command"], 0, False, f"started background {process_id}")
+            return _text(json.dumps({"process_id": process_id, "status": "running"}))
+        seconds = docker_cli.exec_seconds(args.get("timeout_seconds"))
         command = docker_cli.exec_args(self.container, args["command"], seconds, self.user, cwd=cwd)
         if self.kind == "desktop":
             command[command.index(f"HOME={docker_cli.GUEST_HOME}")] = "HOME=/home/agent"
@@ -181,8 +211,29 @@ class Server:
         self._remember("exec", args["command"], code, timed_out, (stdout + stderr))
         return _text("\n".join(lines), error=code != 0)
 
+    def _exec_status(self, args: dict) -> dict:
+        if self.provider in CLOUD_PROVIDERS:
+            return self._provider_tool("exec_status", args)
+        job_id = background_jobs.parse_process_id(self.container, args.get("process_id"))
+        if job_id is None:
+            return _text("Unknown or mismatched `process_id` for this computer.", error=True)
+        wait = min(max(int(args.get("wait_seconds") or 0), 0), 60)
+        deadline = time.monotonic() + wait
+        parsed: dict = {"status": "lost", "exitCode": None, "stdout": "", "stderr": "", "outputCut": False}
+        while True:
+            script = background_jobs.poll_shell_script(job_id)
+            command = docker_cli.exec_args(self.container, script, 20, self.user)
+            done = docker_cli.run(command, timeout=30, docker=self.docker)
+            if done.code != 0 or done.timed_out:
+                return _text(done.stderr.strip() or "Could not query background command status.", error=True)
+            parsed = background_jobs.parse_poll_output(done.stdout)
+            if parsed["status"] != "running" or time.monotonic() >= deadline:
+                break
+            time.sleep(min(2.0, max(0.2, deadline - time.monotonic())))
+        return _text(json.dumps({"process_id": args["process_id"], **parsed}))
+
     def _read_file(self, args: dict) -> dict:
-        if self.provider == "boat":
+        if self.provider in CLOUD_PROVIDERS:
             return self._provider_tool("read_file", args)
         done = docker_cli.run(docker_cli.read_args(self.container, args["path"], self.user), timeout=60, docker=self.docker)
         self._remember("read_file", args["path"], done.code, done.timed_out, "")
@@ -196,7 +247,7 @@ class Server:
         return _text(data.decode("utf-8", errors="replace"))
 
     def _write_file(self, args: dict) -> dict:
-        if self.provider == "boat":
+        if self.provider in CLOUD_PROVIDERS:
             return self._provider_tool("write_file", args)
         content = args["content"].encode("utf-8")
         done = docker_cli.run(
@@ -209,7 +260,7 @@ class Server:
         return _text(f"Wrote {len(content)} bytes to {args['path']}.")
 
     def _list_files(self, args: dict) -> dict:
-        if self.provider == "boat":
+        if self.provider in CLOUD_PROVIDERS:
             return self._provider_tool("list_files", args)
         path = args.get("path") or "."
         done = docker_cli.run(docker_cli.list_args(self.container, path, self.user), timeout=60, docker=self.docker)
@@ -219,13 +270,13 @@ class Server:
         return _text(docker_cli.clip_output(done.stdout))
 
     def _provider_tool(self, name: str, arguments: dict) -> dict:
-        if self.provider != "boat" or not self.computer_id or not self.api_origin or not self.capability:
+        if self.provider not in CLOUD_PROVIDERS or not self.computer_id or not self.api_origin or not self.capability:
             return _text("The cloud computer tool bridge is unavailable.", error=True)
         body = json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             f"{self.api_origin}/api/v1/computers/{self.computer_id}/provider-tool",
             data=body,
-            headers={"Content-Type": "application/json", "X-Open-Dots-Computer-Capability": self.capability},
+            headers={"Content-Type": "application/json", "X-Suparagent-Computer-Capability": self.capability},
             method="POST",
         )
         try:
@@ -279,6 +330,8 @@ def _argument_problem(name: str, arguments: dict) -> str | None:
             return f"`{field}` must be a string."
         if expected == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
             return f"`{field}` must be an integer."
+        if expected == "boolean" and not isinstance(value, bool):
+            return f"`{field}` must be a boolean."
     return None
 
 
@@ -327,7 +380,7 @@ def _read_capability(path: str | None) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="open-dots-computer-mcp")
+    parser = argparse.ArgumentParser(prog="suparagent-computer-mcp")
     parser.add_argument("--container", required=True)
     parser.add_argument("--user", required=True)
     parser.add_argument("--grants", required=True)
@@ -337,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--turn-id", default="")
     parser.add_argument("--max-screen-actions", type=int, default=300)
     parser.add_argument("--browser", action="store_true")
-    parser.add_argument("--provider", choices=("docker", "boat"), default="docker")
+    parser.add_argument("--provider", choices=("docker", "boat", "muapi", "boxd"), default="docker")
     parser.add_argument("--computer-id", type=int)
     parser.add_argument("--api-origin", default="")
     parser.add_argument("--capability-file", default=None)

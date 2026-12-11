@@ -4,7 +4,8 @@
 // `npm run setup` (which also installs electron-builder) and `uv`.
 //
 // PyInstaller does not cross-compile, so the installer is for the OS it runs on.
-// Output: desktop/release/. Unsigned (signing is a later step).
+// Output: desktop/release/. Local macOS packages are unsigned; tagged releases
+// set DESKTOP_REQUIRE_SIGNING=1 and provide signing/notarization credentials.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -14,7 +15,7 @@ const { checkPackageSpace } = require("../src/package-space");
 
 const paths = layout();
 const builder = path.join(paths.desktop, "node_modules", "electron-builder", "cli.js");
-const frozen = path.join(paths.backend, "dist", "open-dots-backend");
+const frozen = path.join(paths.backend, "dist", "suparagent-backend");
 
 function fail(message) {
   console.error(`\n${message}`);
@@ -36,14 +37,32 @@ try {
 } catch (error) {
   fail(error.message);
 }
+run("Preparing native desktop driver", process.execPath, [path.join(__dirname, "prepare-native.js")], paths.desktop);
 run("Building the page", process.execPath, [path.join(__dirname, "build.js")], paths.desktop);
 run(
   "Freezing the backend",
   "uv",
-  ["run", "--with", "pyinstaller", "python", "build.py"],
+  // The boxd extra carries the SDK the optional boxd cloud computers use.
+  ["run", "--extra", "boxd", "--with", "pyinstaller", "python", "build.py"],
   paths.backend,
 );
 if (!fs.existsSync(frozen)) fail(`The frozen backend is missing from ${frozen}.`);
 
-run("Making the installer", process.execPath, [builder, target, "--publish", "never"], paths.desktop);
+const requireMacSigning = target === "--mac" && process.env.DESKTOP_REQUIRE_SIGNING === "1";
+const macSigningArgs = target !== "--mac"
+  ? []
+  : requireMacSigning
+    ? ["--config.mac.forceCodeSigning=true", "--config.mac.notarize=true"]
+    : [
+        "--config.mac.identity=null",
+        "--config.mac.hardenedRuntime=false",
+        "--config.mac.notarize=false",
+      ];
+
+run(
+  "Making the installer",
+  process.execPath,
+  [builder, target, "--publish", "never", ...macSigningArgs],
+  paths.desktop,
+);
 console.log(`\nInstaller in ${path.join(paths.desktop, "release")}`);

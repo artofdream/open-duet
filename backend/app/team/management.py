@@ -6,14 +6,20 @@ from app.db.models import Agent, TeamSetupRequest, Routine
 from app.db.transactions import begin_write
 from app.schemas.agent import AgentUpdateRequest
 from app.schemas.routine import RoutineCreateRequest, RoutineUpdateRequest
-from app.services import agent_memory, agent_skills, routine_schedule, routine_service
+from app.services import agent_history, agent_memory, agent_skills, routine_schedule, routine_service
 from app.services.workspaces import require_workspace
-from app.team import fence, policy, service, setup, routine_changes
+from app.team import fence, policy, service, setup, routine_changes, skill_changes
 
-READS = ('routine_report_outcome', 'list_management_capabilities', 'list_routines', 'preview_schedule', 'skills_list')
+READS = ('routine_report_outcome', 'routine_record_run', 'list_management_capabilities', 'list_routines', 'preview_schedule', 'skills_list')
 WRITES = ('propose_profile', 'propose_model', 'create_routine', 'manage_routine', 'skill_manage')
 TOOLS = READS + WRITES
-ROUTINE_FIELDS = {'name', 'prompt', 'schedule_kind', 'schedule_spec', 'timezone'}
+ROUTINE_FIELDS = {
+    'name', 'prompt', 'schedule_kind', 'schedule_spec', 'timezone',
+    'duration_minutes', 'computer', 'model_override', 'effort_override',
+    'overlap_policy', 'run_on_startup', 'delivery_mode', 'group_id',
+    'results_thread_id', 'same_conversation', 'max_runs', 'expires_at',
+    'quiet_window', 'quiet_reporting',
+}
 PROFILE_FIELDS = {'name', 'title', 'description', 'instructions', 'workspace_path'}
 
 
@@ -23,6 +29,15 @@ def strict(args, allowed):
 
 
 async def target(db, rt, run, agent_id=None):
+    if run.ctx.team is None or run.ctx.team.team_id == 0:
+        caller = await service.member(db, rt.owner_id, run.agent_id)
+        target_id = run.agent_id if agent_id is None else agent_id
+        if type(target_id) is not int:
+            raise service.TeamError('invalid_input', 'Use a valid agent_id.')
+        if target_id != caller.id:
+            raise service.TeamError('lead_only', 'Only a team lead can configure another agent.')
+        await db.get(Agent, target_id, with_for_update=True, populate_existing=True)
+        return await service.member(db, rt.owner_id, target_id), None
     caller = await service.member(db, rt.owner_id, run.agent_id, team_id=run.ctx.team.team_id)
     team = await service.team_for(db, rt.owner_id, lock=True)
     agent_id = run.agent_id if agent_id is None else agent_id
@@ -46,11 +61,11 @@ def routine_info(row):
 
 def capabilities():
     return {'available': ['create and edit team agents', 'profile and default model changes', 'delegation and follow-up',
-                          'rooms and job-thread housekeeping', 'routine schedules, pause, resume and run now', 'saved skill authoring', 'conversation search'],
-            'requires_settings': {'connections': 'App connections need a separate integration; chat cannot provision credentials or app-event subscriptions.',
+                          'rooms and job-thread housekeeping', 'routine schedules, limit-reset triggers, webhooks, pause, resume and run now', 'saved skill authoring', 'conversation search'],
+            'requires_settings': {'connections': 'An agent can ask for an app with request_app_connection, which shows a connect card; the person signs in and allows access themselves. Chat never takes credentials and cannot set up app-event subscriptions.',
                                   'computers': 'Allocate or remove a computer in Agent settings. Computer actions use existing approved tools.',
                                   'lead_role': 'Only the person chooses the team lead and coordinated agents in Agent settings.'},
-            'unavailable': ['app-event and limit-reset triggers', 'voice settings and voice notes', 'shared team memory catalog', 'arbitrary MCP server installation'],
+            'unavailable': ['app-event subscriptions via chat', 'voice settings and voice notes', 'shared team memory catalog', 'arbitrary MCP server installation'],
             'routine_note': 'Chat-created routines start paused. Resume is a separate explicit, approval-gated action.'}
 
 
@@ -76,8 +91,12 @@ async def _call(rt, run, name, args):
         strict(args, {'outcome', 'reason'})
         async with rt.session() as db:
             return await routine_service.report_outcome(db, rt.owner_id, run, args.get('outcome'), args.get('reason'))
+    if name == 'routine_record_run':
+        async with rt.session() as db:
+            return await routine_service.record_run(db, rt.owner_id, run, args)
     writing = name in WRITES
-    if writing and (run.ctx.approval_mode == 'plan' or run.ctx.team.origin in policy.UNATTENDED):
+    origin = run.ctx.team.origin if run.ctx.team is not None else getattr(run.ctx, 'routine_origin', 'person')
+    if writing and (run.ctx.approval_mode == 'plan' or origin in policy.UNATTENDED):
         raise service.TeamError('forbidden', 'Configuration changes are unavailable for this turn.')
     if name == 'list_management_capabilities':
         strict(args, set())
@@ -90,10 +109,11 @@ async def _call(rt, run, name, args):
         return {'schedule_kind': kind, 'schedule_spec': spec, 'timezone': zone, 'now': now.isoformat(),
                 'summary': routine_schedule.summary(kind, spec, zone),
                 'next_dates': [date.isoformat() for date in routine_schedule.next_dates(kind, spec, zone, now)]}
+    solo_routine = run.ctx.team is None and name in ('create_routine', 'manage_routine')
     async with rt.session() as db:
         await begin_write(db)
         if writing:
-            await setup._authorizer(rt, run)(db)
+            await setup._authorizer(rt, run, solo_routine=solo_routine)(db)
         agent, team = await target(db, rt, run, args.get('agent_id'))
         if name == 'list_routines':
             strict(args, {'agent_id'})
@@ -124,6 +144,8 @@ async def _call(rt, run, name, args):
                 await run.recorder.emit('team.setup.applied', {**result, 'undo_available': undo_available})
             if previous.kind == 'routine' and result['state'] == 'applied':
                 await run.recorder.emit('routine.change.applied', {**result, 'undo_available': undo_available})
+            if previous.kind == 'skill' and result['state'] == 'applied':
+                await run.recorder.emit('skill.change.applied', {**result, 'undo_available': undo_available})
             return result
         if await setup.busy(db, agent.id, except_thread=run.thread_id):
             raise service.TeamError('agent_busy', 'That agent is working. Try again when it is idle.')
@@ -161,10 +183,12 @@ async def _call(rt, run, name, args):
                     raise service.TeamError('lead_engine', 'The lead must keep an engine with team tools.')
                 if not caps.computers and await rt.computers.for_agent(agent.id) is not None:
                     raise service.TeamError('engine_without_computers', 'Remove the agent\'s computer in settings before choosing this engine.')
+            history_before = agent_history.profile_of(agent)
             for field, value in fields.items():
                 setattr(agent, field, value)
             agent.updated_at = service.now()
             await db.flush()
+            await agent_history.record(db, agent, history_before, source='chat')
             result = {'results': [{'action': 'updated', 'agent_id': agent.id, 'name': agent.name, 'changes': setup.changes(before, fields)}],
                       'model_note': 'Existing conversations retain their model and working folder. Saved defaults apply to new conversations.'}
             undo = {'created': [], 'updated': [{'agent_id': agent.id, 'before': before, 'hash': setup.full_hash(agent)}]}
@@ -208,12 +232,24 @@ async def _call(rt, run, name, args):
                 deleted_info = routine_info(routine)
                 await routine_service.delete_routine(db, rt.owner_id, routine.id, commit=False)
                 result = {'routine_id': routine.id, 'routine': deleted_info}
+            elif action == 'enable_webhook':
+                routine, secret = await routine_service.enable_webhook(db, rt.owner_id, routine.id, commit=False)
+                result = {'routine': routine_info(routine), 'webhook_secret': secret, 'note': 'Store this secret once; enable/rotate replaces any prior secret.'}
+            elif action == 'disable_webhook':
+                routine = await routine_service.disable_webhook(db, rt.owner_id, routine.id, commit=False)
+            elif action == 'enable_hmac':
+                routine, hmac_secret = await routine_service.enable_hmac_secret(db, rt.owner_id, routine.id, commit=False)
+                result = {'routine': routine_info(routine), 'hmac_secret': hmac_secret}
+            elif action == 'disable_hmac':
+                routine = await routine_service.disable_hmac_secret(db, rt.owner_id, routine.id, commit=False)
             else:
-                raise service.TeamError('invalid_input', 'Choose update, pause, resume, run_now or delete.')
-            if action not in ('run_now', 'delete'):
+                raise service.TeamError('invalid_input', 'Choose update, pause, resume, run_now, delete, enable_webhook, disable_webhook, enable_hmac or disable_hmac.')
+            if action not in ('run_now', 'delete', 'enable_webhook', 'enable_hmac'):
                 result = {'routine': routine_info(routine)}
             result['action'] = action
         elif name == 'skill_manage':
+            if team is None:
+                raise service.TeamError('no_team', 'Skill authoring via chat is only available inside a team.')
             strict(args, {'agent_id', 'request_id', 'action', 'name', 'description', 'body', 'expected_revision'})
             skill_name = agent_skills.check_name(args.get('name'))
             found = next((item for item in agent_skills.list_skills(agent.id) if item.name == skill_name), None)
@@ -227,8 +263,13 @@ async def _call(rt, run, name, args):
                 raise service.TeamError('invalid_input', 'Choose create or update.')
             await setup._authorizer(rt, run)(db)
             item = agent_skills.write_skill(agent.id, skill_name, args.get('description', ''), args.get('body', ''), enabled=False, source='agent')
-            result = {'skill': {'name': item.name, 'description': item.description, 'enabled': False, 'warnings': item.warnings},
-                      'note': 'Saved disabled. Review and enable in Agent settings; skill text grants no permissions.'}
+            result = {'skill': {'name': item.name, 'description': item.description, 'enabled': False, 'warnings': item.warnings,
+                                'before': None if found is None else {'description': found.description, 'enabled': found.enabled}},
+                      'action': args['action'],
+                      'note': 'Saved disabled. Review and enable in Agent settings; skill text grants no permissions.',
+                      'undo_note': skill_changes.UNDO_NOTE}
+            undo = skill_changes.entry(agent.id, skill_name, args['action'], found, item)
+            receipt_kind = 'skill'
         else:
             raise service.TeamError('unknown_tool', 'Unknown configuration tool.')
         if receipt_kind == 'routine':
@@ -238,16 +279,20 @@ async def _call(rt, run, name, args):
                 result['routine'] = routine_info(routine)
                 undo['hash'] = routine_changes.fingerprint(routine)
                 undo['runs'] = await routine_changes.runs_marker(db, routine.id)
-            result['undo_note'] = routine_changes.UNDO_NOTE
-        await setup._authorizer(rt, run)(db)
-        service.audit(db, team, name, agent_id=agent.id, thread_id=run.thread_id, data={'request_id': request_id})
-        db.add(TeamSetupRequest(owner_id=rt.owner_id, team_id=team.id, lead_agent_id=run.agent_id,
-                               thread_id=run.thread_id, turn_id=run.turn_id, request_id=request_id, kind=receipt_kind,
-                               plan={'_request_digest': binding}, state='applied', result=result, undo=undo, decided_at=service.now()))
+            if team is not None:
+                result['undo_note'] = routine_changes.UNDO_NOTE
+        await setup._authorizer(rt, run, solo_routine=solo_routine)(db)
+        if team is not None:
+            service.audit(db, team, name, agent_id=agent.id, thread_id=run.thread_id, data={'request_id': request_id})
+            db.add(TeamSetupRequest(owner_id=rt.owner_id, team_id=team.id, lead_agent_id=run.agent_id,
+                                   thread_id=run.thread_id, turn_id=run.turn_id, request_id=request_id, kind=receipt_kind,
+                                   plan={'_request_digest': binding}, state='applied', result=result, undo=undo, decided_at=service.now()))
         await db.commit()
     response = {**result, 'request_id': request_id, 'state': 'applied', 'replayed': False}
     if receipt_kind == 'setup':
         await run.recorder.emit('team.setup.applied', {**response, 'undo_available': True})
     if receipt_kind == 'routine':
         await run.recorder.emit('routine.change.applied', response)
+    if receipt_kind == 'skill':
+        await run.recorder.emit('skill.change.applied', {**response, 'undo_available': True})
     return response

@@ -31,6 +31,15 @@ def _clip(text: str | None, limit: int) -> str | None:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+ACTIVITY_REASONS = frozenset({"finished", "shared"})
+
+
+def group_for_reason(reason: str | None, kind: str) -> str:
+    if reason in ACTIVITY_REASONS or kind in ("routine_completed", "delegation_completed"):
+        return "activity"
+    return "for_you"
+
+
 def add(
     db: AsyncSession,
     *,
@@ -41,8 +50,20 @@ def add(
     routine_id: int | None = None,
     run_id: int | None = None,
     thread_id: int | None = None,
+    agent_id: int | None = None,
+    job_id: int | None = None,
+    work_item_id: int | None = None,
+    reason: str | None = None,
+    group_kind: str | None = None,
+    dedup_key: str | None = None,
 ) -> Notification:
     """Stage a notification in `db`'s transaction; the caller commits."""
+    resolved_reason = reason or (
+        "finished" if kind in ("routine_completed", "delegation_completed")
+        else "notice" if "fail" in kind or "miss" in kind or "interrupt" in kind
+        else "messaged"
+    )
+    resolved_group = group_kind or group_for_reason(resolved_reason, kind)
     notification = Notification(
         owner_id=owner_id,
         kind=kind,
@@ -51,6 +72,12 @@ def add(
         routine_id=routine_id,
         run_id=run_id,
         thread_id=thread_id,
+        agent_id=agent_id,
+        job_id=job_id,
+        work_item_id=work_item_id,
+        reason=resolved_reason,
+        group_kind=resolved_group,
+        dedup_key=dedup_key,
     )
     db.add(notification)
     return notification
@@ -121,3 +148,29 @@ async def mark_all_read(db: AsyncSession, owner_id: str) -> int:
     )
     await db.commit()
     return result.rowcount or 0
+
+
+async def mark_unread(db: AsyncSession, owner_id: str, notification_id: int) -> bool:
+    await begin_write(db)
+    notification = await db.get(Notification, notification_id)
+    if notification is None or notification.owner_id != owner_id:
+        await db.rollback()
+        return False
+    notification.read_at = None
+    await db.commit()
+    return True
+
+
+async def mark_done(db: AsyncSession, owner_id: str, notification_id: int) -> bool:
+    await begin_write(db)
+    notification = await db.get(Notification, notification_id)
+    if notification is None or notification.owner_id != owner_id:
+        await db.rollback()
+        return False
+    now = datetime.now(UTC)
+    if notification.read_at is None:
+        notification.read_at = now
+    if notification.done_at is None:
+        notification.done_at = now
+    await db.commit()
+    return True

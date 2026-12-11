@@ -3,7 +3,7 @@
 import { Clock, Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useT } from "@/lib/use-i18n";
-import { formatElapsed, type WorkingPhase } from "@/lib/working-status";
+import { formatElapsed, slowHintKey, type WorkingPhase } from "@/lib/working-status";
 
 // When each turn was first seen working, so the timer survives this component unmounting
 // (it is hidden while the answer streams) and carries on if the turn goes back to working.
@@ -32,15 +32,20 @@ export function WorkingStatus({ phase, turnId }: { phase: WorkingPhase; turnId: 
   }, [waiting]);
   const label =
     phase.kind === "waiting" ? t("chat.working.waiting") : phase.kind === "tool" ? t("chat.working.tool", { name: phase.name }) : t("chat.working.thinking");
+  const elapsed = (now - startedAt) / 1000;
+  const hint = waiting ? null : slowHintKey(phase, elapsed);
   return (
-    <p className="flex items-center gap-2 text-xs text-muted" role="status" aria-label={label}>
+    <div className="flex flex-col gap-1">
+    <p className="flex items-center gap-2 text-xs text-muted" role="status" aria-label={label} title={phase.kind === "thinking" ? t("chat.working.thinkingWhy") : undefined}>
       {waiting ? (
         <Clock size={13} aria-hidden="true" className="text-warning" />
       ) : (
         <Loader2 size={13} aria-hidden="true" className="animate-spin text-faint motion-reduce:animate-none" />
       )}
       <span className={waiting ? "" : "animate-pulse motion-reduce:animate-none"}>{label}…</span>
-      {!waiting && <span className="tabular-nums text-faint" aria-hidden="true">{formatElapsed((now - startedAt) / 1000)}</span>}
+      {!waiting && <span className="tabular-nums text-faint" aria-hidden="true">{formatElapsed(elapsed)}</span>}
     </p>
+    {hint && <p className="max-w-xl pl-[21px] text-xs text-faint">{t(hint)}</p>}
+    </div>
   );
 }

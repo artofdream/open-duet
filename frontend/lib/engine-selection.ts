@@ -1,4 +1,5 @@
 import type { Engine } from "./api";
+import { byFirstRunOrder } from "./engines.ts";
 
 export type EngineChoice = {
   provider: string;
@@ -6,7 +7,7 @@ export type EngineChoice = {
   effort?: string | null;
 };
 
-export const PREFERRED_ENGINE_STORAGE_KEY = "open_duet_preferred_engine";
+export const PREFERRED_ENGINE_STORAGE_KEY = "suparagent_preferred_engine";
 
 /**
  * Resolves the engine, model, and reasoning effort to start on when creating a new chat or loading the app.
@@ -69,7 +70,7 @@ export function resolveEngineModel(
   }
 
   // 2. Preferred provider is missing or unavailable: pick the first available/ready engine
-  const readyEngine = engines.find((e) => e.available);
+  const readyEngine = byFirstRunOrder(engines).find((e) => e.available);
   if (readyEngine) {
     const model = readyEngine.default_model ?? readyEngine.models[0]?.id ?? null;
     const effort = resolveEffortFor(readyEngine, model);
@@ -81,7 +82,7 @@ export function resolveEngineModel(
   }
 
   // 3. Fallback when no engine is marked available: keep the preferred provider if listed, or first
-  const fallback = engines.find((e) => e.id === preferredProvider) ?? engines[0];
+  const fallback = engines.find((e) => e.id === preferredProvider) ?? byFirstRunOrder(engines)[0];
   const model = fallback.default_model ?? fallback.models[0]?.id ?? null;
   const effort = resolveEffortFor(fallback, model);
   return {

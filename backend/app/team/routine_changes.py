@@ -8,7 +8,10 @@ from app.team import service, setup
 
 FIELDS = ('agent_id', 'name', 'prompt', 'schedule_kind', 'schedule_spec', 'timezone',
           'run_limit_minutes', 'approval_mode', 'approval_timeout_minutes',
-          'catch_up_minutes', 'retry_limit', 'retry_delay_minutes')
+          'catch_up_minutes', 'retry_limit', 'retry_delay_minutes',
+          'duration_minutes', 'computer', 'model_override', 'effort_override',
+          'same_conversation', 'results_thread_id', 'delivery_mode', 'group_id',
+          'overlap_policy', 'run_on_startup', 'max_runs', 'expires_at', 'quiet_window')
 UNDO_NOTE = ('Undo restores saved settings paused. Resume separately. It never replays runs, '
              'restores deleted history, or restores a webhook grant.')
 

@@ -1,174 +1,90 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
-import { api, ApiError } from "@/lib/api";
-import { auth } from "@/lib/auth";
-import { AuthGate, useSession } from "@/components/AuthGate";
-import { ConnectTelegram } from "@/components/ConnectTelegram";
-import { ConnectClaude } from "@/components/ConnectClaude";
-import { ConnectGitHub } from "@/components/ConnectGitHub";
-import { SubmitTask } from "@/components/SubmitTask";
-import { Banner } from "@/components/ui/Banner";
-import { SkeletonList } from "@/components/ui/Skeleton";
+import { Suspense, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { ArrowLeft, CalendarClock, Inbox } from "lucide-react";
+import { api, type Agent, type Thread } from "@/lib/api";
+import { useInboxCounts } from "@/lib/inbox-store";
+import { AuthGate } from "@/components/AuthGate";
+import { PlannerPanel } from "@/components/chat/PlannerPanel";
+import { LoadingState } from "@/components/chat/PanelState";
 
-// The original Telegram and Boat task page. It moved here when /chat became the
-// home page; nothing in it changed. It is not linked from the app: open /tasks/
-// on a server install that has Boat and Telegram configured.
+function parseTaskId(raw: string | null): number | null {
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
 export default function TasksPage() {
   return (
     <AuthGate>
-      <Home />
+      <Suspense fallback={<div className="p-6"><LoadingState rows={4} /></div>}>
+        <TasksWorkspace />
+      </Suspense>
     </AuthGate>
   );
 }
 
-function Home() {
-  // Who the web UI acts as comes from the signed-in session (docs/AUTH.md),
-  // never from this browser's storage.
-  const { session, setUserId } = useSession();
-  const userId = session?.user_id ?? null;
-  const [identityError, setIdentityError] = useState<string | null>(null);
-  // Claude is signed in inside the sandbox: tasks can be submitted.
-  const [boxId, setBoxId] = useState<string | null>(null);
-  // The sandbox exists, signed in or not: enough to connect GitHub.
-  const [sandboxId, setSandboxId] = useState<string | null>(null);
-  // null until the backend has said whether Boat sandboxes are configured.
-  const [boatEnabled, setBoatEnabled] = useState<boolean | null>(null);
-  const [boatReason, setBoatReason] = useState<string | null>(null);
-  // Set when the backend could not be reached at all (not when it answered with an error).
-  const [backendProblem, setBackendProblem] = useState<string | null>(null);
+function TasksWorkspace() {
+  const router = useRouter();
+  const params = useSearchParams();
+  const counts = useInboxCounts();
+  const [agents, setAgents] = useState<Agent[] | null>(null);
+  const [threads, setThreads] = useState<Thread[] | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    api
-      .getProviders()
-      .then((providers) => {
-        if (cancelled) return;
-        setBoatEnabled(providers.boat.enabled);
-        setBoatReason(providers.boat.reason);
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        if (err instanceof ApiError) {
-          // The backend answered but has no /providers (an older version):
-          // behave as before and show the Boat steps.
-          setBoatEnabled(true);
-          return;
-        }
-        // No answer at all: the backend is down, or the browser blocked the
-        // request because this page's address is not in FRONTEND_ORIGINS.
-        setBackendProblem(
-          `Cannot reach the backend. Check that it is running, and that this page's address (${window.location.origin}) is listed in FRONTEND_ORIGINS in backend/.env.`
-        );
-      });
-    return () => {
-      cancelled = true;
-    };
+    let alive = true;
+    void api.listAgents(false).then((list) => { if (alive) setAgents(list); }).catch(() => { if (alive) setAgents([]); });
+    void api.listThreads(false).then((list) => { if (alive) setThreads(list); }).catch(() => { if (alive) setThreads([]); });
+    return () => { alive = false; };
   }, []);
 
-  const handleLinked = async (identity: { link_code: string } | { guest: true }) => {
-    setIdentityError(null);
-    try {
-      const { user_id } = await auth.setIdentity(identity);
-      setUserId(user_id);
-    } catch (err) {
-      setIdentityError(err instanceof ApiError ? `Could not save who you are. ${err.message}` : "Could not save who you are.");
-    }
-  };
-
-  const handleReset = async () => {
-    setIdentityError(null);
-    try {
-      await auth.clearIdentity();
-    } catch (err) {
-      setIdentityError(err instanceof ApiError ? `Could not start over. ${err.message}` : "Could not start over.");
-      return;
-    }
-    setUserId(null);
-    setBoxId(null);
-    setSandboxId(null);
-  };
-
   return (
-    <div className="flex min-h-screen flex-col items-center bg-inset px-4 py-12">
-      <main className="w-full max-w-lg space-y-4">
-        <div className="mb-6 text-center">
-          <h1 className="text-xl font-semibold">Open Duet</h1>
-          <p className="text-sm text-muted">
-            Connect your accounts, then submit a task.
-          </p>
-          <Link href="/chat" className="mt-2 inline-block text-sm font-medium underline">
-            Open chat
+    <div className="flex h-dvh flex-col bg-app text-ink">
+      <header className="flex h-12 shrink-0 items-center gap-3 border-b border-line bg-surface px-4">
+        <Link
+          href="/chat"
+          className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-muted hover:bg-hover hover:text-ink"
+        >
+          <ArrowLeft size={14} aria-hidden="true" />
+          <span>Chat</span>
+        </Link>
+        <h1 className="text-sm font-semibold">Agent Tasks &amp; Board</h1>
+        <div className="ml-auto flex items-center gap-2">
+          <Link
+            href="/chat?panel=inbox"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised px-2.5 py-1 text-xs font-medium text-ink hover:bg-hover"
+          >
+            <Inbox size={13} aria-hidden="true" />
+            <span>Inbox</span>
+            {counts.for_you > 0 && (
+              <span className="rounded-full bg-warning/20 px-1.5 py-0.25 text-[10px] font-semibold tabular-nums text-warning">
+                {counts.for_you}
+              </span>
+            )}
+          </Link>
+          <Link
+            href="/automations"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised px-2.5 py-1 text-xs font-medium text-ink hover:bg-hover"
+          >
+            <CalendarClock size={13} aria-hidden="true" />
+            <span>Automations</span>
           </Link>
         </div>
-
-        {backendProblem ? (
-          <section className="rounded-lg border border-danger/50 p-5">
-            <h2 className="text-base font-semibold">Backend not reachable</h2>
-            <p className="mt-1 text-sm text-muted">{backendProblem}</p>
-          </section>
-        ) : boatEnabled === null ? (
-          <SkeletonList rows={3} />
+      </header>
+      <main className="flex min-h-0 flex-1 flex-col">
+        {agents === null || threads === null ? (
+          <div className="p-6"><LoadingState rows={5} /></div>
         ) : (
-          <>
-            <ConnectTelegram userId={userId} onLinked={handleLinked} onReset={handleReset} />
-            {identityError && <Banner tone="danger">{identityError}</Banner>}
-
-            {boatEnabled ? (
-              <>
-                {userId ? (
-                  <ConnectClaude
-                    key={userId}
-                    userId={userId}
-                    onReady={setBoxId}
-                    onSandbox={setSandboxId}
-                  />
-                ) : (
-                  <section className="rounded-lg border border-line p-5 opacity-50">
-                    <h2 className="text-base font-semibold">2. Connect Claude</h2>
-                  </section>
-                )}
-
-                {userId ? (
-                  <ConnectGitHub boxId={sandboxId} />
-                ) : (
-                  <section className="rounded-lg border border-line p-5 opacity-50">
-                    <h2 className="text-base font-semibold">3. Connect GitHub (optional)</h2>
-                  </section>
-                )}
-
-                {userId ? (
-                  <SubmitTask userId={userId} boxId={boxId} />
-                ) : (
-                  <section className="rounded-lg border border-line p-5 opacity-50">
-                    <h2 className="text-base font-semibold">4. Submit a task</h2>
-                  </section>
-                )}
-              </>
-            ) : (
-              <>
-                <section className="rounded-lg border border-line p-5">
-                  <h2 className="text-base font-semibold">Boat sandboxes are off</h2>
-                  <p className="mt-1 text-sm text-muted">
-                    Connecting Claude in a sandbox, GitHub, schedules and tool tasks need
-                    Boat. Local Claude above works without it.
-                    {boatReason ? ` (${boatReason}.)` : ""}
-                  </p>
-                </section>
-
-                {userId && (
-                  <SubmitTask
-                    userId={userId}
-                    boxId={null}
-                    step={2}
-                    showComposer={false}
-                    blockedReason="New Boat tasks are unavailable while Boat is off."
-                  />
-                )}
-              </>
-            )}
-          </>
+          <PlannerPanel
+            embedded
+            taskId={parseTaskId(params.get("task"))}
+            agents={agents}
+            threads={threads}
+            onClose={() => router.push("/chat")}
+            onOpenRoutines={() => router.push("/automations")}
+          />
         )}
       </main>
     </div>

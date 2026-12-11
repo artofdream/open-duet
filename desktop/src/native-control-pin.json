@@ -1,6 +1,12 @@
 {
-  "platform": "darwin",
-  "arch": "arm64",
-  "version": "0.28.2",
-  "manifestSha256": "4ae06a5ae50c235ad13543a60f66fd2d4e25929a452d640dd0808e79d83f7c92"
+  "platforms": {
+    "darwin-arm64": {
+      "version": "0.45.4",
+      "manifestSha256": "424ecd86ad5aab2a849bb9bebf92203903404a646b64ea2867d0792dfbf4d8a0"
+    },
+    "win32-x64": {
+      "version": "0.45.4",
+      "manifestSha256": "a0a09ee66ca18445b8ae82463dfcf20eac4d4397a68def9c6147589ed42daff0"
+    }
+  }
 }

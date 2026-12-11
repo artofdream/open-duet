@@ -7,7 +7,14 @@ from sqlalchemy import func, select
 
 from app.db.models import Routine, RoutineRun, WorkColumn, WorkItem, WorkItemRun
 from app.routers.threads import get_runtime
-from app.schemas.work_item import BoardResponse, ColumnResponse, WorkCreate, WorkResponse, WorkUpdate
+from app.schemas.work_item import (
+    BoardResponse,
+    ColumnResponse,
+    WorkCreate,
+    WorkMoveRequest,
+    WorkResponse,
+    WorkUpdate,
+)
 from app.services import routine_schedule, work_planner as service
 from app.services.local_access_policy import require_local_access
 from app.schemas.work_item import WorkRunCreate, WorkRunResponse, WorkEventResponse
@@ -69,7 +76,24 @@ async def items(board_id: int, archived: bool = False, rt=Depends(get_runtime)):
 @router.post("/items", response_model=WorkResponse, status_code=201)
 async def create_item(payload: WorkCreate, rt=Depends(get_runtime)):
     async with rt.session() as db:
-        return await service.create_item(db, rt.owner_id, payload.model_dump())
+        saved = await service.create_item(db, rt.owner_id, payload.model_dump())
+        return (await work_execution.with_status(db, rt.owner_id, [saved]))[0]
+
+
+@router.post("/items/{item_id}/move", response_model=WorkResponse)
+async def move_item(item_id: int, payload: WorkMoveRequest, rt=Depends(get_runtime)):
+    async with rt.session() as db:
+        saved = await service.move_item(
+            db,
+            rt,
+            rt.owner_id,
+            item_id,
+            payload.revision,
+            payload.move,
+            result=payload.result,
+            answer=payload.answer,
+        )
+        return (await work_execution.with_status(db, rt.owner_id, [saved]))[0]
 
 
 @router.get("/items/{item_id}", response_model=WorkResponse)
@@ -93,52 +117,22 @@ async def update_item(item_id: int, payload: WorkUpdate, rt=Depends(get_runtime)
 
 
 @router.get("/routine-calendar")
-async def routine_calendar(start: AwareDatetime, end: AwareDatetime, rt=Depends(get_runtime)):
+async def routine_calendar(
+    start: AwareDatetime,
+    end: AwareDatetime,
+    agent_id: int | None = None,
+    rt=Depends(get_runtime),
+):
+    from app.services import routine_calendar_service
     if end <= start or end - start > timedelta(days=62):
         raise service.error(422, "Choose a calendar window of at most 62 days")
-    events, warnings = [], []
-    now = datetime.now(UTC)
     async with rt.session() as db:
-        routines = (await db.scalars(select(Routine).where(Routine.owner_id == rt.owner_id).order_by(Routine.id))).all()
-        for routine in routines:
-            if len(events) >= MAX_PROJECTED_EVENTS:
-                warnings.append(f"Showing the first {MAX_PROJECTED_EVENTS:,} scheduled occurrences. Choose a shorter window to see more.")
-                break
-            if routine.paused or routine.schedule_kind == "manual":
-                continue
-            cursor = max(start, now) - timedelta(microseconds=1)
-            try:
-                capacity = min(500, MAX_PROJECTED_EVENTS - len(events))
-                for _ in range(capacity):
-                    at = routine_schedule.next_after(routine.schedule_kind, routine.schedule_spec, routine.timezone, cursor)
-                    if at is None or at >= end:
-                        break
-                    events.append(dict(id=f"routine-{routine.id}-{at.isoformat()}", kind="routine",
-                                       routine_id=routine.id, title=routine.name, at=at,
-                                       state="scheduled", thread_id=None))
-                    cursor = at
-                else:
-                    if capacity == 500:
-                        warnings.append(f"{routine.name}: showing the first 500 occurrences in this window.")
-                    else:
-                        warnings.append(f"Showing the first {MAX_PROJECTED_EVENTS:,} scheduled occurrences. Choose a shorter window to see more.")
-                        break
-            except (routine_schedule.InvalidSchedule, KeyError, ValueError):
-                warnings.append(f"{routine.name}: the schedule could not be read.")
-        at_column = func.coalesce(RoutineRun.scheduled_for, RoutineRun.created_at)
-        runs = (await db.execute(select(RoutineRun, Routine.name).join(Routine, Routine.id == RoutineRun.routine_id)
-            .where(Routine.owner_id == rt.owner_id, at_column >= start, at_column < end)
-            .order_by(at_column).limit(2001))).all()
-        if len(runs) > 2000:
-            warnings.append("Showing the first 2,000 routine runs in this window.")
-        # A run receipt supersedes a projection for the same occurrence.
-        receipts = {(run.routine_id, run.scheduled_for) for run, _ in runs[:2000]}
-        events = [e for e in events if (e["routine_id"], e["at"]) not in receipts]
-        for run, name in runs[:2000]:
-            events.append(dict(id=f"run-{run.id}", kind="run", routine_id=run.routine_id, title=name,
-                               at=run.scheduled_for or run.created_at, state=run.state, thread_id=run.thread_id))
-        task_links = dict((await db.execute(select(WorkItemRun.routine_id, WorkItemRun.work_item_id)
-            .where(WorkItemRun.owner_id == rt.owner_id))).all())
-        for event in events:
-            event["work_item_id"] = task_links.get(event["routine_id"])
-    return {"events": sorted(events, key=lambda e: e["at"]), "warnings": warnings}
+        return await routine_calendar_service.build_calendar(
+            db,
+            rt.owner_id,
+            start,
+            end,
+            agent_id=agent_id,
+            include_paused=False,
+            max_projected=MAX_PROJECTED_EVENTS,
+        )

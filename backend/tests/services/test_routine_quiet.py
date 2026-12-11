@@ -167,3 +167,11 @@ async def test_unknown_truncated_or_paginated_source_coverage_stays_visible(worl
     receipt.result = metadata
     staged, notes = await settle(world)
     assert staged and notes and run.outcome == ("source_failed" if metadata == {"coverage_complete": False} else "unknown")
+
+
+async def test_saving_the_run_record_does_not_break_a_verified_quiet_run(world):
+    db, _, run, turn, _ = world
+    db.add(Event(thread_id=run.thread_id, turn_id=turn.id, seq=1, type="tool.started", data={"name": "mcp__team__routine_record_run"}))
+    await db.flush()
+    await settle(world)
+    assert run.outcome == "no_change"

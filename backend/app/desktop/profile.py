@@ -13,7 +13,7 @@ settings object is built from it at import time.
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DATABASE_FILE_NAME = "open-dots.db"
+DATABASE_FILE_NAME = "suparagent.db"
 WORKSPACE_DIR_NAME = "local"
 
 
@@ -44,6 +44,10 @@ class DesktopProfile:
             # by default; calls the CLI asks about wait for an app approval.
             "LOCAL_EXECUTION_ENABLED": True,
             "LOCAL_TOOLS_ENABLED": True,
+            # Approved motion graphics renders on this computer (app/computers/host_motion.py). Hosted
+            # deployments never use this profile, and HOST_EXECUTION_DISABLED still wins.
+            "HOST_MOTION_ENABLED": True,
+            "LOCAL_BROWSER_ENABLED": True,
             "LOCAL_WORKSPACE_ROOT": str(self.data_dir / WORKSPACE_DIR_NAME),
             "LOCAL_CLAUDE_CLI_PATH": self.claude_cli_path,
             "FRONTEND_ORIGINS": self.origin,

@@ -37,9 +37,13 @@ from tests.services.thread_harness import (  # noqa: F401
 def codex(monkeypatch, tmp_path):
     folder = tmp_path / "codex"
     folder.mkdir()
-    exe = tmp_path / "codex-bin"
-    exe.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE} \"$@\"\n")
-    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    if sys.platform == "win32":
+        exe = tmp_path / "codex-bin.cmd"
+        exe.write_text(f'@echo off\r\n"{sys.executable}" "{FAKE}" %*\r\n')
+    else:
+        exe = tmp_path / "codex-bin"
+        exe.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE} \"$@\"\n")
+        exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("FAKE_CODEX_DIR", str(folder))
     monkeypatch.setattr(codex_adapter, "resolve_codex_executable", lambda: exe)
     workspace = tmp_path / "ws"
@@ -162,12 +166,12 @@ async def test_without_a_permit_the_computer_refuses_even_if_codex_calls_it(rt, 
 
 async def test_reads_go_through_the_gate_without_a_card(rt, sessions, codex, docker):  # noqa: F811
     _, _, thread, workspace = await codex_agent_with_computer(rt, sessions, docker)
-    (workspace / "README.md").write_text("hello from the folder\n")
+    (workspace / "README.md").write_bytes(b"hello from the folder\n")
     codex.plan(step("read_file", {"path": "README.md"}))
     await rt.send_turn(thread.id, "read")
     await finished(sessions, thread.id)
     result = next(e for e in codex.log() if e.get("event") == "mcp_result")
-    assert result["content"] == "hello from the folder\n"
+    assert result["content"].replace("\r\n", "\n") == "hello from the folder\n"
     async with sessions() as db:
         approvals = await store.list_approvals(db, thread.id)
     assert [(a.tool, a.status) for a in approvals] == [("mcp__computer__read_file", "allowed")]
@@ -201,12 +205,99 @@ async def test_another_server_is_never_approved_during_a_computer_turn(rt, sessi
     assert codex.answers()[0]["result"] == {"action": "decline"}
 
 
-async def test_native_desktop_control_stays_claude_only(rt, sessions, codex):
+async def test_codex_native_desktop_issues_epoch_permits_and_redacts(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
+    from app.computers import native
     from app.services.provider_adapter import TurnContext
 
-    ctx = TurnContext.__new__(TurnContext)
-    ctx.__dict__.update(computer=SimpleNamespace(provider="native"), provider_state=None, resume=False)
-    outcome = await CodexAdapter().run_turn(ctx, None, None)
-    assert outcome.status == "failed" and outcome.error_code == "engine_without_computers"
+    grants_dir = tmp_path / "grants"
+    grants_dir.mkdir()
+    (grants_dir / "connection.json").write_text('{"port":12345,"token":"turn-tok"}', encoding="utf-8")
+
+    monkeypatch.setattr(native, "request", lambda _conn, body: {"generation": 9} if body.get("method") == "epoch" else {})
+    ctx = TurnContext(
+        thread_id=1,
+        turn_id=1,
+        prompt="Open Notepad",
+        workspace=tmp_path,
+        model=None,
+        provider_session_id=None,
+        provider_state=None,
+        resume=False,
+        history=(),
+        computer=SimpleNamespace(provider="native", grants_dir=grants_dir),
+    )
+    events = []
+
+    class _Sink:
+        lost = False
+
+        async def emit(self, kind, payload):
+            events.append((kind, payload))
+            return True
+
+    class _Gate:
+        def __init__(self):
+            self.handles = []
+
+        async def open(self, **kwargs):
+            handle = SimpleNamespace(**kwargs)
+            self.handles.append(handle)
+            return handle
+
+        async def decide(self, handle):
+            from app.services.provider_adapter import Decision
+            return Decision("allow")
+
+    class _Clock:
+        def pause(self):
+            pass
+
+        def resume(self):
+            pass
+
+    responses = []
+
+    class _Rpc:
+        def respond(self, rid, result):
+            responses.append((rid, result))
+
+    turn = codex_adapter._CodexTurn(ctx, _Sink(), _Gate(), tmp_path / "codex", None)
+    turn.clock = _Clock()
+    turn.rpc = _Rpc()
+
+    await turn._item_started(
+        {
+            "type": "mcpToolCall",
+            "id": "call-launch",
+            "server": codex_adapter.COMPUTER_SERVER,
+            "tool": "native_launch_app",
+            "arguments": {"name": "Notepad"},
+        }
+    )
+    await turn._server_request(
+        {
+            "id": 77,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "serverName": codex_adapter.COMPUTER_SERVER,
+                "message": "Allow tool native_launch_app",
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "tool_params": {"name": "Notepad"},
+                },
+            },
+        }
+    )
+    for task in list(turn.answering):
+        await task
+    assert responses == [(77, {"action": "accept", "content": {}})]
+    permit = json.loads(next(p for p in grants_dir.iterdir() if p.name != "connection.json").read_text(encoding="utf-8"))
+    assert permit == {"generation": 9, "tool": "native_launch_app", "arguments": {"name": "Notepad"}}
+
+    await turn._item_started({"type": "mcpToolCall", "id": "call-1", "server": codex_adapter.COMPUTER_SERVER, "tool": "native_type_text", "arguments": {"pid": 5, "text": "secret"}})
+    await turn._item_completed({"type": "mcpToolCall", "id": "call-1", "status": "completed", "result": {"content": [{"type": "text", "text": "private ax tree"}]}})
+    assert events[0][1]["input"] == {"name": "Notepad"}
+    assert events[1][1]["input"] == {"pid": 5, "text": "[redacted]"}
+    assert events[2][1]["output"] == "Native desktop result omitted from history for privacy."

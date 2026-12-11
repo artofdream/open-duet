@@ -15,9 +15,13 @@ from app.services.boat_adapter import (
     BoatClaudeAdapter,
     Process,
     ProcessState,
+    RunResult,
     SandboxUnavailable,
     build_command,
+    data_tool_names,
+    mcp_config,
 )
+from app.services.boat_data_bootstrap import paths_for
 from app.services.provider_adapter import TurnContext
 
 
@@ -114,8 +118,8 @@ async def test_a_turn_runs_in_the_accounts_box_and_streams_events():
     assert sink.events[0][1]["name"] == "Bash" and sink.events[1][1]["output"] == "a.txt"
     box, command = boxes.commands[0]
     assert box == "bx_00000001"
-    assert command.startswith("mkdir -p open-dots-work && cd open-dots-work && claude -p ")
-    assert boxes.files[(box, ".open-dots/prompt-11.txt")] == "say hello"  # the prompt never goes on the command line
+    assert command.startswith("mkdir -p suparagent-work && cd suparagent-work && claude -p ")
+    assert boxes.files[(box, ".suparagent/prompt-11.txt")] == "say hello"  # the prompt never goes on the command line
     assert "say hello" not in command
 
 
@@ -218,3 +222,190 @@ def test_nothing_in_the_hosted_path_spawns_a_host_process(monkeypatch):
 
     assert asyncio.run(go()).status == "succeeded"
     assert sys.modules["subprocess"].Popen is forbidden  # the guard was in place for the whole run
+
+
+# --- the Data workspace in the sandbox ------------------------------------------------------
+
+HELPER = paths_for("/home/user", "/usr/bin/python3")
+
+
+def data_context(**overrides) -> TurnContext:
+    ctx = context(**overrides)
+    ctx.data_agent_id = 5  # the runtime names the agent whose Data workspace the turn mounts
+    ctx.data_prompt_note = "DATA-NOTE: use the data tools"
+    return ctx
+
+
+def ensure_ok(calls):
+    async def ensure(boxes, box):
+        calls.append(box)
+        return HELPER
+
+    return ensure
+
+
+def _base_args(**extra):
+    return dict(session_id="s", resume=False, prompt_path=".suparagent/p.txt", model=None, approval_mode="ask",
+                instructions=None, **extra)
+
+
+def test_the_command_is_unchanged_without_the_data_helper():
+    command = build_command(**_base_args())
+    assert "--mcp-config" not in command and "--allowedTools" not in command
+    assert "--strict-mcp-config" in command and "--tools Read,Write,Edit,Glob,Grep,Bash" in command
+
+
+def test_the_data_helper_adds_one_mcp_config_and_allows_only_its_tools_but_stays_strict():
+    command = build_command(**_base_args(mcp_config_path="/home/user/.suparagent/mcp-11.json",
+                                         data_tools=data_tool_names("ask")))
+    assert "--mcp-config /home/user/.suparagent/mcp-11.json" in command
+    assert "--allowedTools mcp__data__data_load,mcp__data__data_describe,mcp__data__data_sql," in command
+    assert command.count("--strict-mcp-config") == 1  # nothing else can mount
+    assert command.index("--mcp-config") < command.index("--strict-mcp-config")
+    assert "--tools Read,Write,Edit,Glob,Grep,Bash" in command  # built-in tools are unchanged
+
+
+def test_plan_mode_keeps_only_the_data_tools_that_do_not_load_or_export():
+    assert data_tool_names("plan") == ["mcp__data__data_describe", "mcp__data__data_sql", "mcp__data__data_show"]
+    assert "mcp__data__data_load" in data_tool_names("ask") and "mcp__data__data_export" in data_tool_names(None)
+
+
+def test_the_mcp_config_declares_exactly_one_server_for_one_agent():
+    config = json.loads(mcp_config(HELPER.mcp_server(5)))
+    assert list(config["mcpServers"]) == ["data"]
+    server = config["mcpServers"]["data"]
+    assert server["command"] == "/usr/bin/python3" and server["args"] == [HELPER.bundle, "mcp"]
+    assert server["env"]["SUPARAGENT_DATA_AGENT_ID"] == "5" and server["env"]["SUPARAGENT_DATA_MAILBOX"] == HELPER.mailbox
+
+
+@pytest.mark.asyncio
+async def test_a_turn_with_the_helper_mounts_the_data_server_and_the_prompt_note():
+    boxes, calls, sink = FakeBoxes(), [], Sink()
+    outcome = await adapter(boxes, data_helper=True, ensure_helper=ensure_ok(calls)).run_turn(data_context(), sink, None)
+    assert outcome.status == "succeeded" and calls == ["bx_00000001"]
+    box, command = boxes.commands[0]
+    config = json.loads(boxes.files[(box, ".suparagent/mcp-11.json")])
+    assert config["mcpServers"]["data"]["env"]["SUPARAGENT_DATA_AGENT_ID"] == "5"
+    assert "--mcp-config /home/user/.suparagent/mcp-11.json" in command
+    assert "mcp__data__data_sql" in command and "DATA-NOTE" in command
+    assert "engine.notice" not in [t for t, _ in sink.events]
+
+
+@pytest.mark.asyncio
+async def test_the_agents_own_instructions_and_the_data_note_both_reach_the_system_prompt():
+    boxes = FakeBoxes()
+    ctx = data_context(instructions="Be brief.")
+    await adapter(boxes, data_helper=True, ensure_helper=ensure_ok([])).run_turn(ctx, Sink(), None)
+    command = boxes.commands[0][1]
+    assert "Be brief." in command and "DATA-NOTE" in command
+
+
+@pytest.mark.asyncio
+async def test_a_helper_that_cannot_install_costs_the_person_nothing_but_a_notice():
+    async def broken(boxes, box):
+        raise SandboxUnavailable("Python is not installed in your sandbox")
+
+    boxes, sink = FakeBoxes(), Sink()
+    outcome = await adapter(boxes, data_helper=True, ensure_helper=broken).run_turn(data_context(), sink, None)
+    assert outcome.status == "succeeded" and outcome.result == "Hello from the box"
+    command = boxes.commands[0][1]
+    assert "--mcp-config" not in command and "DATA-NOTE" not in command and "--allowedTools" not in command
+    notices = [d for t, d in sink.events if t == "engine.notice"]
+    assert len(notices) == 1 and notices[0]["code"] == "data_helper_unavailable"
+    assert "Python is not installed" in notices[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_helper_error_also_degrades_instead_of_failing_the_turn():
+    async def crashes(boxes, box):
+        raise ImportError("no module named app.sandbox_data")
+
+    boxes, sink = FakeBoxes(), Sink()
+    outcome = await adapter(boxes, data_helper=True, ensure_helper=crashes).run_turn(data_context(), sink, None)
+    assert outcome.status == "succeeded" and "--mcp-config" not in boxes.commands[0][1]
+    assert [t for t, _ in sink.events].count("engine.notice") == 1
+
+
+@pytest.mark.asyncio
+async def test_the_helper_is_not_touched_when_it_is_off_or_the_turn_names_no_agent():
+    calls = []
+    boxes = FakeBoxes()
+    await adapter(boxes, data_helper=False, ensure_helper=ensure_ok(calls)).run_turn(data_context(), Sink(), None)
+    boxes2 = FakeBoxes()
+    await adapter(boxes2, data_helper=True, ensure_helper=ensure_ok(calls)).run_turn(context(), Sink(), None)
+    assert calls == []
+    assert all("--mcp-config" not in c for _, c in boxes.commands + boxes2.commands)
+
+
+@pytest.mark.asyncio
+async def test_the_setting_turns_the_helper_on_when_the_adapter_is_not_pinned(monkeypatch):
+    calls = []
+    boxes = FakeBoxes()
+    monkeypatch.setattr(settings, "HOSTED_DATA_VIA_BOAT", True, raising=False)
+    await adapter(boxes, ensure_helper=ensure_ok(calls)).run_turn(data_context(), Sink(), None)
+    assert calls == ["bx_00000001"]
+    boxes2, calls2 = FakeBoxes(), []
+    monkeypatch.setattr(settings, "HOSTED_DATA_VIA_BOAT", False, raising=False)
+    await adapter(boxes2, ensure_helper=ensure_ok(calls2)).run_turn(data_context(), Sink(), None)
+    assert calls2 == []
+
+
+@pytest.mark.asyncio
+async def test_the_sdk_boxes_read_a_missing_file_as_none_and_run_a_command_to_the_end(monkeypatch):
+    from boat_sdk.exceptions import ApiException
+
+    from app.services import box_operations
+    from app.services.boat_adapter import SdkBoatBoxes
+
+    class Result:
+        def __init__(self, data):
+            self.data = data
+            self.content = data.get("content")
+
+        def to_json(self):
+            return json.dumps(self.data)
+
+    class Service:
+        def read_file(self, box_id, path):
+            if path == "missing":
+                raise ApiException(status=404, reason="Not Found")
+            if path == "boom":
+                raise ApiException(status=500, reason="Server Error")
+            return Result({"content": "text"})
+
+        def run_command(self, box_id, command, timeout_seconds=30, detached=False):
+            assert detached is False and timeout_seconds == 600  # capped like detached commands
+            return Result({"stdout": "out", "stderr": "err", "exitCode": 3})
+
+    monkeypatch.setattr(box_operations, "ascii_box_service", Service())
+    boxes = SdkBoatBoxes()
+    assert await boxes.read_file("bx", "missing") is None
+    assert await boxes.read_file("bx", "there") == "text"
+    with pytest.raises(SandboxUnavailable):
+        await boxes.read_file("bx", "boom")
+    assert await boxes.run("bx", "ls", 9999) == RunResult(3, "outerr")
+
+
+@pytest.mark.asyncio
+async def test_a_missing_file_on_a_real_box_reads_as_none(monkeypatch):
+    """A real Boat box answers a missing file with HTTP 400 and an ENOENT message (observed), not 404."""
+    from boat_sdk.exceptions import ApiException
+
+    from app.services import boat_adapter, box_operations
+
+    def missing(box_id, path):
+        exc = ApiException(status=400, reason="Bad Request")
+        exc.body = '{"ok":false,"message":"ENOENT: no such file or directory, stat \'/home/user/x\'"}'
+        raise exc
+
+    def broken(box_id, path):
+        exc = ApiException(status=400, reason="Bad Request")
+        exc.body = '{"ok":false,"message":"path escapes the sandbox"}'
+        raise exc
+
+    boxes = boat_adapter.SdkBoatBoxes()
+    monkeypatch.setattr(box_operations.ascii_box_service, "read_file", missing)
+    assert await boxes.read_file("bx_1", "suparagent-work/x") is None
+    monkeypatch.setattr(box_operations.ascii_box_service, "read_file", broken)
+    with pytest.raises(boat_adapter.SandboxUnavailable):
+        await boxes.read_file("bx_1", "suparagent-work/x")

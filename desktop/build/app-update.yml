@@ -1,0 +1,4 @@
+provider: github
+owner: Anil-matcha
+repo: suparagent
+releaseType: prerelease

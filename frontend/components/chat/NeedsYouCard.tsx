@@ -15,7 +15,12 @@ export function NeedsYouCard({ item }: { item: NeedsYouItem }) {
     <section aria-label={item.title} className="space-y-2 rounded-field border border-line p-3 text-sm">
       <header className="flex items-baseline justify-between gap-2">
         <h2 className="font-semibold">{item.title}</h2>
-        <span className="text-xs text-muted">{item.subtitle}</span>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-muted">{item.subtitle}</span>
+          <Link href="/chat?panel=inbox" className="text-xs font-medium text-accent hover:underline">
+            Open Inbox
+          </Link>
+        </div>
       </header>
       {item.rows.length === 0 ? (
         <p className="text-xs text-muted">{item.emptyText}</p>

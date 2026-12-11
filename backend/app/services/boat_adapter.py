@@ -14,6 +14,11 @@ Limits of this first version, stated rather than hidden:
   process, so `ask` runs with `dontAsk` (tools that need permission are refused), `accept_edits`
   with `acceptEdits`, and `plan` with `plan`.
 - No agent computer, images, team tools, memory search or connected-apps tools yet.
+- The Data workspace (DuckDB) runs in the sandbox too, when the helper is on: a daemon in the box holds the agents'
+  databases (data_remote_protocol.py, boat_data_bootstrap.py) and a stdio MCP server `data` talks to it. The data
+  tools run without a prompt, because the sandbox is the isolation boundary and a detached turn cannot ask; plan mode
+  keeps only the three that do not load or export. If the helper cannot be installed the turn runs without the tools
+  and says so (an `engine.notice` event) instead of failing.
 - Engine sign-in is the existing /sandboxes/{box}/auth flow; this adapter only checks that a
   credential is stored and puts it on the box before a turn.
 """
@@ -22,10 +27,11 @@ import asyncio
 import json
 import shlex
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Awaitable, Callable, NamedTuple, Protocol
 from uuid import uuid4
 
 from app.core.logging import get_logger
+from app.services import data_remote_protocol as data_proto
 from app.services.local_claude_stream import StreamNormalizer, ToolEvent
 from app.services.provider_adapter import (
     Capabilities,
@@ -39,12 +45,16 @@ logger = get_logger(__name__)
 
 POLL_SECONDS = 1.5
 TURN_TIMEOUT_SECONDS = 1800
-WORK_DIR = "open-dots-work"
+WORK_DIR = data_proto.WORK_DIR  # one source of truth for where things live on the box
 CREDENTIAL_PROVIDER = "claude"
 SIGN_IN_REASON = "Connect your Claude account in Settings → Engines to use your private sandbox."
 # `ask` cannot be answered from inside a detached command, so tools that need permission are refused.
-_PERMISSION_MODES = {"ask": "dontAsk", "accept_edits": "acceptEdits", "plan": "plan"}
+_PERMISSION_MODES = {"ask": "dontAsk", "accept_edits": "acceptEdits", "approve_for_me": "auto", "plan": "plan",
+                     "full_access": "bypassPermissions"}
 TOOL_NAMES = "Read,Write,Edit,Glob,Grep,Bash"
+DATA_SERVER = "data"
+# Plan mode must not change anything: only the tools that read or show, like the local approval path (data_bridge).
+_DATA_READ_TOOLS = ("data_describe", "data_sql", "data_show")
 
 
 class SandboxUnavailable(RuntimeError):
@@ -55,6 +65,13 @@ class SandboxUnavailable(RuntimeError):
 class Process:
     process_id: int
     log_path: str
+
+
+class RunResult(NamedTuple):
+    """A command that ran to the end: its exit code (None if Boat did not report one) and combined output."""
+
+    exit_code: int | None
+    output: str
 
 
 @dataclass
@@ -82,6 +99,25 @@ class BoatBoxes(Protocol):
 
     async def kill(self, box_id: str, process: Process) -> None: ...
 
+    async def read_file(self, box_id: str, path: str) -> str | None:
+        """A file's text, or None when it does not exist. Relative paths resolve like `write_file`'s."""
+
+    async def run(self, box_id: str, command: str, timeout_seconds: int) -> RunResult:
+        """Run a command to the end (not detached) and return how it finished."""
+
+
+def data_tool_names(approval_mode: str | None) -> list[str]:
+    """The `mcp__data__*` tools a turn may call without a prompt. Plan mode gets only the read-style three."""
+    from app.services.data_types import DATA_TOOL_NAMES
+
+    names = _DATA_READ_TOOLS if approval_mode == "plan" else tuple(DATA_TOOL_NAMES)
+    return [f"mcp__{DATA_SERVER}__{n}" for n in names]
+
+
+def mcp_config(server: dict[str, Any]) -> str:
+    """The --mcp-config file's text: exactly one server, `data`."""
+    return json.dumps({"mcpServers": {DATA_SERVER: server}}, indent=2)
+
 
 def current_user() -> str:
     from app.db import tenant_schema
@@ -90,7 +126,8 @@ def current_user() -> str:
 
 
 def build_command(*, session_id: str, resume: bool, prompt_path: str, model: str | None,
-                  approval_mode: str | None, instructions: str | None) -> str:
+                  approval_mode: str | None, instructions: str | None,
+                  mcp_config_path: str | None = None, data_tools: list[str] | None = None) -> str:
     args = ["claude", "-p", "--verbose", "--include-partial-messages", "--output-format", "stream-json",
             "--resume" if resume else "--session-id", session_id]
     if model:
@@ -98,7 +135,13 @@ def build_command(*, session_id: str, resume: bool, prompt_path: str, model: str
     if instructions:
         args += ["--append-system-prompt", instructions]
     args += ["--permission-mode", _PERMISSION_MODES.get(approval_mode or "ask", "dontAsk"),
-             "--tools", TOOL_NAMES, "--strict-mcp-config", "--disable-slash-commands"]
+             "--tools", TOOL_NAMES]
+    if mcp_config_path:
+        # `--strict-mcp-config` stays: only the servers in this one file mount, nothing from the box's own settings.
+        args += ["--mcp-config", mcp_config_path]
+        if data_tools:
+            args += ["--allowedTools", ",".join(data_tools)]
+    args += ["--strict-mcp-config", "--disable-slash-commands"]
     # The prompt is read from a file on the box, never placed on the command line.
     quoted = " ".join(shlex.quote(a) for a in args)
     return f"mkdir -p {WORK_DIR} && cd {WORK_DIR} && {quoted} < {shlex.quote('../' + prompt_path)}"
@@ -113,12 +156,37 @@ class BoatClaudeAdapter:
     needs_config = False
 
     def __init__(self, boxes: BoatBoxes, key: str = "claude", *, poll_seconds: float = POLL_SECONDS,
-                 timeout_seconds: int = TURN_TIMEOUT_SECONDS, user=current_user) -> None:
+                 timeout_seconds: int = TURN_TIMEOUT_SECONDS, user=current_user,
+                 data_helper: bool | None = None,
+                 ensure_helper: Callable[[BoatBoxes, str], Awaitable[Any]] | None = None) -> None:
         self.key = key
         self._boxes = boxes
         self._poll = poll_seconds
         self._timeout = timeout_seconds
         self._user = user
+        # None follows settings.HOSTED_DATA_VIA_BOAT at turn time; True/False pins it (tests).
+        self._data_helper = data_helper
+        self._ensure_helper = ensure_helper
+
+    def _data_wanted(self, ctx: TurnContext) -> int | None:
+        """The agent whose Data workspace this turn mounts, or None. The runtime names the agent in
+        `ctx.data_agent_id`; without it (or with the helper off) the turn runs as before."""
+        on = self._data_helper
+        if on is None:
+            from app.core.config import settings
+
+            on = bool(getattr(settings, "HOSTED_DATA_VIA_BOAT", False))
+        agent_id = getattr(ctx, "data_agent_id", None)
+        return int(agent_id) if on and agent_id is not None else None
+
+    async def _mount_data(self, box: str, agent_id: int, turn_id: int, mcp_path: str) -> str:
+        """Install or revive the helper and write this turn's MCP config. Returns the config's absolute path."""
+        ensure = self._ensure_helper
+        if ensure is None:
+            from app.services.boat_data_bootstrap import ensure_data_helper as ensure
+        helper = await ensure(self._boxes, box)
+        await self._boxes.write_file(box, mcp_path, mcp_config(helper.mcp_server(agent_id)))
+        return f"{helper.base}/{mcp_path}"
 
     def new_session_id(self) -> str:
         return str(uuid4())
@@ -148,14 +216,31 @@ class BoatClaudeAdapter:
             return failed(f"Your private sandbox is not available: {exc}", "sandbox_unavailable")
 
         session_id = ctx.provider_session_id or self.new_session_id()
-        prompt_path = f".open-dots/prompt-{ctx.turn_id}.txt"
+        prompt_path = f".suparagent/prompt-{ctx.turn_id}.txt"
+        instructions, mcp_path, data_tools, notice = ctx.instructions, None, None, None
+        agent_id = self._data_wanted(ctx)
+        if agent_id is not None:
+            try:
+                mcp_path = await self._mount_data(box, agent_id, ctx.turn_id, f".suparagent/mcp-{ctx.turn_id}.json")
+                data_tools = data_tool_names(ctx.approval_mode)
+                note = getattr(ctx, "data_prompt_note", None)
+                instructions = "\n\n".join(part for part in (ctx.instructions, note) if part) or None
+            except Exception as exc:  # noqa: BLE001  a missing helper must never cost the person their turn
+                logger.exception("the data helper could not be mounted in the sandbox", turn_id=ctx.turn_id)
+                mcp_path, data_tools = None, None
+                notice = {"code": "data_helper_unavailable",
+                          "text": f"The Data workspace is not available in this turn: {exc}"}
         command = build_command(session_id=session_id, resume=ctx.resume, prompt_path=prompt_path,
-                                model=ctx.model, approval_mode=ctx.approval_mode, instructions=ctx.instructions)
+                                model=ctx.model, approval_mode=ctx.approval_mode, instructions=instructions,
+                                mcp_config_path=mcp_path, data_tools=data_tools)
         try:
             await self._boxes.write_file(box, prompt_path, ctx.prompt)
             process = await self._boxes.start(box, command, self._timeout)
         except SandboxUnavailable as exc:
             return failed(f"Your private sandbox is not available: {exc}", "sandbox_unavailable")
+        if notice is not None and not sink.lost:
+            # After the engine has started, so the run counts as accepted; the person sees why there are no data tools.
+            await sink.emit("engine.notice", notice)
 
         normalizer = StreamNormalizer(max_text_bytes=2_000_000)
         seen = 0  # complete log lines already fed to the parser
@@ -311,6 +396,31 @@ class SdkBoatBoxes:
             await self._call("run_command", box_id, f"kill {int(process.process_id)} 2>/dev/null; true")
         except SandboxUnavailable:
             pass
+
+    async def read_file(self, box_id: str, path: str) -> str | None:
+        from boat_sdk.exceptions import ApiException
+        from fastapi.concurrency import run_in_threadpool
+
+        from app.services.box_operations import ascii_box_service
+
+        try:
+            result = await run_in_threadpool(ascii_box_service.read_file, box_id, path)
+        except ApiException as exc:
+            # A real Boat box answers a missing file with 400 and an ENOENT message, not 404.
+            if exc.status == 404 or (exc.status == 400 and "ENOENT" in str(getattr(exc, "body", "") or "")):
+                return None
+            raise SandboxUnavailable(f"{exc.status} {exc.reason}") from exc
+        return result.content or ""
+
+    async def run(self, box_id: str, command: str, timeout_seconds: int) -> RunResult:
+        result = await self._call("run_command", box_id, command, timeout_seconds=min(timeout_seconds, 600),
+                                  detached=False)
+        data = json.loads(result.to_json())
+        # Field names of a finished command are not pinned down by anything in this repo; accept the likely ones.
+        out = data.get("stdout") if data.get("stdout") is not None else data.get("output")
+        err = data.get("stderr") or ""
+        code = data.get("exitCode") if data.get("exitCode") is not None else data.get("exit_code")
+        return RunResult(code, f"{out or ''}{err}")
 
     async def stop_idle(self, idle_seconds: int = 900) -> int:
         """Stop this schema's sandboxes that no turn has touched for `idle_seconds`. Returns how many."""

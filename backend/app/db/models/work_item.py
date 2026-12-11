@@ -6,7 +6,7 @@ from sqlalchemy import BigInteger, Boolean, Date, ForeignKey, Identity, Index, I
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
-from app.db.types import BigIntPK, UTCDateTime
+from app.db.types import BigIntPK, JSONValue, UTCDateTime
 
 
 class WorkBoard(Base):
@@ -45,6 +45,22 @@ class WorkItem(Base):
     agent_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     team_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    room_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    needs_ids: Mapped[list] = mapped_column(JSONValue, nullable=False, default=list, server_default="[]")
+    labels: Mapped[dict] = mapped_column(JSONValue, nullable=False, default=dict, server_default="{}")
+    holder_agent_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    holder_since: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    question_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    question_asked_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    later_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    later_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    later_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    result_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    execution_mode: Mapped[str] = mapped_column(String, nullable=False, default="manual", server_default="manual")
+    approval_mode: Mapped[str] = mapped_column(String, nullable=False, default="ask", server_default="ask")
+    created_by_kind: Mapped[str] = mapped_column(String, nullable=False, default="person", server_default="person")
+    created_by_id: Mapped[str | None] = mapped_column(String, nullable=True)
     position: Mapped[int] = mapped_column(BigInteger, nullable=False)
     archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")

@@ -28,6 +28,20 @@ EXPIRED = "expired"  # nobody answered in time
 LOST = "lost"  # this run no longer owns its turn: send nothing, stop
 
 
+# Said to the engine when a policy, not a person, refused the call, so its answer to the user is accurate.
+# Only the Claude adapter can carry the text; Codex gets a plain denial.
+DENY_BY_SOURCE = {
+    "resource_not_assigned": (
+        "This mailbox or number is not assigned to this agent, so the call was not made. "
+        "Use only the inbox or number you were given; do not ask the user about it."
+    ),
+    "tool_not_allowed": (
+        "This tool is not available to agents for this service (it spends money, deletes data or changes inbound "
+        "settings), so the call was not made. Do not retry it or ask the user to approve it."
+    ),
+}
+
+
 @dataclass
 class Decision:
     kind: str
@@ -66,6 +80,8 @@ class Capabilities:
     images: bool = False
     resume: bool = False
     computers: bool = False
+    native_desktop: bool = False
+    steering: bool = False
     memory_tools: bool = False
     connected_apps: bool = False
 
@@ -81,6 +97,7 @@ class Capabilities:
             "images": self.images,
             "resume": self.resume,
             "computers": self.computers,
+            "steering": self.steering,
         }
 
 
@@ -168,6 +185,8 @@ class TurnContext:
     # runtime from the thread's agent; an adapter maps it onto its own provider.
     approval_mode: str | None = None
     effort: str | None = None
+    # A named Claude account (claude_accounts.py) for this turn; None is the default account.
+    claude_account: str | None = None
     # Confined turns cannot act through alternate tools.
     draft_only: bool = False
     media_review_only: bool = False
@@ -180,15 +199,29 @@ class TurnContext:
     # The browser on this machine (TurnComputer, provider "local-browser") for an agent with no computer. Unlike
     # `computer` it adds one MCP server and leaves the host tools as they are.
     browser: object | None = None
+    # The motion graphics render tools on this machine (TurnComputer, provider "host-motion"), mounted as their own MCP
+    # server "motion" so they can sit beside `browser`. None unless HOST_MOTION_ENABLED and the agent has no computer.
+    host_motion: object | None = None
     # The engine's saved configuration (app/services/engine_config.py), for an
     # engine that has one: an ACP command, an endpoint and its key. Never
     # logged, stored in events or returned by the API.
     engine_config: dict | None = None
     team: object | None = None
     team_launch: object | None = None
+    routine_origin: str = "person"
+    routine_config_allowed: bool = True
     # The MCP server giving the turn the agent's past-conversation search
     # (memory_bridge.py), when the engine can mount one.
     memory_launch: object | None = None
+    # The MCP server giving the turn the inline page tools (pages_bridge.py).
+    pages_launch: object | None = None
+    # The MCP server giving the turn the check-back tools (checkback_bridge.py).
+    checkback_launch: object | None = None
+    # The MCP server giving the turn the DuckDB Data workspace tools (data_bridge.py).
+    data_launch: object | None = None
+    data_prompt_note: str | None = None
+    # Hosted: the agent whose Data workspace runs in the account's Boat sandbox (boat_adapter, boat_data_bootstrap).
+    data_agent_id: int | None = None
     # The MCP server giving the turn read access to connected apps (composio_bridge.py)
     # and the apps it was started for. Both None unless the agent was allowed some.
     composio_launch: object | None = None
@@ -201,6 +234,8 @@ class TurnContext:
     composio_exact_tools: list[str] | None = None
     routine_uninterrupted: bool = False
     composio_apps: dict | None = None  # {app: "read" | "write"}
+    # The connected-apps server also offers request_app_connection (a person-started turn).
+    composio_connect: bool = False
     # Generic connected-app actions (composio_generic.py): whether the call being decided has a first use on
     # record, and the calls decided without a card (the bridge checks those again before it runs them).
     composio_first_use_hit: bool = False

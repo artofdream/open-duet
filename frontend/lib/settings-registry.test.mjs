@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { INTEGRATIONS, integrationAnchors } from "./integrations.ts";
 import { SETTINGS_PAGES } from "./settings-nav.ts";
 import {
   rankSettings,
@@ -14,14 +15,33 @@ const pageMarkupFiles = [
   "../components/settings/GeneralSettings.tsx",
   "../components/settings/ProfileSettings.tsx",
   "../components/settings/EnginesSettings.tsx",
+  "../components/settings/ChannelsSettings.tsx",
   "../components/settings/ApprovalsSettings.tsx",
+  "../components/settings/NotificationsSettings.tsx",
   "../components/settings/AccountSettings.tsx",
+  "../components/settings/IntegrationsSettings.tsx",
+  "../components/settings/integrations/blocks.tsx",
+  "../components/settings/integrations/SlackPanel.tsx",
+  "../components/settings/integrations/DiscordPanel.tsx",
 ];
 
 const renderedPageMarkup = pageMarkupFiles.map((file) => readFileSync(new URL(file, import.meta.url), "utf8"));
-const idsInMarkup = renderedPageMarkup.flatMap((source) =>
+const literalIds = renderedPageMarkup.flatMap((source) =>
   [...source.matchAll(/(?:^|\s)id="([^"]+)"/g)].map((match) => match[1]),
 );
+// The Integrations page draws one block per manifest and gives it the manifest's anchor. Count those
+// anchors only while the panel still renders them, so removing the attribute fails this test.
+const integrationPanel = readFileSync(new URL("../components/settings/integrations/IntegrationPanel.tsx", import.meta.url), "utf8");
+const slackPanel = readFileSync(new URL("../components/settings/integrations/SlackPanel.tsx", import.meta.url), "utf8");
+const discordPanel = readFileSync(new URL("../components/settings/integrations/DiscordPanel.tsx", import.meta.url), "utf8");
+const manifestAnchors = [
+  ...(integrationPanel.includes("id={manifest.anchorId}") ? INTEGRATIONS.filter((item) => item.kind === "tools").flatMap(integrationAnchors) : []),
+  ...(slackPanel.includes("id={manifest.anchorId}") && slackPanel.includes("id={manifest.chatAnchorId}")
+    ? INTEGRATIONS.filter((item) => item.id === "slack").flatMap(integrationAnchors) : []),
+  ...(discordPanel.includes("id={manifest.anchorId}") && discordPanel.includes("id={manifest.chatAnchorId}")
+    ? INTEGRATIONS.filter((item) => item.id === "discord").flatMap(integrationAnchors) : []),
+];
+const idsInMarkup = [...literalIds, ...manifestAnchors];
 const settingIdsInMarkup = idsInMarkup.filter((id) => id.startsWith("setting-"));
 
 test("registry entries are complete and have unique ids and anchors", () => {
@@ -48,6 +68,8 @@ test("every registry anchor exists in settings page markup and no settings ancho
 test("search ranks likely settings first and searches titles plus keywords", () => {
   assert.equal(rankSettings("theme")[0]?.entry.id, "general-appearance");
   assert.equal(rankSettings("api key")[0]?.entry.id, "engine-api-key");
+  assert.equal(rankSettings("telegram")[0]?.entry.id, "channels-telegram");
+  assert.equal(rankSettings("channels")[0]?.entry.id, "channels-telegram");
   assert.ok(rankSettings("approvals").some(({ entry }) => entry.page === "approvals"));
   assert.deepEqual(rankSettings("   "), []);
 });

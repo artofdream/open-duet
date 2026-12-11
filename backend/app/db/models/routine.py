@@ -14,7 +14,13 @@ ROUTINE_RUN_STATES = (
 )
 ACTIVE_RUN_STATES = ("queued", "running", "needs_input")
 # "retry" is a new attempt of a failed run (Routine.retry_limit).
-ROUTINE_TRIGGERS = ("schedule", "manual", "webhook", "retry")
+ROUTINE_TRIGGERS = ("schedule", "manual", "webhook", "retry", "app_event", "startup", "limit_reset")
+# The triggers whose runs read connected apps like a scheduled run (BL-177). A webhook run does not: its text is outside text.
+SCHEDULED_TRIGGERS = ("schedule", "manual", "app_event")
+ROUTINE_APP_TRIGGERS = ("schedule", "manual", "app_event", "startup", "limit_reset")
+ROUTINE_DELIVERY_MODES = ("run", "post")
+OVERLAP_POLICIES = ("skip", "queue")
+WEBHOOK_ATTEMPT_OUTCOMES = ("accepted", "captured", "duplicate", "ignored", "rejected")
 
 
 class Routine(Base):
@@ -41,6 +47,9 @@ class Routine(Base):
     paused: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=expression.false()
     )
+    # Optional new-mail trigger beside the schedule (BL-177): {"app": "gmail", "account_id": ..., "query": ...,
+    # "debounce_minutes": 5, "max_runs_per_day": 12, "quiet": {"from": "20:00", "to": "07:00"}}. Null = none.
+    app_event: Mapped[dict | None] = mapped_column(JSONValue, nullable=True)
     # Why the app paused it (agent gone), not set when a person pauses it.
     paused_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     next_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
@@ -68,6 +77,32 @@ class Routine(Base):
     # SHA-256 hex of the webhook secret; null means the webhook is off. The
     # secret itself is never stored.
     webhook_secret_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    duration_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=30, server_default="30")
+    computer: Mapped[str | None] = mapped_column(String, nullable=True)
+    model_override: Mapped[str | None] = mapped_column(String, nullable=True)
+    effort_override: Mapped[str | None] = mapped_column(String, nullable=True)
+    same_conversation: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=expression.false()
+    )
+    results_thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    delivery_mode: Mapped[str] = mapped_column(String, nullable=False, default="run", server_default="run")
+    group_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    overlap_policy: Mapped[str] = mapped_column(String, nullable=False, default="skip", server_default="skip")
+    run_on_startup: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=expression.false()
+    )
+    max_runs: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    quiet_window: Mapped[dict | None] = mapped_column(JSONValue, nullable=True)
+    webhook_event_types: Mapped[list] = mapped_column(JSONValue, nullable=False, default=list, server_default="[]")
+    webhook_payload_filter: Mapped[dict] = mapped_column(JSONValue, nullable=False, default=dict, server_default="{}")
+    webhook_hmac_secret_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    webhook_hmac_secret_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    webhook_max_pending: Mapped[int] = mapped_column(Integer, nullable=False, default=3, server_default="3")
+    webhook_delivery_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    failure_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    skipped_runs: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    last_skipped_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime, server_default=func.now(), nullable=False
@@ -94,6 +129,15 @@ class RoutineRun(Base):
             unique=True,
             sqlite_where=text("trigger = 'schedule'"),
             postgresql_where=text("trigger = 'schedule'"),
+        ),
+        # One queued wake per time slot for a routine woken by new mail (BL-177).
+        Index(
+            "uq_routine_run_app_event_slot",
+            "routine_id",
+            "scheduled_for",
+            unique=True,
+            sqlite_where=text("trigger = 'app_event'"),
+            postgresql_where=text("trigger = 'app_event'"),
         ),
         # A failed run gets at most one new attempt, so two schedulers that
         # both settle it cannot both queue a retry.
@@ -130,6 +174,8 @@ class RoutineRun(Base):
     retry_of: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    seen_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    trigger_payload: Mapped[dict | None] = mapped_column(JSONValue, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime, server_default=func.now(), nullable=False
     )
@@ -172,3 +218,61 @@ class WebhookReceipt(Base):
         BigInteger, ForeignKey("routine_run.id", ondelete="CASCADE"), nullable=False
     )
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+
+
+class RoutineWebhookAttempt(Base):
+    """Recent inbound webhook delivery log (accepted, duplicate, ignored, rejected)."""
+
+    __tablename__ = "routine_webhook_attempt"
+    __table_args__ = (
+        Index("ix_routine_webhook_attempt_routine_created", "routine_id", "created_at"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, Identity(always=True), primary_key=True)
+    routine_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("routine.id", name="fk_routine_webhook_attempt_routine_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    outcome: Mapped[str] = mapped_column(String, nullable=False)
+    status_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    delivery_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    preview: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    run_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, server_default=func.now(), nullable=False
+    )
+
+
+class CalendarCall(Base):
+    """Scheduled multi-agent room call displayed and managed on the Automations calendar."""
+
+    __tablename__ = "calendar_call"
+    __table_args__ = (
+        Index("ix_calendar_call_owner_next_run", "owner_id", "next_run_at"),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, Identity(always=True), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String, nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    agent_ids: Mapped[list] = mapped_column(JSONValue, nullable=False, default=list, server_default="[]")
+    schedule_kind: Mapped[str] = mapped_column(String, nullable=False, default="once", server_default="once")
+    schedule_spec: Mapped[dict] = mapped_column(JSONValue, nullable=False, default=dict, server_default="{}")
+    timezone: Mapped[str] = mapped_column(String, nullable=False, default="UTC", server_default="UTC")
+    duration_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=30, server_default="30")
+    room_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=expression.false())
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )

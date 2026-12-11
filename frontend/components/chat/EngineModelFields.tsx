@@ -19,6 +19,7 @@ export function EngineModelFields({
   disabled = false,
   lockProvider = false,
   hasComputer = false,
+  showEffort = true,
   defaultLabel,
 }: {
   engines: Engine[];
@@ -29,6 +30,7 @@ export function EngineModelFields({
   disabled?: boolean;
   lockProvider?: boolean;
   hasComputer?: boolean;
+  showEffort?: boolean;
   defaultLabel?: string;
 }) {
   const listId = useId();
@@ -158,23 +160,36 @@ export function EngineModelFields({
         </span>
       </label>
 
-      {supportsEffort && currentModel && currentModel.supported_reasoning_efforts && (
+      {showEffort && supportsEffort && currentModel && currentModel.supported_reasoning_efforts && (
         <div className="pt-1">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-muted">Effort</span>
-            <div className="inline-flex rounded-lg bg-inset p-1 border border-line gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-muted">Reasoning</span>
+              {effort && (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onChange(provider, model, null)}
+                  className="cursor-pointer text-[11px] text-muted underline hover:text-ink disabled:opacity-50"
+                >
+                  Clear variant selection
+                </button>
+              )}
+            </div>
+            <div className="inline-flex rounded-lg border border-line bg-inset p-1 gap-1" role="group" aria-label="Reasoning effort">
               {currentModel.supported_reasoning_efforts.map((eff) => {
                 const isSelected = activeEffort?.toLowerCase() === eff.toLowerCase();
                 return (
                   <button
                     key={eff}
                     type="button"
+                    aria-pressed={isSelected}
                     disabled={disabled}
                     onClick={() => handleEffortChange(eff)}
                     className={cn(
-                      "px-3 py-1 text-xs rounded-md font-medium capitalize transition-all duration-150 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50",
+                      "px-2.5 py-1 text-xs rounded-md font-medium capitalize transition-all duration-150 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50",
                       isSelected
-                        ? "bg-raised text-ink shadow-sm ring-1 ring-line/50 font-semibold"
+                        ? "border border-accent/45 bg-raised text-ink shadow-sm font-semibold"
                         : "text-muted hover:text-ink hover:bg-hover/50"
                     )}
                   >

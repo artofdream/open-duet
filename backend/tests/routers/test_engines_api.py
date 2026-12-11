@@ -225,3 +225,18 @@ async def test_engine_preference_api(api, tmp_path, monkeypatch):
 
     bad_res = await api.put("/api/v1/engines/preference", json={"provider": "nonexistent_engine"})
     assert bad_res.status_code == 404
+
+
+async def test_refresh_engine_models_endpoint(api):
+    called = []
+
+    async def refresh_models():
+        called.append(True)
+        api.rt.adapters["acp"].models = []
+
+    api.rt.adapters["acp"].refresh_models = refresh_models
+    res = await api.post("/api/v1/engines/acp/refresh-models")
+    assert res.status_code == 200
+    assert res.json()["id"] == "acp"
+    assert called == [True]
+    assert (await api.post("/api/v1/engines/nope/refresh-models")).status_code == 404

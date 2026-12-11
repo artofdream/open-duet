@@ -525,3 +525,42 @@ async def test_report_threads_are_listed_with_chats_and_by_their_own_kind(squad,
         chats = await thread_store.list_threads(db, owner)
         only = await thread_store.list_threads(db, owner, kind=notices.NOTICE_KIND)
     assert notices.INCIDENT_TITLE in {t.title for t in chats} and [t.title for t in only] == [notices.INCIDENT_TITLE]
+
+
+# -- routine runs that never reach a turn ------------------------------------------------
+
+async def routine_on_team(squad, sessions, owner, monkeypatch, local=True):
+    from datetime import UTC, datetime
+    from app.services import routine_service
+    rt, engine, lead, one, two = squad
+    now = datetime(2026, 10, 17, 9, 0, tzinfo=UTC)
+    scheduler = routine_service.RoutineScheduler(runtime=rt, clock=lambda: now)
+    monkeypatch.setattr(settings, 'LOCAL_EXECUTION_ENABLED', local)
+    data = {'agent_id': one.id, 'name': 'Daily report', 'prompt': 'Say hello', 'schedule_kind': 'manual', 'schedule_spec': {}}
+    async with sessions() as db:
+        routine = await routine_service.create_routine(db, owner, data, now=now)
+        run = await routine_service.run_now(db, owner, routine.id, now=now)
+    return rt, lead, one, scheduler, run, now
+
+
+async def test_routine_that_cannot_start_reaches_the_lead(squad, sessions, owner, monkeypatch):
+    rt, lead, one, scheduler, run, now = await routine_on_team(squad, sessions, owner, monkeypatch, local=False)
+    await scheduler.tick()
+    await settled(rt)
+    [row] = await rows(sessions, owner, 'incident')
+    assert (row.kind, row.subject_agent_id, row.already_notified) == ('routine_failed', one.id, True)
+    assert 'LOCAL_EXECUTION_ENABLED' in row.detail
+    home = await notices_thread(sessions, owner)
+    assert home.agent_id == lead.id and row.status == 'delivered'
+
+
+async def test_routine_cut_off_before_a_turn_reaches_the_lead(squad, sessions, owner, monkeypatch):
+    from app.db.models import RoutineRun
+    rt, lead, one, scheduler, run, now = await routine_on_team(squad, sessions, owner, monkeypatch)
+    async with sessions() as db:
+        await db.execute(update(RoutineRun).where(RoutineRun.id == run.id).values(state='running', started_at=now))
+        await db.commit()
+    await scheduler.tick()
+    await settled(rt)
+    [row] = await rows(sessions, owner, 'incident')
+    assert (row.kind, row.subject_agent_id) == ('interrupted', one.id)

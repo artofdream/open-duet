@@ -29,7 +29,7 @@ export function HistoryExport() {
       const url = URL.createObjectURL(await res.blob());
       const link = document.createElement("a");
       link.href = url;
-      link.download = `open-dots-history-${new Date().toISOString().slice(0, 10)}.zip`;
+      link.download = `suparagent-history-${new Date().toISOString().slice(0, 10)}.zip`;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 0);
       toast("Export saved to your downloads.");
@@ -40,8 +40,8 @@ export function HistoryExport() {
     }
   }
 
-  return <section className="space-y-3 rounded-lg border border-line p-5">
-    <h3 className="font-semibold">Your history</h3>
+  return <section className="space-y-3 rounded-card border border-line bg-raised p-5 shadow-card">
+    <h3 className="text-title font-semibold">Your history</h3>
     <p className="text-xs text-muted">Save a copy of your agents, conversations and attachment names to a ZIP file. It never includes engine sign-ins, your account sign-in or attached files, and it stays on this computer.</p>
     {error && <Banner tone="danger">{error}</Banner>}
         <Button loading={busy} onClick={() => void exportHistory()}>{busy ? "Preparing…" : "Export my history"}</Button>

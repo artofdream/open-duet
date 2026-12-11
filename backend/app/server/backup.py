@@ -2,7 +2,7 @@
 
 What is in an archive, each under its own top-level folder:
 
-    database/open-dots.db   a consistent copy of the SQLite database (SQLite's own backup API)
+    database/suparagent.db   a consistent copy of the SQLite database (SQLite's own backup API)
     attachments/            files attached to messages
     decisions/              the decision log
     memory-state/           the notes journal and the proposed-notes queue
@@ -22,6 +22,7 @@ it only fills an empty data folder, and checks the archive before it changes any
 
 import hashlib
 import json
+import struct
 import os
 import shutil
 import sqlite3
@@ -34,11 +35,17 @@ from pathlib import Path
 
 FORMAT = 1
 MANIFEST = "manifest.json"
-DATABASE_NAME = "open-dots.db"
+DATABASE_NAME = "suparagent.db"
 PARTS = ("database", "attachments", "decisions", "memory-state", "workspace")
-ARCHIVE_PREFIX = "open-dots-backup-"
+ARCHIVE_PREFIX = "suparagent-backup-"
 WORKSPACE_TABLES = ("agent", "computer", "thread")  # tables with a workspace_path column
 LEASE_SUFFIXES = (".lease", ".lock")  # the data-folder lease sits beside the database; it is not data
+
+
+ENC_MAGIC = b"ODBKENC1"  # first bytes of a password-protected archive
+ENC_SUFFIX = ".enc"
+ENC_CHUNK = 1024 * 1024
+_SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2 ** 15, 8, 1
 
 
 class BackupError(Exception):
@@ -143,7 +150,7 @@ def _check_database(path: Path) -> str | None:
         try:
             row = connection.execute("SELECT version_num FROM alembic_version").fetchone()
         except sqlite3.Error:
-            raise BackupError("This is not an Open Duet database (it has no schema version).") from None
+            raise BackupError("This is not an Suparagent database (it has no schema version).") from None
         return row[0] if row else None
     except sqlite3.DatabaseError as exc:
         raise BackupError(f"The database file cannot be read ({exc}).") from None
@@ -160,11 +167,90 @@ def _tar_filter(info: tarfile.TarInfo, executable: bool = False) -> tarfile.TarI
     return info
 
 
+def _derive_key(passphrase: str, salt: bytes) -> bytes:
+    if not passphrase:
+        raise BackupError("The backup password is empty.")
+    return hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P,
+                          maxmem=128 * 1024 * 1024, dklen=32)
+
+
+def is_encrypted(path: Path) -> bool:
+    try:
+        with Path(path).open("rb") as handle:
+            return handle.read(len(ENC_MAGIC)) == ENC_MAGIC
+    except OSError:
+        return False
+
+
+def _chunk_nonce(prefix: bytes, index: int) -> bytes:
+    return prefix + struct.pack(">Q", index)
+
+
+def encrypt_file(source: Path, target: Path, passphrase: str) -> None:
+    """Chunked AES-256-GCM (key from scrypt). Each chunk is authenticated with its position and whether it
+    is the last, so reordering, dropping or truncating chunks is detected."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    salt, prefix = os.urandom(16), os.urandom(4)
+    gcm = AESGCM(_derive_key(passphrase, salt))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    with source.open("rb") as reader, os.fdopen(os.open(target, flags, 0o600), "wb") as out:
+        out.write(ENC_MAGIC + salt + prefix)
+        block = reader.read(ENC_CHUNK)
+        index = 0
+        while True:
+            following = reader.read(ENC_CHUNK)
+            last = not following
+            out.write(gcm.encrypt(_chunk_nonce(prefix, index), block, b"\x01" if last else b"\x00"))
+            if last:
+                break
+            block, index = following, index + 1
+
+
+def decrypt_file(source: Path, target: Path, passphrase: str) -> None:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    wrong = BackupError("The password is wrong, or the backup is damaged. Nothing was restored.")
+    with source.open("rb") as reader:
+        header = reader.read(len(ENC_MAGIC) + 20)
+        if len(header) != len(ENC_MAGIC) + 20 or not header.startswith(ENC_MAGIC):
+            raise BackupError("This is not a password-protected Suparagent backup.")
+        salt, prefix = header[len(ENC_MAGIC):len(ENC_MAGIC) + 16], header[-4:]
+        gcm = AESGCM(_derive_key(passphrase, salt))
+        size = ENC_CHUNK + 16
+        block, index = reader.read(size), 0
+        with target.open("wb") as out:
+            while True:
+                following = reader.read(size)
+                last = not following
+                try:
+                    out.write(gcm.decrypt(_chunk_nonce(prefix, index), block, b"\x01" if last else b"\x00"))
+                except InvalidTag:
+                    raise wrong from None
+                if last:
+                    break
+                block, index = following, index + 1
+
+
+def plan_backup(*, skip_workspaces: bool = False) -> list[dict]:
+    """Exactly what a backup copies: each part, where it lives, and whether it exists now.
+    Use it to copy the same things by hand (and the key, which is never in an archive)."""
+    where = locations()
+    out = []
+    for name in PARTS:
+        if skip_workspaces and name == "workspace":
+            continue
+        path = where[name]
+        out.append({"part": name, "path": str(path), "exists": path.exists(), "kind": "file" if name == "database" else "folder"})
+    return out
+
+
 def default_output_dir(database: Path) -> Path:
     return database.parent / "backups"
 
 
-def create_backup(out_dir: Path | None = None, *, skip_workspaces: bool = False) -> BackupReport:
+def create_backup(out_dir: Path | None = None, *, skip_workspaces: bool = False, passphrase: str | None = None) -> BackupReport:
     from app.server.database import newest_revision
 
     where = locations()
@@ -217,6 +303,8 @@ def create_backup(out_dir: Path | None = None, *, skip_workspaces: bool = False)
                     base = Path(current)
                     kept = []
                     for directory in sorted(directories):
+                        if directory == "data-tmp":
+                            continue
                         if (base / directory).is_symlink():
                             skipped.append(f"{name}/{(base / directory).relative_to(folder).as_posix()} (a link)")
                         else:
@@ -227,6 +315,8 @@ def create_backup(out_dir: Path | None = None, *, skip_workspaces: bool = False)
                     info = _tar_filter(tar.gettarinfo(str(base), arc_dir))
                     tar.addfile(info)
                     for file_name in sorted(files):
+                        if file_name.endswith(".duckdb.wal") or file_name.endswith(".duckdb.tmp"):
+                            continue
                         path = base / file_name
                         label = f"{name}/{path.relative_to(folder).as_posix()}"
                         if path.is_symlink() or not path.is_file():
@@ -251,7 +341,19 @@ def create_backup(out_dir: Path | None = None, *, skip_workspaces: bool = False)
             info.size = len(payload)
             info.mtime = int(datetime.now(UTC).timestamp())
             tar.addfile(_tar_filter(info), fileobj=_Bytes(payload))
-        os.replace(partial, archive)
+        if passphrase:
+            archive = archive.with_name(archive.name + ENC_SUFFIX)
+            if archive.exists():
+                raise BackupError(f"{archive} already exists; wait a second and run it again.")
+            sealed = out_dir / (archive.name + ".part")
+            try:
+                encrypt_file(partial, sealed, passphrase)
+                os.replace(sealed, archive)
+            finally:
+                sealed.unlink(missing_ok=True)
+            partial.unlink(missing_ok=True)
+        else:
+            os.replace(partial, archive)
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
@@ -314,7 +416,7 @@ def _read_manifest(tar: tarfile.TarFile) -> dict:
     try:
         member = tar.getmember(MANIFEST)
     except KeyError:
-        raise BackupError("This is not an Open Duet backup (it has no manifest).") from None
+        raise BackupError("This is not an Suparagent backup (it has no manifest).") from None
     handle = tar.extractfile(member)
     try:
         manifest = json.loads(handle.read().decode("utf-8")) if handle else None
@@ -422,7 +524,7 @@ def _check_key(database: Path) -> None:
                          "TOKEN_ENCRYPTION_KEYS. Use the key the backup was made with. Nothing was restored.")
 
 
-def restore_backup(archive: Path) -> RestoreReport:
+def restore_backup(archive: Path, passphrase: str | None = None) -> RestoreReport:
     from alembic.script import ScriptDirectory
 
     from app.core import data_lease
@@ -433,14 +535,29 @@ def restore_backup(archive: Path) -> RestoreReport:
     archive = Path(archive).expanduser()
     if not archive.is_file():
         raise BackupError(f"There is no backup file at {archive}.")
+    encrypted = is_encrypted(archive)
+    if encrypted and not passphrase:
+        raise BackupError("This backup is password-protected. Provide its password.")
     _targets_are_free(where)
     try:
         lease = data_lease.acquire(where["database"])  # a running server holds it; this also stops one starting meanwhile
     except data_lease.DataDirInUse as exc:
         raise BackupError(f"The server is running, and a restore must not happen under it. Stop it first. ({exc})") from None
     staging: Path | None = None
+    staging_root: Path | None = None
     placed: list[tuple[Path, Path]] = []
     try:
+        if encrypted:
+            staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=where["database"].parent))
+            os.chmod(staging, 0o700)
+            plain = staging / "archive.tar.gz"
+            decrypt_file(archive, plain, passphrase)
+            archive = plain
+            staging_root = staging
+            staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=where["database"].parent))
+            os.chmod(staging, 0o700)
+        else:
+            staging_root = None
         try:
             tar = tarfile.open(archive, "r:gz")
         except (tarfile.TarError, OSError) as exc:
@@ -448,8 +565,9 @@ def restore_backup(archive: Path) -> RestoreReport:
         with tar:
             try:
                 manifest = _read_manifest(tar)
-                staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=where["database"].parent))
-                os.chmod(staging, 0o700)
+                if staging is None:
+                    staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=where["database"].parent))
+                    os.chmod(staging, 0o700)
                 parts = _stage(tar, manifest, staging)
             except (tarfile.TarError, EOFError, OSError) as exc:
                 raise BackupError(f"The archive could not be read all the way through ({exc}). Nothing was restored.") from None
@@ -458,7 +576,7 @@ def restore_backup(archive: Path) -> RestoreReport:
         revision = _check_database(staged_db)
         known = {script.revision for script in ScriptDirectory.from_config(_config()).walk_revisions()}
         if revision is not None and revision not in known:
-            raise BackupError("The backup was made by a newer version of Open Duet (its database revision is unknown here). "
+            raise BackupError("The backup was made by a newer version of Suparagent (its database revision is unknown here). "
                               "Update the code first. Nothing was restored.")
         _check_key(staged_db)
 
@@ -493,4 +611,209 @@ def restore_backup(archive: Path) -> RestoreReport:
     finally:
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
+        if staging_root is not None:
+            shutil.rmtree(staging_root, ignore_errors=True)
         lease.release()
+
+
+EXCLUSION_NOTES = (
+    "The installation encryption key (TOKEN_ENCRYPTION_KEYS) stays on this machine.",
+    "Engine login homes (~/.claude, ~/.codex, Antigravity OAuth tokens) stay in their own folders.",
+    "Project folders outside the workspace root, symbolic links, and OS keychains are excluded.",
+)
+PENDING_RESTORE_DIR = ".pending-restore"
+
+
+def _count_part(path: Path, is_file: bool) -> PartReport:
+    if is_file:
+        return PartReport(files=1, bytes=path.stat().st_size) if path.is_file() else PartReport()
+    if not path.is_dir():
+        return PartReport()
+    files, total = 0, 0
+    for current, dirs, filenames in os.walk(path, followlinks=False):
+        base = Path(current)
+        dirs[:] = [d for d in dirs if not (base / d).is_symlink()]
+        for fn in filenames:
+            candidate = base / fn
+            if candidate.is_file() and not candidate.is_symlink():
+                try:
+                    total += candidate.stat().st_size
+                    files += 1
+                except OSError:
+                    pass
+    return PartReport(files=files, bytes=total)
+
+
+def estimate_backup() -> dict:
+    """Estimate live workspace backup parts, file counts, and byte sizes."""
+    where = locations()
+    parts: dict[str, dict[str, int]] = {}
+    total_files, total_bytes = 0, 0
+    for name in PARTS:
+        report = _count_part(where[name], is_file=(name == "database"))
+        parts[name] = {"files": report.files, "bytes": report.bytes}
+        total_files += report.files
+        total_bytes += report.bytes
+    return {
+        "database_exists": where["database"].is_file(),
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "parts": parts,
+        "exclusions": list(EXCLUSION_NOTES),
+    }
+
+
+def _open_decrypted_tar(archive: Path, passphrase: str | None, temp_dir: Path) -> tuple[tarfile.TarFile, bool]:
+    encrypted = is_encrypted(archive)
+    if encrypted and not passphrase:
+        raise BackupError("This backup is password-protected. Provide its password.")
+    tar_path = archive
+    if encrypted:
+        tar_path = temp_dir / "archive.tar.gz"
+        decrypt_file(archive, tar_path, passphrase or "")
+    try:
+        return tarfile.open(tar_path, "r:gz"), encrypted
+    except (tarfile.TarError, OSError) as exc:
+        raise BackupError(f"{archive.name} is not a readable backup archive ({exc}).") from None
+
+
+def _table_counts(database: Path) -> dict[str, int]:
+    connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    counts = {"agents": 0, "threads": 0, "messages": 0, "rooms": 0}
+    try:
+        for key, table in (("agents", "agent"), ("threads", "thread"), ("messages", "turn"), ("rooms", "room")):
+            try:
+                counts[key] = int(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+            except sqlite3.Error:
+                pass
+    finally:
+        connection.close()
+    return counts
+
+
+def preview_backup(archive: Path, passphrase: str | None = None) -> dict:
+    """Validate and inspect an archive's manifest and SQLite summary without modifying live data."""
+    from alembic.script import ScriptDirectory
+    from app.server.database import _config, newest_revision
+
+    archive = Path(archive).expanduser()
+    if not archive.is_file():
+        raise BackupError(f"There is no backup file at {archive}.")
+    temp = Path(tempfile.mkdtemp(prefix=".preview-"))
+    os.chmod(temp, 0o700)
+    try:
+        tar, encrypted = _open_decrypted_tar(archive, passphrase, temp)
+        with tar:
+            manifest = _read_manifest(tar)
+            member = tar.getmember(f"database/{DATABASE_NAME}")
+            staged_db = temp / DATABASE_NAME
+            source = tar.extractfile(member)
+            if source is None:
+                raise BackupError("The archive has no readable database.")
+            with staged_db.open("wb") as out:
+                shutil.copyfileobj(source, out, 1024 * 1024)
+            revision = _check_database(staged_db)
+            known = {script.revision for script in ScriptDirectory.from_config(_config()).walk_revisions()}
+            compatible = revision is None or revision in known
+            key_matches = True
+            key_error: str | None = None
+            try:
+                _check_key(staged_db)
+            except KeyProblem as exc:
+                key_matches = False
+                key_error = str(exc)
+            counts = _table_counts(staged_db)
+            parts = manifest.get("parts") or {}
+            total_files = sum(int((p or {}).get("files", 0)) for p in parts.values())
+            total_bytes = sum(int((p or {}).get("bytes", 0)) for p in parts.values())
+            warnings: list[str] = []
+            if not compatible:
+                warnings.append("This archive came from a newer database schema revision. Update Suparagent before restoring.")
+            if not key_matches and key_error:
+                warnings.append(key_error)
+            if not manifest.get("workspaces_included", True):
+                warnings.append("Workspace folders were omitted when this backup was created.")
+            return {
+                "created_at": manifest.get("created_at"),
+                "encrypted": encrypted,
+                "database_revision": revision,
+                "older_than_code": revision != newest_revision(),
+                "compatible": compatible and key_matches,
+                "workspaces_included": bool(manifest.get("workspaces_included", True)),
+                "counts": {**counts, "files": total_files, "bytes": total_bytes},
+                "parts": parts,
+                "exclusions": list(EXCLUSION_NOTES),
+                "warnings": warnings,
+            }
+    except KeyError:
+        raise BackupError("The archive has no database.") from None
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise BackupError(f"Could not inspect the backup archive ({exc}).") from None
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def stage_pending_restore(archive: Path, data_dir: Path, passphrase: str | None = None) -> dict:
+    """Validate an archive and stage its verified tar.gz for restore on next startup."""
+    summary = preview_backup(archive, passphrase)
+    if not summary["compatible"]:
+        reason = summary["warnings"][0] if summary["warnings"] else "The backup is incompatible with this installation."
+        raise BackupError(reason)
+    pending_dir = data_dir / PENDING_RESTORE_DIR
+    shutil.rmtree(pending_dir, ignore_errors=True)
+    pending_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staged_tar = pending_dir / "archive.tar.gz"
+    if is_encrypted(archive):
+        decrypt_file(archive, staged_tar, passphrase or "")
+    else:
+        shutil.copyfile(archive, staged_tar)
+    os.chmod(staged_tar, 0o600)
+    (pending_dir / "marker.json").write_text(
+        json.dumps({"staged_at": datetime.now(UTC).isoformat(timespec="seconds"), "summary": summary}),
+        encoding="utf-8",
+    )
+    os.chmod(pending_dir / "marker.json", 0o600)
+    return summary
+
+
+def apply_pending_restore(data_dir: Path, backup_dir: Path) -> RestoreReport | None:
+    """Apply a staged restore before the database opens, keeping a pre-restore safety copy."""
+    pending_dir = data_dir / PENDING_RESTORE_DIR
+    staged_tar = pending_dir / "archive.tar.gz"
+    if not staged_tar.is_file():
+        return None
+    where = locations()
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    safety = backup_dir / f"pre-restore-{stamp}"
+    safety.mkdir(parents=True, exist_ok=True, mode=0o700)
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for name in PARTS:
+            target = where[name]
+            if name == "database":
+                for suffix in ("", "-wal", "-shm"):
+                    candidate = Path(str(target) + suffix)
+                    if candidate.exists():
+                        dest = safety / candidate.name
+                        shutil.move(str(candidate), str(dest))
+                        moved.append((dest, candidate))
+            elif target.exists():
+                dest = safety / name
+                shutil.move(str(target), str(dest))
+                moved.append((dest, target))
+        report = restore_backup(staged_tar)
+        shutil.rmtree(pending_dir, ignore_errors=True)
+        return report
+    except BaseException:
+        for src, orig in reversed(moved):
+            try:
+                if orig.exists():
+                    if orig.is_dir():
+                        shutil.rmtree(orig, ignore_errors=True)
+                    else:
+                        orig.unlink(missing_ok=True)
+                shutil.move(str(src), str(orig))
+            except OSError:
+                pass
+        shutil.rmtree(pending_dir, ignore_errors=True)
+        raise

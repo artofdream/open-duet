@@ -3,6 +3,7 @@
 import { Dialog } from "@/components/ui/Dialog";
 import { Button } from "@/components/ui/Button";
 import { EmptyPanel, ErrorState, LoadingState } from "./PanelState";
+import { WorkspaceVideo } from "./WorkspaceVideo";
 import { useEffect, useState } from "react";
 import { api, ApiError, type FilePreview, type FolderListing } from "@/lib/api";
 import { formatBytes, parentPath } from "@/lib/everyday";
@@ -164,7 +165,7 @@ export function FilesPanel({ threadId, workspace, onClose }: { threadId: number;
           </section>
           <section className="flex min-h-0 min-w-0 flex-1 flex-col">
             {previewError && <div className="p-4"><ErrorState message={previewError} /></div>}
-            {!preview && !previewError && <EmptyPanel title="Choose a file to preview it" description="Text and images show here. Other files can be downloaded." />}
+            {!preview && !previewError && <EmptyPanel title="Choose a file to preview it" description="Text, images and videos show here. Other files can be downloaded." />}
             {preview && (
               <>
                 <div className="flex items-center gap-3 border-b border-line px-4 py-2 text-xs">
@@ -192,6 +193,7 @@ export function FilesPanel({ threadId, workspace, onClose }: { threadId: number;
                     ) : (
                       <LoadingState rows={2} />
                     ))}
+                  {preview.kind === "video" && <WorkspaceVideo key={preview.path} threadId={threadId} path={preview.path} autoLoad />}
                   {preview.kind === "binary" && <p className="text-sm text-muted">This file can&apos;t be previewed. Download it to open it.</p>}
                 </div>
               </>

@@ -2,11 +2,17 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { Thread } from "@/lib/api";
-import { isUnread, loadSeen, reconcileSeen, saveSeen, type SeenMap } from "@/lib/unread";
+import { SEEN_CHANGED_EVENT, isUnread, loadSeen, reconcileSeen, saveSeen, type SeenMap } from "@/lib/unread";
 
 // The ids of conversations that moved since the person last opened them (per browser).
 export function useUnread(threads: Thread[] | null, selectedId: number | null): Set<number> {
   const [seen, setSeen] = useState<SeenMap | null>(null);
+
+  useEffect(() => {
+    const onSeenChanged = () => setSeen(loadSeen());
+    window.addEventListener(SEEN_CHANGED_EVENT, onSeenChanged);
+    return () => window.removeEventListener(SEEN_CHANGED_EVENT, onSeenChanged);
+  }, []);
 
   useEffect(() => {
     if (threads === null) return;

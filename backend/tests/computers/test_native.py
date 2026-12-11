@@ -1,5 +1,6 @@
 import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -45,8 +46,9 @@ async def test_native_binding_is_turn_scoped_private_and_revoked_on_release(desk
     assert "turn-only" not in repr(binding.launch)
     connection = binding.grants_dir / "connection.json"
     assert json.loads(connection.read_text()) == {"port": 12345, "token": "turn-only"}
-    assert connection.stat().st_mode & 0o777 == 0o600
-    assert binding.grants_dir.stat().st_mode & 0o777 == 0o700
+    if sys.platform != "win32":
+        assert connection.stat().st_mode & 0o777 == 0o600
+        assert binding.grants_dir.stat().st_mode & 0o777 == 0o700
     assert "native desktop control" in binding.prompt_note()
     await service.release_turn(binding, 13)
     assert not binding.grants_dir.exists()
@@ -106,3 +108,24 @@ def test_mcp_proxy_does_not_expose_launch_token_or_driver_errors(monkeypatch, tm
     output = capsys.readouterr().out
     assert "turn-secret" not in output and "private driver" not in output
     assert json.loads(output)["result"]["isError"] is True
+
+
+def test_match_acp_native_tool():
+    assert native.match_acp_native_tool(title="native_launch_app (computer MCP Server)", kind="other") == "native_launch_app"
+    assert native.match_acp_native_tool(title="computer/native_list_apps", kind="read") == "native_list_apps"
+    assert native.match_acp_native_tool(title="mcp__computer__native_type_text", kind="other") == "native_type_text"
+    assert native.match_acp_native_tool(title="native_launch_app", kind="execute") is None
+    assert native.match_acp_native_tool(title="native_unknown (computer MCP Server)", kind="other") is None
+
+
+async def test_local_works_on_mode_attaches_native_without_containers(desktop, monkeypatch):
+    def respond(_conn, body):
+        return {"selected": True} if body["method"] == "selected" else {"capability": "turn-only"}
+
+    monkeypatch.setattr(native, "request", respond)
+    service = ComputerService(root=desktop.data_dir / "computers")
+    binding = await service.attach_for_turn(7, 15, None, allow_native=True, allow_container=False)
+    assert binding is not None and binding.provider == "native"
+    cloud_only = await service.attach_for_turn(7, 16, None, allow_native=False, allow_container=True)
+    assert cloud_only is None
+

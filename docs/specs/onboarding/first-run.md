@@ -1,6 +1,6 @@
 # First-run setup
 
-> **Type:** spec · **Status:** source implemented, qualification pending · **Verified against:** baseline 4194bb4 plus working-tree changes on 2026-10-28
+> **Type:** spec · **Status:** source implemented, qualification pending · **Verified against:** Suparagent 89a4475715bf2cd23dcf76ca32f85075b6cf3383 plus the last-agent onboarding change on 2026-11-04
 
 Open the desktop app and sign in to your app account using the code sent to your
 email. The first sign-in asks you to associate the local profile with that account,
@@ -15,8 +15,11 @@ app workspace. The interface currently supports English and offers system,
 light and dark appearance. Existing users with saved agents or the old desktop
 completion flag can open the guide from Settings without repeating setup.
 
-Choose a ready engine and model, then optionally give a starter agent a name
-and purpose. Writing, research and planning suggestions are editable. Supported
+Choose a ready engine and model. The first-agent step opens with a Chief of Staff
+already filled in (name, purpose and first request), shown as a short card with a
+Customize button, so the default path needs no typing. The fill happens once, only
+while the form is untouched. Writing, research and planning suggestions and a Start
+blank option replace it and are editable. Supported
 team-tool engines can optionally make the agent a team lead. Creation uses
 Ask-first approvals and does not enable connected apps or native desktop access.
 You can keep existing agents instead. The first request opens as an unsent chat
@@ -27,7 +30,9 @@ option; failed reads and saves remain retryable. Completion creates the starter
 and its receipt in one database transaction, so retrying after a lost response
 does not create another agent. The first-reply milestone is recorded separately,
 only after the server verifies a successful turn in your conversation. Set up
-later dismisses the guide; Settings can reopen it.
+later dismisses the guide; Settings can reopen it. Deleting the last agent
+reopens setup at the first-agent step, with the saved engine and model retained.
+Choosing Set up later does not reopen setup by itself.
 
 ## Engines and optional permissions
 

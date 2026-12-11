@@ -6,6 +6,7 @@
 // preview that the stored assistant.message replaces.
 import type { ThreadEvent } from "./api";
 import type { RecalledNote, RecalledPassage } from "./memory";
+import { parseAppConnection } from "./app-connection.ts";
 import type { NeedsYouRow } from "./needs-you";
 
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
@@ -19,14 +20,85 @@ export type TeamJobItem = { kind: "team_job"; key: string; turnId: number | null
 
 export type NeedsYouItem = { kind: "needs_you"; key: string; turnId: number | null; cardId: string; revision: number; title: string; subtitle: string; emptyText: string; more: number; checkedAt?: string; providerCheckedAt?: string; timeZone?: string; sources?: Record<string, string>; rows: NeedsYouRow[] };
 
+// An agent's check-back (BL-181): a time it chose to come back, shown as one card that later events with the same id replace.
+export type CheckBackItem = { kind: "check_back"; key: string; turnId: number | null; id: string; status: string; dueAt: string; note: string; detail: string };
+
+// An automatic continue (BL-187): the app tried again by itself after a stopped turn, or says why it stopped trying.
+export type AutoContinueItem = { kind: "auto_continue"; key: string; turnId: number | null; id: string; status: string; n: number; cap: number; detail: string };
+
+export type TeamSetupOperation =
+  | { op: "create"; name: string; title?: string; description?: string; instructions: string; provider?: string; model?: string | null; share_workspace?: boolean; first_task?: string }
+  | { op: "update"; agent_id: number; name?: string; current?: Record<string, string | null>; fields: Record<string, string | null>; expected_revision: string };
+export type TeamSetupPlan = { summary?: string; operations: TeamSetupOperation[] };
+
+// The member who sent a turn, when the server named one (a workspace shared by several people).
+function personOf(data: Record<string, unknown>): { person?: string } {
+  const label = text(record(data.person).label).trim();
+  return label ? { person: label } : {};
+}
+
+function teamSetupPlan(value: unknown): TeamSetupPlan | null {
+  const plan = record(value);
+  if (!Array.isArray(plan.operations)) return null;
+  const operations: TeamSetupOperation[] = [];
+  for (const value of plan.operations) {
+    const operation = record(value);
+    if (operation.op === "create" && typeof operation.name === "string") {
+      operations.push({
+        op: "create", name: operation.name,
+        ...(typeof operation.title === "string" ? { title: operation.title } : {}),
+        ...(typeof operation.description === "string" ? { description: operation.description } : {}),
+        instructions: text(operation.instructions),
+        ...(typeof operation.provider === "string" ? { provider: operation.provider } : {}),
+        ...(typeof operation.model === "string" || operation.model === null ? { model: operation.model } : {}),
+        ...(typeof operation.share_workspace === "boolean" ? { share_workspace: operation.share_workspace } : {}),
+        ...(typeof operation.first_task === "string" ? { first_task: operation.first_task } : {}),
+      });
+    } else if (operation.op === "update" && typeof operation.agent_id === "number" && typeof operation.expected_revision === "string") {
+      const fields = Object.fromEntries(Object.entries(record(operation.fields)).filter((entry): entry is [string, string | null] => typeof entry[1] === "string" || entry[1] === null));
+      const current = Object.fromEntries(Object.entries(record(operation.current)).filter((entry): entry is [string, string | null] => typeof entry[1] === "string" || entry[1] === null));
+      operations.push({ op: "update", agent_id: operation.agent_id, fields, expected_revision: operation.expected_revision,
+        ...(typeof operation.name === "string" ? { name: operation.name } : {}), ...(Object.keys(current).length ? { current } : {}) });
+    }
+  }
+  if (!operations.length || operations.length !== plan.operations.length) return null;
+  return { ...(typeof plan.summary === "string" ? { summary: plan.summary } : {}), operations };
+}
+
+// One revision of a bot page (an agent's self-contained HTML shown in the chat).
+export type PageRevision = { rev: number; title: string; html: string; height: number; frameless: boolean; uses: string[] };
+export type PageItem = { kind: "page"; key: string; turnId: number | null; pageId: string; versions: PageRevision[] } & PageRevision;
+export const PAGE_HEIGHT_MIN = 80;
+export const PAGE_HEIGHT_MAX = 720;
+export const PAGE_HEIGHT_DEFAULT = 360;
+export const PAGE_VERSIONS_KEPT = 10;
+
+export type DataResultItem = {
+  kind: "data_result";
+  key: string;
+  turnId: number | null;
+  agentId: number;
+  cardId: string;
+  title: string;
+  resultKind: "table" | "chart";
+  sql?: string;
+  revision: number;
+};
+
 export type TranscriptItem =
   | TeamJobItem
+  | PageItem
+  | DataResultItem
   | NeedsYouItem
+  | CheckBackItem
+  | AutoContinueItem
   | { kind: "team_notice"; key: string; turnId: number | null; tone: "incident" | "escalation" | "refused" | "retried"; text: string; threadId: number | null }
-  | { kind: "team_setup"; key: string; turnId: number | null; requestId: string; undoAvailable: boolean; rows: { action: string; agentId: number; name: string; changes?: { field: string; before: unknown; after: unknown }[] }[] }
+  | { kind: "team_setup"; key: string; turnId: number | null; requestId: string; state: "pending" | "rejected" | "applied"; version?: number; plan?: TeamSetupPlan; undoAvailable: boolean; rows: { action: string; agentId: number; name: string; firstTask?: string; changes?: { field: string; before: unknown; after: unknown }[] }[] }
+  | { kind: "skill_change"; key: string; turnId: number | null; requestId: string; name: string; action: string; description: string; previousDescription: string | null; warnings: string[]; note: string }
   | { kind: "routine_change"; key: string; turnId: number | null; requestId: string; routineId: number; name: string; action: string; paused: boolean; note: string }
+  | { kind: "app_connection"; key: string; turnId: number | null; requestId: string; app: string; state: "needs_key" | "needs_connection" | "needs_access" | "ready"; reason: string; agentId: number; agentName: string }
   | { kind: "agent_created"; key: string; turnId: number | null; agentId: number; name: string; title: string }
-  | { kind: "user"; key: string; turnId: number | null; text: string; attachments: AttachmentRef[]; skills?: string[]; ts?: string }
+  | { kind: "user"; key: string; turnId: number | null; text: string; attachments: AttachmentRef[]; skills?: string[]; ts?: string; person?: string }
   | {
       kind: "assistant";
       key: string;
@@ -64,6 +136,8 @@ export type TranscriptItem =
       // person; "" otherwise. `ruleId` is that rule.
       resolvedBy: string;
       ruleId: number | null;
+      // The member who answered it, when the server named one.
+      resolvedPerson?: string;
     }
   | {
       kind: "turn_end";
@@ -166,9 +240,8 @@ function closeTurn(items: TranscriptItem[], forTurn: number | null): TranscriptI
   if (!items.some(open)) return items;
   return items.map((i) => {
     if (!open(i)) return i;
-    return i.kind === "approval"
-      ? { ...i, status: "cancelled" as const }
-      : { ...i, state: "stopped" as const };
+    if (i.kind === "approval") return { ...i, status: "cancelled" as const };
+    return i.kind === "tool" ? { ...i, state: "stopped" as const } : i;
   });
 }
 
@@ -192,7 +265,16 @@ export function applyEvent(state: Transcript, event: ThreadEvent): Transcript {
         typing: null,
         items: [
           ...state.items,
-          { kind: "user", key, turnId: id, text: text(data.prompt_text), attachments: attachmentRefs(data.attachments), ts: event.ts },
+          { kind: "user", key, turnId: id, text: text(data.prompt_text), attachments: attachmentRefs(data.attachments), ts: event.ts, ...personOf(data) },
+        ],
+      };
+
+    case "turn.steered":
+      return {
+        ...base,
+        items: [
+          ...state.items,
+          { kind: "user", key, turnId: id, text: text(data.text), attachments: [], ts: event.ts },
         ],
       };
 
@@ -287,7 +369,7 @@ export function applyEvent(state: Transcript, event: ThreadEvent): Transcript {
         ...base,
         items: state.items.map((i) =>
           i.kind === "approval" && i.approvalId === approvalId && i.status === "pending"
-            ? { ...i, status, resolvedBy, ruleId }
+            ? { ...i, status, resolvedBy, ruleId, ...(personOf(data).person ? { resolvedPerson: personOf(data).person } : {}) }
             : i
         ),
       };
@@ -382,18 +464,58 @@ export function applyEvent(state: Transcript, event: ThreadEvent): Transcript {
         name: text(routine.name), action: data.action, paused: routine.paused === true, note: text(data.undo_note) }] };
     }
 
+    case "skill.change.applied": {
+      const skill = data.skill as { name?: unknown; description?: unknown; warnings?: unknown; before?: { description?: unknown } | null } | undefined;
+      if (typeof data.request_id !== "string" || typeof skill?.name !== "string" || typeof data.action !== "string") return base;
+      if (state.items.some(item => item.kind === "skill_change" && item.requestId === data.request_id)) return base;
+      return { ...base, items: [...state.items, { kind: "skill_change", key, turnId: id, requestId: data.request_id, name: skill.name,
+        action: data.action, description: text(skill.description),
+        previousDescription: skill.before && typeof skill.before.description === "string" ? skill.before.description : null,
+        warnings: Array.isArray(skill.warnings) ? skill.warnings.filter((w): w is string => typeof w === "string") : [],
+        note: text(data.undo_note) }] };
+    }
+
+    case "app.connection.requested": {
+      const request = parseAppConnection(data);
+      if (!request) return base;
+      const previous = state.items.find((item): item is Extract<TranscriptItem, { kind: "app_connection" }> => item.kind === "app_connection" && item.requestId === request.requestId);
+      const card = { kind: "app_connection" as const, key: previous?.key ?? key, turnId: previous?.turnId ?? id, ...request };
+      return { ...base, items: previous ? state.items.map(item => item === previous ? card : item) : [...state.items, card] };
+    }
+
+    case "team.setup.proposed": {
+      if (typeof data.request_id !== "string" || typeof data.version !== "number") return base;
+      const plan = teamSetupPlan(data.plan);
+      if (!plan) return base;
+      const previous = state.items.find((item): item is Extract<TranscriptItem, { kind: "team_setup" }> => item.kind === "team_setup" && item.requestId === data.request_id);
+      if (previous?.state === "applied" || (previous && (previous.version ?? 0) >= data.version)) return base;
+      const proposal = { kind: "team_setup" as const, key: previous?.key ?? key, turnId: previous?.turnId ?? id,
+        requestId: data.request_id, state: "pending" as const, version: data.version, plan, undoAvailable: false, rows: [] };
+      return { ...base, items: previous ? state.items.map(item => item === previous ? proposal : item) : [...state.items, proposal] };
+    }
+
+    case "team.setup.dismissed": {
+      if (typeof data.request_id !== "string" || typeof data.version !== "number") return base;
+      const previous = state.items.find((item): item is Extract<TranscriptItem, { kind: "team_setup" }> => item.kind === "team_setup" && item.requestId === data.request_id);
+      const version: number = data.version;
+      if (!previous || previous.state === "applied" || (previous.version ?? 0) > version) return base;
+      return { ...base, items: state.items.map(item => item === previous ? { ...previous, state: "rejected" as const, version } : item) };
+    }
+
     case "team.setup.applied": {
       if (typeof data.request_id !== "string" || !Array.isArray(data.results)) return base;
       const rows = data.results.flatMap((row: unknown) => {
-        const r = row as { action?: unknown; agent_id?: unknown; name?: unknown; changes?: unknown };
+        const r = row as { action?: unknown; agent_id?: unknown; name?: unknown; changes?: unknown; first_task?: unknown };
         const changes = Array.isArray(r?.changes) ? r.changes.flatMap((change: unknown) => {
           const c = change as { field?: unknown; before?: unknown; after?: unknown };
           return typeof c?.field === "string" ? [{ field: c.field, before: c.before, after: c.after }] : [];
         }) : undefined;
-        return typeof r?.action === "string" && typeof r.agent_id === "number" ? [{ action: r.action, agentId: r.agent_id, name: text(r.name), ...(changes ? { changes } : {}) }] : [];
+        return typeof r?.action === "string" && typeof r.agent_id === "number" ? [{ action: r.action, agentId: r.agent_id, name: text(r.name), ...(typeof r.first_task === "string" && r.first_task ? { firstTask: r.first_task } : {}), ...(changes ? { changes } : {}) }] : [];
       });
-      if (state.items.some(item => item.kind === "team_setup" && item.requestId === data.request_id)) return base;
-      return { ...base, items: [...state.items, { kind: "team_setup", key, turnId: id, requestId: data.request_id, undoAvailable: data.undo_available === true, rows }] };
+      const previous = state.items.find((item): item is Extract<TranscriptItem, { kind: "team_setup" }> => item.kind === "team_setup" && item.requestId === data.request_id);
+      const applied = { kind: "team_setup" as const, key: previous?.key ?? key, turnId: previous?.turnId ?? id, requestId: data.request_id,
+        state: "applied" as const, undoAvailable: data.undo_available === true, rows };
+      return { ...base, items: previous ? state.items.map(item => item === previous ? applied : item) : [...state.items, applied] };
     }
 
     // A report the lead was given about a teammate's thread, or a retry it made.
@@ -442,6 +564,71 @@ export function applyEvent(state: Transcript, event: ThreadEvent): Transcript {
         sources: data.sources && typeof data.sources === "object" ? data.sources as Record<string, string> : undefined,
       };
       return { ...base, items: previous ? state.items.map((entry) => (entry === previous ? item : entry)) : [...state.items, item] };
+    }
+
+    // A page an agent shows inline. A later revision of the same page replaces it where it stands and
+    // the last few revisions are kept so the card can step back.
+    case "page.shown": {
+      if (typeof data.page_id !== "string" || !data.page_id || typeof data.html !== "string") return base;
+      const rev = typeof data.rev === "number" && Number.isFinite(data.rev) ? data.rev : 1;
+      const previous = state.items.find((entry): entry is PageItem => entry.kind === "page" && entry.pageId === data.page_id);
+      if (previous && previous.rev >= rev) return base;
+      const height = typeof data.height === "number" && Number.isFinite(data.height) ? Math.min(PAGE_HEIGHT_MAX, Math.max(PAGE_HEIGHT_MIN, Math.round(data.height))) : PAGE_HEIGHT_DEFAULT;
+      const revision: PageRevision = {
+        rev, title: text(data.title) || "Page", html: data.html, height, frameless: data.frameless === true,
+        uses: Array.isArray(data.uses) ? data.uses.filter((u: unknown): u is string => typeof u === "string") : [],
+      };
+      const versions = [...(previous?.versions ?? []), revision].slice(-PAGE_VERSIONS_KEPT);
+      const item: PageItem = { ...revision, kind: "page", key: previous?.key ?? key, turnId: previous?.turnId ?? id, pageId: data.page_id, versions };
+      return { ...base, items: previous ? state.items.map((entry) => (entry === previous ? item : entry)) : [...state.items, item] };
+    }
+
+    // An agent's check-back. Events are append-only, so a newer one with the same id replaces the card where it stands.
+    case "card.check_back": {
+      if (typeof data.id !== "string" || !data.id) return base;
+      const previous = state.items.find((entry): entry is CheckBackItem => entry.kind === "check_back" && entry.id === data.id);
+      const item: CheckBackItem = {
+        kind: "check_back", key: previous?.key ?? key, turnId: previous?.turnId ?? id, id: data.id,
+        status: text(data.status) || "pending", dueAt: text(data.due_at), note: text(data.note), detail: text(data.detail),
+      };
+      return { ...base, items: previous ? state.items.map((entry) => (entry === previous ? item : entry)) : [...state.items, item] };
+    }
+
+    // An automatic continue. Same shape as the check-back card: a newer event with the same id replaces it.
+    case "card.auto_continue": {
+      if (typeof data.id !== "string" || !data.id) return base;
+      const previous = state.items.find((entry): entry is AutoContinueItem => entry.kind === "auto_continue" && entry.id === data.id);
+      const item: AutoContinueItem = {
+        kind: "auto_continue", key: previous?.key ?? key, turnId: previous?.turnId ?? id, id: data.id,
+        status: text(data.status) || "continued", n: typeof data.n === "number" ? data.n : 0, cap: typeof data.cap === "number" ? data.cap : 0, detail: text(data.detail),
+      };
+      return { ...base, items: previous ? state.items.map((entry) => (entry === previous ? item : entry)) : [...state.items, item] };
+    }
+
+    case "data.shown": {
+      if (typeof data.card_id !== "string" || !data.card_id || typeof data.agent_id !== "number") return base;
+      const resultKind = data.kind === "chart" ? "chart" : "table";
+      const item: DataResultItem = {
+        kind: "data_result",
+        key,
+        turnId: id,
+        agentId: data.agent_id,
+        cardId: data.card_id,
+        title: text(data.title) || "Query result",
+        resultKind,
+        ...(typeof data.sql === "string" ? { sql: data.sql } : {}),
+        revision: event.seq,
+      };
+      const previous = state.items.find(
+        (entry): entry is DataResultItem =>
+          entry.kind === "data_result" && entry.cardId === item.cardId && entry.turnId === id,
+      );
+      return {
+        ...base,
+        items: previous
+          ? state.items.map((entry) => (entry === previous ? { ...item, key: previous.key } : entry))
+          : [...state.items, item],
+      };
     }
 
     case "context.compacted":

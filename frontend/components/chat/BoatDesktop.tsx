@@ -1,14 +1,23 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "@/lib/api";
+import { Hand, Maximize2, Minimize2, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { api, type Computer } from "@/lib/api";
+import { DesktopPicture } from "./DesktopPicture";
 
-const BUTTON = "cursor-pointer rounded border border-line px-2 py-1 text-xs disabled:opacity-50";
-
-export function BoatDesktop({ computerId }: { computerId: number }) {
+export function BoatDesktop({
+  computer,
+  agentName,
+  extraActions,
+}: {
+  computer: Computer;
+  agentName?: string;
+  extraActions?: ReactNode;
+}) {
   const [lease, setLease] = useState<string | null>(null);
   const [url, setUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const leaseRef = useRef<string | null>(null);
 
@@ -17,8 +26,9 @@ export function BoatDesktop({ computerId }: { computerId: number }) {
     leaseRef.current = null;
     setLease(null);
     setUrl(null);
-    if (current) void api.releaseComputerControl(computerId, current).catch(() => {});
-  }, [computerId]);
+    setExpanded(false);
+    if (current) void api.releaseComputerControl(computer.id, current).catch(() => {});
+  }, [computer.id]);
 
   useEffect(() => {
     window.addEventListener("pagehide", release);
@@ -31,19 +41,31 @@ export function BoatDesktop({ computerId }: { computerId: number }) {
   useEffect(() => {
     if (!lease) return;
     const timer = setInterval(() => {
-      void api.computerControlHeartbeat(computerId, lease).catch(() => {
+      void api.computerControlHeartbeat(computer.id, lease).catch(() => {
         setError("Control was handed back or this view lost its lease.");
         release();
       });
     }, 10_000);
     return () => clearInterval(timer);
-  }, [computerId, lease, release]);
+  }, [computer.id, lease, release]);
 
-  const take = async () => {
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setExpanded(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [expanded]);
+
+  const take = async (openFullscreen = false) => {
     setBusy(true);
     setError(null);
     try {
-      const result = await api.takeComputerControl(computerId, leaseRef.current ?? undefined);
+      const result = await api.takeComputerControl(computer.id, leaseRef.current ?? undefined);
       const token = result.lease_id ?? leaseRef.current;
       if (!result.owned || !token) {
         setError("Another view has control. Ask it to hand control back.");
@@ -51,8 +73,9 @@ export function BoatDesktop({ computerId }: { computerId: number }) {
       }
       leaseRef.current = token;
       setLease(token);
-      const desktop = await api.boatDesktopUrl(computerId, token);
+      const desktop = await api.boatDesktopUrl(computer.id, token);
       setUrl(desktop.url);
+      if (openFullscreen) setExpanded(true);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not open the cloud desktop.";
       setError(message);
@@ -62,36 +85,133 @@ export function BoatDesktop({ computerId }: { computerId: number }) {
     }
   };
 
-  return (
-    <section className="space-y-2">
-      <div className="flex flex-wrap items-center gap-2">
-        {!lease ? (
-          <button className={BUTTON} disabled={busy} onClick={() => void take()}>
-            {busy ? "Opening cloud desktop…" : "Take control"}
-          </button>
-        ) : (
-          <>
-            <span className="text-xs">You are in control of the cloud desktop</span>
-            <button className={BUTTON} onClick={release}>Hand control back</button>
-            {!url && <button className={BUTTON} disabled={busy} onClick={() => void take()}>Retry connection</button>}
-          </>
-        )}
+  if (!lease) {
+    return (
+      <div className="space-y-2">
+        <DesktopPicture
+          computer={computer}
+          agentName={agentName}
+          opening={busy}
+          onTakeControl={(openFs) => void take(Boolean(openFs))}
+          extraActions={extraActions}
+        />
+        {error && <p role="status" className="text-xs text-warning">{error}</p>}
       </div>
-      {url && lease && (
-        <>
+    );
+  }
+
+  const label = agentName ? `Screen of ${agentName}` : "Cloud computer desktop";
+
+  return (
+    <section
+      className={expanded ? "fixed inset-0 z-[65] flex flex-col bg-app" : "space-y-2.5"}
+    >
+      {expanded && (
+        <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-surface px-4 py-2.5">
+          <span className="min-w-0 truncate text-sm font-medium text-ink">{label}</span>
+          <span className="flex items-center gap-1.5 rounded-full bg-black/75 px-2.5 py-1 text-[11px] font-medium text-white">
+            <span className="size-1.5 rounded-full bg-success" aria-hidden="true" />
+            You have control
+          </span>
+          <div className="ml-auto flex items-center gap-2">
+            {!url && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void take(true)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-1.5 text-xs font-medium text-ink hover:bg-hover disabled:opacity-50"
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                Retry connection
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setExpanded(false)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-1.5 text-xs font-medium text-ink hover:bg-hover"
+            >
+              <Minimize2 size={13} aria-hidden="true" />
+              Exit full screen
+            </button>
+            <button
+              type="button"
+              onClick={release}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-fg hover:brightness-110"
+            >
+              <Hand size={13} aria-hidden="true" />
+              Hand back
+            </button>
+          </div>
+        </header>
+      )}
+
+      <div
+        className={
+          expanded
+            ? "relative min-h-0 flex-1 bg-black"
+            : "relative aspect-[16/10] w-full overflow-hidden rounded-xl border border-line bg-black"
+        }
+      >
+        {url ? (
           <iframe
             src={url}
-            title="Cloud computer desktop"
+            title={label}
             referrerPolicy="no-referrer"
             allow="clipboard-read; clipboard-write; fullscreen"
             allowFullScreen
-            className="aspect-[16/10] min-h-[320px] w-full rounded border border-line bg-black"
+            className="h-full w-full border-0 bg-black"
           />
-          <p className="text-xs text-muted">
-            This provider-issued desktop link is secret. Open Dots clears it from this view when you hand control back, but the provider does not expose a link revocation control.
-          </p>
+        ) : (
+          <div className="flex h-full w-full items-center justify-center text-xs text-muted">
+            Connecting to cloud desktop…
+          </div>
+        )}
+      </div>
+
+      {!expanded && (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-success/30 bg-success/10 px-2.5 py-1.5 text-xs font-medium text-success">
+              <span className="size-1.5 rounded-full bg-success" aria-hidden="true" />
+              You have control
+            </span>
+            <button
+              type="button"
+              onClick={release}
+              className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-accent px-3 py-2 text-xs font-medium text-accent-fg hover:brightness-110"
+            >
+              <Hand size={13} aria-hidden="true" />
+              Hand back
+            </button>
+            <button
+              type="button"
+              onClick={() => setExpanded(true)}
+              className="inline-flex cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-line bg-raised px-3 py-2 text-xs font-medium text-ink hover:bg-hover"
+            >
+              <Maximize2 size={13} aria-hidden="true" />
+              Full screen
+            </button>
+            {!url && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void take(false)}
+                className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-2 text-xs font-medium text-ink hover:bg-hover disabled:opacity-50"
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+                Retry
+              </button>
+            )}
+            {extraActions}
+          </div>
+          {url && (
+            <p className="text-[11px] leading-relaxed text-muted">
+              This provider-issued desktop link is secret. Suparagent clears it from this view when you hand control back.
+            </p>
+          )}
         </>
       )}
+
       {error && <p role="status" className="text-xs text-warning">{error}</p>}
     </section>
   );

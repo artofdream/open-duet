@@ -5,6 +5,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import { cn } from "@/lib/cn";
 import { useT } from "@/lib/use-i18n";
 import { applyTheme, parseChoice, THEME_CHOICES, writeChoice, type ThemeChoice } from "@/lib/theme";
+import { Tooltip } from "./Tooltip";
 
 const ICONS = { system: Monitor, light: Sun, dark: Moon } as const;
 const LABELS = { system: "theme.system", light: "theme.light", dark: "theme.dark" } as const;
@@ -21,10 +22,7 @@ const subscribe = (listener: () => void) => {
 const snapshot = (): ThemeChoice => parseChoice(document.documentElement.dataset.themeChoice);
 const serverSnapshot = (): ThemeChoice => "system";
 
-// System / Light / Dark. The choice is remembered in this browser only; when it is "system"
-// the page follows the operating system live.
-export function ThemeToggle({ className, iconOnly = false, onChange }: { className?: string; iconOnly?: boolean; onChange?: (choice: ThemeChoice) => void }) {
-  const t = useT();
+function useThemeChoice(onChange?: (choice: ThemeChoice) => void) {
   const choice = useSyncExternalStore(subscribe, snapshot, serverSnapshot);
 
   useEffect(() => {
@@ -42,8 +40,54 @@ export function ThemeToggle({ className, iconOnly = false, onChange }: { classNa
     onChange?.(next);
   };
 
+  return { choice, pick };
+}
+
+/** Single compact button that cycles System -> Light -> Dark for narrow navigation rails. */
+export function ThemeCycleButton({
+  className,
+  tooltipSide = "right",
+}: {
+  className?: string;
+  tooltipSide?: "top" | "bottom" | "left" | "right";
+}) {
+  const t = useT();
+  const { choice, pick } = useThemeChoice();
+  const Icon = ICONS[choice];
+  const nextChoice = THEME_CHOICES[(THEME_CHOICES.indexOf(choice) + 1) % THEME_CHOICES.length];
+  const currentLabel = t(LABELS[choice]);
+  const nextLabel = t(LABELS[nextChoice]);
+  const label = `${t("theme.label")}: ${currentLabel}`;
+
   return (
-    <div role="radiogroup" aria-label={t("theme.label")} className={cn("inline-flex rounded-field border border-line bg-inset p-0.5", className)}>
+    <Tooltip
+      side={tooltipSide}
+      content={label}
+      description={`Click to switch to ${nextLabel} mode`}
+    >
+      <button
+        type="button"
+        onClick={() => pick(nextChoice)}
+        aria-label={label}
+        className={cn(
+          "flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-line/70 bg-inset/60 text-muted transition-colors duration-(--dur-fast) hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus",
+          className,
+        )}
+      >
+        <Icon size={16} aria-hidden="true" />
+      </button>
+    </Tooltip>
+  );
+}
+
+// System / Light / Dark. The choice is remembered in this browser only; when it is "system"
+// the page follows the operating system live.
+export function ThemeToggle({ className, iconOnly = false, onChange }: { className?: string; iconOnly?: boolean; onChange?: (choice: ThemeChoice) => void }) {
+  const t = useT();
+  const { choice, pick } = useThemeChoice(onChange);
+
+  return (
+    <div role="radiogroup" aria-label={t("theme.label")} className={cn("inline-flex shrink-0 items-center rounded-lg border border-line bg-inset p-0.5", className)}>
       {THEME_CHOICES.map((value) => {
         const Icon = ICONS[value];
         const selected = value === choice;
@@ -57,12 +101,12 @@ export function ThemeToggle({ className, iconOnly = false, onChange }: { classNa
             title={iconOnly ? t(LABELS[value]) : undefined}
             onClick={() => pick(value)}
             className={cn(
-              "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg text-[13px] transition-colors duration-(--dur-fast) touch:h-11",
-              iconOnly ? "px-2.5 touch:min-w-11" : "px-3",
+              "inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md text-[13px] transition-colors duration-(--dur-fast)",
+              iconOnly ? "h-7 px-2 touch:min-h-10 touch:min-w-10" : "h-8 px-3 touch:h-11",
               selected ? "bg-raised text-ink shadow-sm" : "text-muted hover:text-ink",
             )}
           >
-            <Icon size={14} aria-hidden="true" />
+            <Icon size={iconOnly ? 13 : 14} aria-hidden="true" />
             {iconOnly ? null : t(LABELS[value])}
           </button>
         );

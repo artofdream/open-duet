@@ -22,6 +22,7 @@ import asyncio
 import base64
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -29,13 +30,14 @@ from typing import Awaitable, Callable
 import httpx
 
 from app.computers import local_browser_egress
-from app.computers.local_browser import CDP_FILE
+from app.computers.local_browser import CDP_FILES
 
 MAX_FPS = 8
 MAX_FRAME_BYTES = 600_000
 MAX_MESSAGE_BYTES = 4096
 MAX_TEXT = 2000
 MAX_INPUT_PER_SECOND = 80
+MAX_TABS = 12
 QUALITY = 55
 FIRST_FRAME_SECONDS = 10
 VIEW_ONLY_REFUSAL = "This view is watch-only. Take control to use the browser."
@@ -45,28 +47,184 @@ BUTTONS = {"left": "left", "middle": "middle", "right": "right"}
 NAMED_KEYS = {
     "Enter": 13, "Backspace": 8, "Tab": 9, "Escape": 27, "Delete": 46, "Home": 36, "End": 35,
     "PageUp": 33, "PageDown": 34, "ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40,
+    "Insert": 45, "F1": 112, "F2": 113, "F3": 114, "F4": 115, "F5": 116, "F6": 117,
+    "F7": 118, "F8": 119, "F9": 120, "F10": 121, "F11": 122, "F12": 123,
 }
 MODIFIER_BITS = 15  # Alt 1, Ctrl 2, Meta 4, Shift 8
+VIEWPORT_PRESETS = {
+    "fullHd": (1920, 1080),
+    "desktop": (1280, 800),
+    "tablet": (820, 1180),
+    "phone": (390, 844),
+}
+
+
+def fill_viewport(panel_w: int, panel_h: int) -> tuple[int, int]:
+    """Scale CSS panel dimensions so width is at least desktop 1280 and height matches aspect ratio."""
+    w = max(1280, min(2560, int(panel_w)))
+    ratio = panel_h / max(1, panel_w)
+    h = max(400, min(2160, round(w * min(2.0, ratio))))
+    return w, h
 
 
 def state_folder(state_root: Path, agent_id: int) -> Path:
     return state_root / f"browser-{agent_id}"
 
 
-def debug_port(folder: Path) -> int | None:
-    """The loopback port of this agent's running browser, or None when it is not running."""
+UPLOAD_TTL_SECONDS = 3600  # an upload is only needed while the page's file chooser is open
+DOWNLOAD_TTL_SECONDS = 24 * 3600
+DOWNLOAD_MAX_BYTES = 1024 * 1024 * 1024
+
+
+def _tree_bytes(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def prune_folder(folder: Path, *, max_age: float, max_bytes: int | None = None, now: float | None = None) -> int:
+    """Delete entries (files or token folders) older than `max_age` seconds, then the oldest ones while the
+    folder is over `max_bytes`. Best effort: a file that cannot be removed is left. Returns how many went."""
+    if not folder.is_dir():
+        return 0
+    now = time.time() if now is None else now
+    entries = []
+    for entry in folder.iterdir():
+        try:
+            entries.append((entry.stat().st_mtime, entry))
+        except OSError:
+            continue
+    removed = 0
+
+    def drop(entry: Path) -> bool:
+        try:
+            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+            return True
+        except OSError:
+            return False
+
+    keep = []
+    for mtime, entry in sorted(entries, key=lambda item: item[0]):
+        if now - mtime > max_age and drop(entry):
+            removed += 1
+        else:
+            keep.append(entry)
+    if max_bytes is not None:
+        sizes = {}
+        for entry in keep:
+            try:
+                sizes[entry] = _tree_bytes(entry)
+            except OSError:
+                sizes[entry] = 0
+        total = sum(sizes.values())
+        for entry in keep:  # oldest first
+            if total <= max_bytes:
+                break
+            if drop(entry):
+                total -= sizes[entry]
+                removed += 1
+    return removed
+
+
+def _record_port(path: Path) -> int | None:
     try:
-        record = json.loads((folder / CDP_FILE).read_text())
+        record = json.loads(path.read_text())
         port, pid = int(record["port"]), int(record["pid"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return None
     except PermissionError:
         pass
+    except OSError:
+        return None
     return port if 0 < port < 65536 else None
+
+
+def debug_port(folder: Path) -> int | None:
+    """The loopback port of this agent's running browser, or None when it is not running. The agent-tool
+    browser wins over one the app started for the live view."""
+    for name in CDP_FILES:
+        port = _record_port(folder / name)
+        if port is not None:
+            return port
+    return None
+
+
+def _page_ws(port: int, target_id: str) -> str | None:
+    return f"ws://127.0.0.1:{port}/devtools/page/{target_id}" if target_id and target_id.isalnum() else None
+
+
+def _target_id_from_ws(url: str) -> str | None:
+    tail = url.rsplit("/devtools/page/", 1)[-1]
+    return tail if "/devtools/page/" in url and tail.isalnum() else None
+
+
+async def list_pages(port: int) -> list[dict[str, str]]:
+    """Open page tabs on the agent's loopback DevTools port. Fails closed to an empty list."""
+    try:
+        async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+            reply = await client.get(f"http://127.0.0.1:{port}/json/list")
+        items = reply.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    pages: list[dict[str, str]] = []
+    for target in items:
+        if not isinstance(target, dict) or target.get("type") != "page":
+            continue
+        identity = str(target.get("id", ""))
+        if not identity.isalnum():
+            continue
+        pages.append({
+            "id": identity,
+            "title": str(target.get("title") or "")[:200],
+            "url": str(target.get("url") or "")[:2048],
+        })
+    return pages
+
+
+async def activate_page(port: int, target_id: str) -> bool:
+    if not target_id or not target_id.isalnum():
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+            reply = await client.get(f"http://127.0.0.1:{port}/json/activate/{target_id}")
+        return reply.is_success
+    except httpx.HTTPError:
+        return False
+
+
+async def create_page(port: int, url: str = "about:blank") -> str | None:
+    pages = await list_pages(port)
+    if len(pages) >= MAX_TABS:
+        return None
+    from urllib.parse import quote
+    encoded = quote(url, safe=":/?&=#%+")
+    try:
+        async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
+            reply = await client.put(f"http://127.0.0.1:{port}/json/new?{encoded}")
+            if reply.status_code == 405:
+                reply = await client.get(f"http://127.0.0.1:{port}/json/new?{encoded}")
+        target = reply.json() if reply.is_success else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(target, dict):
+        return None
+    identity = str(target.get("id", ""))
+    return identity if identity.isalnum() else None
+
+
+async def close_page(port: int, target_id: str) -> bool:
+    if not target_id or not target_id.isalnum():
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+            reply = await client.get(f"http://127.0.0.1:{port}/json/close/{target_id}")
+        return reply.is_success
+    except httpx.HTTPError:
+        return False
 
 
 async def page_socket_url(port: int) -> str | None:
@@ -96,16 +254,29 @@ def translate(message: object, size: tuple[int, int], check_url: Callable[[str],
         x, y = round(x, 1), round(y, 1)
         if kind == "wheel":
             dx, dy = message.get("dx", 0), message.get("dy", 0)
+            mods = message.get("mods", 0)
             if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (dx, dy)):
                 return None
             clamp = lambda v: max(-1200, min(1200, round(v)))  # noqa: E731
-            return "Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x, "y": y, "deltaX": clamp(dx), "deltaY": clamp(dy)}
+            params = {"type": "mouseWheel", "x": x, "y": y, "deltaX": clamp(dx), "deltaY": clamp(dy)}
+            if isinstance(mods, int) and not isinstance(mods, bool) and 0 < mods <= MODIFIER_BITS:
+                params["modifiers"] = mods
+            return "Input.dispatchMouseEvent", params
         action, button = message.get("a"), BUTTONS.get(message.get("b", "left"))
         if action not in ("move", "down", "up") or button is None:
             return None
         params = {"type": {"move": "mouseMoved", "down": "mousePressed", "up": "mouseReleased"}[action], "x": x, "y": y}
+        mods = message.get("mods", 0)
+        if isinstance(mods, int) and not isinstance(mods, bool) and 0 < mods <= MODIFIER_BITS:
+            params["modifiers"] = mods
         if action != "move":
-            params.update(button=button, clickCount=1)
+            click_count = message.get("clickCount", 1)
+            if isinstance(click_count, bool) or not isinstance(click_count, int) or not 1 <= click_count <= 3:
+                click_count = 1
+            params.update(button=button, clickCount=click_count)
+            buttons = message.get("buttons")
+            if isinstance(buttons, int) and not isinstance(buttons, bool) and 0 <= buttons <= 7:
+                params["buttons"] = buttons
         return "Input.dispatchMouseEvent", params
     if kind == "key":
         key, action, mods = message.get("key"), message.get("a"), message.get("mods", 0)
@@ -132,6 +303,8 @@ def translate(message: object, size: tuple[int, int], check_url: Callable[[str],
         if not isinstance(url, str) or not url or len(url) > 2048:
             return None
         return check_url(url) or ("Page.navigate", {"url": url})
+    if kind == "reload":
+        return "Page.reload", {}
     return None
 
 
@@ -157,24 +330,81 @@ class Session:
 
     def __init__(self, cdp, client, check_url: Callable[[str], str | None] = local_browser_egress.check_url,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], Awaitable] = asyncio.sleep,
-                 view_only: bool = False) -> None:
+                 view_only: bool = False, on_tabs: Callable[[], Awaitable[None]] | None = None,
+                 on_tab: Callable[[dict], Awaitable[str | None]] | None = None,
+                 download_dir: Path | None = None) -> None:
         self.cdp, self.client, self.check_url, self.clock, self.sleep = cdp, client, check_url, clock, sleep
         self.view_only = view_only
+        self.on_tabs = on_tabs
+        self.on_tab = on_tab
+        self.download_dir = download_dir
         self.size = (WIDTH, HEIGHT)
+        self.viewport_setting: dict = {"mode": "fill"}
+        self.panel_size: tuple[int, int] | None = None
+        self.zoom: float = 1.0
         self.next_id = 0
         self.waiting: int | None = None  # the screencast session id Chrome is waiting to have acknowledged
         self.last_sent = 0.0
         self.frames = 0
         self.dropped = 0
         self.bucket = Bucket(MAX_INPUT_PER_SECOND, clock)
+        self.pending_requests: dict[int, str] = {}
+        self.top_frame_id: str | None = None
+        self.nav_state: dict = {"url": "", "title": "", "loading": False, "canGoBack": False, "canGoForward": False}
+        self.downloads_by_guid: dict[str, str] = {}
 
-    async def command(self, method: str, params: dict | None = None) -> None:
+    async def command(self, method: str, params: dict | None = None, tag: str | None = None) -> int:
         self.next_id += 1
+        if tag:
+            self.pending_requests[self.next_id] = tag
         await self.cdp.send(json.dumps({"id": self.next_id, "method": method, "params": params or {}}))
+        return self.next_id
+
+    async def request_nav_history(self) -> None:
+        await self.command("Page.getNavigationHistory", tag="nav_history")
+
+    async def _send_nav(self) -> None:
+        await self.client.send_text(json.dumps({"t": "nav", **self.nav_state}))
+
+    async def _send_viewport(self) -> None:
+        await self.client.send_text(json.dumps({"t": "viewport", "setting": self.viewport_setting, "zoom": self.zoom}))
+
+    async def apply_viewport(self) -> None:
+        setting = self.viewport_setting
+        if setting.get("mode") == "preset":
+            preset = str(setting.get("preset") or "desktop")
+            w, h = VIEWPORT_PRESETS.get(preset, (WIDTH, HEIGHT))
+        elif self.panel_size is not None:
+            w, h = fill_viewport(*self.panel_size)
+        else:
+            w, h = WIDTH, HEIGHT
+        await self.command("Emulation.setDeviceMetricsOverride", {
+            "width": w,
+            "height": h,
+            "deviceScaleFactor": 1,
+            "mobile": w < 600,
+        })
+        if self.zoom != 1.0:
+            await self.command("Emulation.setPageScaleFactor", {"pageScaleFactor": self.zoom})
+        if (w, h) != self.size:
+            self.size = (w, h)
+            await self.client.send_text(json.dumps({"t": "size", "w": w, "h": h}))
+            await self.command("Page.stopScreencast")
+            await self.command("Page.startScreencast", {"format": "jpeg", "quality": QUALITY, "maxWidth": w, "maxHeight": h, "everyNthFrame": 1})
+        await self._send_viewport()
 
     async def start(self) -> None:
         await self.command("Page.enable")
-        await self.command("Page.startScreencast", {"format": "jpeg", "quality": QUALITY, "maxWidth": WIDTH, "maxHeight": HEIGHT, "everyNthFrame": 1})
+        await self.command("Page.startScreencast", {"format": "jpeg", "quality": QUALITY, "maxWidth": self.size[0], "maxHeight": self.size[1], "everyNthFrame": 1})
+
+    async def enable_extras(self) -> None:
+        await self.command("Page.getFrameTree", tag="frame_tree")
+        if not self.view_only:
+            await self.command("Page.setInterceptFileChooserDialog", {"enabled": True})
+            if self.download_dir is not None:
+                self.download_dir.mkdir(parents=True, exist_ok=True)
+                prune_folder(self.download_dir, max_age=DOWNLOAD_TTL_SECONDS, max_bytes=DOWNLOAD_MAX_BYTES)
+                await self.command("Page.setDownloadBehavior", {"behavior": "allowAndName", "downloadPath": str(self.download_dir)})
 
     async def stop(self) -> None:
         try:
@@ -182,14 +412,120 @@ class Session:
         except Exception:  # noqa: BLE001  (the page may already be gone)
             pass
 
+    async def _on_history_reply(self, tag: str, result: dict) -> None:
+        entries = result.get("entries")
+        index = result.get("currentIndex")
+        if not isinstance(entries, list) or not isinstance(index, int) or not (0 <= index < len(entries)):
+            return
+        if tag == "nav_history":
+            entry = entries[index] if isinstance(entries[index], dict) else {}
+            url = str(entry.get("url") or self.nav_state["url"] or "")
+            title = str(entry.get("title") or self.nav_state["title"] or "")
+            self.nav_state = {
+                "url": url,
+                "title": title,
+                "loading": bool(self.nav_state["loading"]),
+                "canGoBack": index > 0,
+                "canGoForward": index + 1 < len(entries),
+            }
+            await self._send_nav()
+            if self.on_tabs:
+                await self.on_tabs()
+            return
+        delta = -1 if tag == "history_-1" else 1 if tag == "history_1" else 0
+        target_index = index + delta
+        if delta and 0 <= target_index < len(entries) and isinstance(entries[target_index], dict):
+            entry_id = entries[target_index].get("id")
+            if isinstance(entry_id, int):
+                await self.command("Page.navigateToHistoryEntry", {"entryId": entry_id})
+
     async def on_chrome(self, raw: str) -> None:
         try:
             event = json.loads(raw)
         except ValueError:
             return
-        if event.get("method") != "Page.screencastFrame":
+        if not isinstance(event, dict):
             return
+        reply_id = event.get("id")
+        if isinstance(reply_id, int):
+            tag = self.pending_requests.pop(reply_id, None)
+            if tag == "frame_tree" and isinstance(event.get("result"), dict):
+                frame = (event["result"].get("frameTree") or {}).get("frame") or {}
+                if isinstance(frame, dict) and isinstance(frame.get("id"), str):
+                    self.top_frame_id = frame["id"]
+                return
+            if tag and isinstance(event.get("result"), dict):
+                await self._on_history_reply(tag, event["result"])
+            return
+        method = event.get("method")
         params = event.get("params") or {}
+        if method == "Page.frameStartedLoading":
+            if self.top_frame_id is None or params.get("frameId") == self.top_frame_id:
+                self.nav_state["loading"] = True
+                await self._send_nav()
+            return
+        if method == "Page.frameStoppedLoading":
+            if self.top_frame_id is None or params.get("frameId") == self.top_frame_id:
+                if self.nav_state["loading"]:
+                    self.nav_state["loading"] = False
+                    await self._send_nav()
+                await self.request_nav_history()
+            return
+        if method == "Page.navigatedWithinDocument":
+            if self.top_frame_id is None or params.get("frameId") == self.top_frame_id:
+                if isinstance(params.get("url"), str):
+                    self.nav_state["url"] = params["url"]
+                self.nav_state["loading"] = False
+                await self._send_nav()
+                await self.request_nav_history()
+            return
+        if method == "Page.loadEventFired":
+            self.nav_state["loading"] = False
+            await self._send_nav()
+            await self.request_nav_history()
+            return
+        if method == "Page.frameNavigated":
+            frame = params.get("frame") or {}
+            if isinstance(frame, dict) and not frame.get("parentId"):
+                self.top_frame_id = frame.get("id") if isinstance(frame.get("id"), str) else self.top_frame_id
+                if isinstance(frame.get("url"), str):
+                    self.nav_state["url"] = frame["url"]
+                    await self._send_nav()
+                await self.request_nav_history()
+            return
+        if method == "Page.javascriptDialogOpening":
+            await self.client.send_text(json.dumps({
+                "t": "dialog",
+                "dialogType": str(params.get("type") or "alert"),
+                "message": str(params.get("message") or ""),
+                "defaultPrompt": str(params.get("defaultPrompt") or ""),
+            }))
+            return
+        if method == "Page.javascriptDialogClosed":
+            await self.client.send_text(json.dumps({"t": "dialogClosed"}))
+            return
+        if method == "Page.fileChooserOpened":
+            backend_node_id = params.get("backendNodeId")
+            mode = str(params.get("mode") or "selectSingle")
+            if isinstance(backend_node_id, int):
+                await self.client.send_text(json.dumps({"t": "fileChooser", "mode": mode, "backendNodeId": backend_node_id}))
+            return
+        if method == "Page.downloadWillBegin":
+            guid = params.get("guid")
+            suggested = params.get("suggestedFilename") or "download"
+            if isinstance(guid, str):
+                self.downloads_by_guid[guid] = str(suggested)
+            return
+        if method == "Page.downloadProgress":
+            guid = params.get("guid")
+            if isinstance(guid, str) and params.get("state") == "completed":
+                file_name = self.downloads_by_guid.pop(guid, guid)
+                if self.download_dir is not None:  # keep the folder bounded while a long session downloads
+                    prune_folder(self.download_dir, max_age=DOWNLOAD_TTL_SECONDS, max_bytes=DOWNLOAD_MAX_BYTES)
+                await self.client.send_text(json.dumps({"t": "download", "guid": guid, "fileName": file_name}))
+            return
+        if method != "Page.screencastFrame":
+            return
         session = params.get("sessionId")
         data = params.get("data")
         if not isinstance(session, int) or not isinstance(data, str):
@@ -228,10 +564,65 @@ class Session:
                 await self.command("Page.screencastFrameAck", {"sessionId": session})
             return None
         if self.view_only:
-            if isinstance(message, dict) and message.get("t") == "nav":
+            if isinstance(message, dict) and message.get("t") in ("nav", "reload", "history", "tab"):
                 return VIEW_ONLY_REFUSAL
             return None
         if not self.bucket.take():
+            return None
+        if isinstance(message, dict) and message.get("t") == "history":
+            delta = message.get("delta")
+            if delta in (-1, 1):
+                await self.command("Page.getNavigationHistory", tag=f"history_{delta}")
+            return None
+        if isinstance(message, dict) and message.get("t") == "tab":
+            if self.on_tab:
+                return await self.on_tab(message)
+            return None
+        if isinstance(message, dict) and message.get("t") == "dialog":
+            accept = bool(message.get("accept", False))
+            prompt_text = message.get("promptText")
+            params: dict = {"accept": accept}
+            if isinstance(prompt_text, str):
+                params["promptText"] = prompt_text[:2000]
+            await self.command("Page.handleJavaScriptDialog", params)
+            return None
+        if isinstance(message, dict) and message.get("t") == "fileChooserFiles":
+            backend_node_id = message.get("backendNodeId")
+            files = message.get("files")
+            if isinstance(backend_node_id, int) and isinstance(files, list):
+                # Only files the viewer uploaded through /browser/upload may be attached; never arbitrary host paths.
+                uploads = (self.download_dir.parent / "uploads").resolve() if self.download_dir else None
+                safe_files = []
+                for f in files:
+                    if not isinstance(f, str) or uploads is None:
+                        continue
+                    try:
+                        if Path(f).resolve().is_relative_to(uploads):
+                            safe_files.append(f)
+                    except (OSError, ValueError):
+                        continue
+                await self.command("DOM.setFileInputFiles", {"backendNodeId": backend_node_id, "files": safe_files})
+            return None
+        if isinstance(message, dict) and message.get("t") == "viewport":
+            setting = message.get("setting")
+            if isinstance(setting, dict) and setting.get("mode") in ("fill", "preset"):
+                self.viewport_setting = setting
+                await self.apply_viewport()
+            return None
+        if isinstance(message, dict) and message.get("t") == "resize":
+            w, h = message.get("width"), message.get("height")
+            if isinstance(w, (int, float)) and isinstance(h, (int, float)) and not isinstance(w, bool) and not isinstance(h, bool):
+                pw, ph = max(100, min(3840, round(w))), max(100, min(2160, round(h)))
+                self.panel_size = (pw, ph)
+                if self.viewport_setting.get("mode") == "fill":
+                    await self.apply_viewport()
+            return None
+        if isinstance(message, dict) and message.get("t") == "zoom":
+            factor = message.get("factor")
+            if isinstance(factor, (int, float)) and not isinstance(factor, bool):
+                self.zoom = max(0.25, min(5.0, float(factor)))
+                await self.command("Emulation.setPageScaleFactor", {"pageScaleFactor": self.zoom})
+                await self._send_viewport()
             return None
         outcome = translate(message, self.size, self.check_url)
         if isinstance(outcome, str):
@@ -241,53 +632,126 @@ class Session:
         return None
 
 
-async def serve(websocket, port: int, valid: Callable[[], Awaitable[bool]], check_url=local_browser_egress.check_url, view_only: bool = False) -> None:
+async def serve(websocket, port: int, valid: Callable[[], Awaitable[bool]], check_url=local_browser_egress.check_url, view_only: bool = False, download_dir: Path | None = None) -> None:
     """Relay until either side ends, the hold is lost (`valid` False) or no frame arrives at first."""
     import websockets
-
-    url = await page_socket_url(port)
-    if not url:
-        await websocket.close(code=4404)
-        return
 
     class Client:
         send_text = staticmethod(websocket.send_text)
         send_bytes = staticmethod(websocket.send_bytes)
 
-    async with websockets.connect(url, max_size=8 * 1024 * 1024, open_timeout=5, origin=None, proxy=None) as cdp:
-        session = Session(cdp, Client, check_url, view_only=view_only)
-        await session.start()
+    desired_target_id: list[str | None] = [None]
 
-        async def from_chrome():
-            async for raw in cdp:
-                await session.on_chrome(raw)
+    while True:
+        target_id = desired_target_id[0]
+        url = _page_ws(port, target_id) if target_id else await page_socket_url(port)
+        if not url:
+            await websocket.close(code=4404)
+            return
+        active_id = _target_id_from_ws(url)
+        switch_requested = asyncio.Event()
 
-        async def from_client():
-            while True:
-                raw = await websocket.receive_text()
-                if len(raw) > MAX_MESSAGE_BYTES:
-                    await websocket.close(code=1009)
-                    return
-                refusal = await session.on_client(raw)
-                if refusal:
-                    await websocket.send_text(json.dumps({"t": "refused", "text": refusal}))
+        async def emit_tabs() -> None:
+            pages = await list_pages(port)
+            if not pages:
+                return
+            current_id = desired_target_id[0] or active_id
+            payload = [
+                {**page, "active": (page["id"] == current_id) if current_id else (idx == 0)}
+                for idx, page in enumerate(pages)
+            ]
+            await websocket.send_text(json.dumps({"t": "tabs", "tabs": payload}))
 
-        async def revalidate():
-            started = time.monotonic()
-            while True:
-                await asyncio.sleep(2)
-                if not session.frames and time.monotonic() - started > FIRST_FRAME_SECONDS:
-                    await websocket.close(code=4408)
-                    return
-                if not await valid():
-                    await websocket.close(code=4409)
-                    return
+        async def handle_tab(message: dict) -> str | None:
+            action = message.get("action")
+            tid = message.get("id")
+            if action == "new":
+                raw_url = message.get("url")
+                target_url = "about:blank"
+                if isinstance(raw_url, str) and raw_url.strip():
+                    refusal = check_url(raw_url.strip())
+                    if refusal:
+                        return refusal
+                    target_url = raw_url.strip()
+                created = await create_page(port, target_url)
+                if not created:
+                    return "Cannot open another tab right now."
+                await activate_page(port, created)
+                desired_target_id[0] = created
+                await emit_tabs()
+                switch_requested.set()
+                return None
+            if action == "activate" and isinstance(tid, str) and tid.isalnum():
+                if await activate_page(port, tid):
+                    desired_target_id[0] = tid
+                    await emit_tabs()
+                    switch_requested.set()
+                return None
+            if action == "close" and isinstance(tid, str) and tid.isalnum():
+                pages = await list_pages(port)
+                if len(pages) <= 1:
+                    return "Keep at least one tab open."
+                remaining = [p["id"] for p in pages if p["id"] != tid]
+                await close_page(port, tid)
+                if (desired_target_id[0] or active_id) == tid and remaining:
+                    await activate_page(port, remaining[0])
+                    desired_target_id[0] = remaining[0]
+                    switch_requested.set()
+                await emit_tabs()
+                return None
+            return None
 
-        tasks = [asyncio.create_task(fn()) for fn in (from_chrome, from_client, revalidate)]
-        try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await session.stop()
+        async with websockets.connect(url, max_size=8 * 1024 * 1024, open_timeout=5, origin=None, proxy=None) as cdp:
+            session = Session(cdp, Client, check_url, view_only=view_only, on_tabs=emit_tabs, on_tab=handle_tab, download_dir=download_dir)
+            await session.start()
+            await session.enable_extras()
+            try:
+                await session.request_nav_history()
+            except Exception:  # noqa: BLE001
+                pass
+
+            async def initial_tabs():
+                try:
+                    await emit_tabs()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            async def from_chrome():
+                async for raw in cdp:
+                    await session.on_chrome(raw)
+
+            async def from_client():
+                while True:
+                    raw = await websocket.receive_text()
+                    if len(raw) > MAX_MESSAGE_BYTES:
+                        await websocket.close(code=1009)
+                        return
+                    refusal = await session.on_client(raw)
+                    if refusal:
+                        await websocket.send_text(json.dumps({"t": "refused", "text": refusal}))
+
+            async def revalidate():
+                started = time.monotonic()
+                while True:
+                    await asyncio.sleep(2)
+                    if not session.frames and time.monotonic() - started > FIRST_FRAME_SECONDS:
+                        await websocket.close(code=4408)
+                        return
+                    if not await valid():
+                        await websocket.close(code=4409)
+                        return
+
+            async def wait_switch():
+                await switch_requested.wait()
+
+            tab_task = asyncio.create_task(initial_tabs())
+            tasks = [asyncio.create_task(fn()) for fn in (from_chrome, from_client, revalidate, wait_switch)]
+            try:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in (*tasks, tab_task):
+                    task.cancel()
+                await asyncio.gather(*tasks, tab_task, return_exceptions=True)
+                await session.stop()
+        if not switch_requested.is_set():
+            return

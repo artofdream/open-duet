@@ -14,6 +14,7 @@ import shutil
 
 from app.schemas.engine import EngineConfigRequest, EnginePreference, EngineResponse
 from app.services import engine_config, engine_preference
+from app.services.engine_usage_limits import get_engine_usage_limits
 from app.services.local_access_policy import require_local_access
 from app.services.thread_runtime import ThreadRuntime
 from app.services.thread_runtime import runtime as default_runtime
@@ -68,6 +69,34 @@ async def get_engine(engine_id: str, refresh: bool = False, rt: ThreadRuntime = 
     if engine_id not in rt.adapters:
         raise HTTPException(status_code=404, detail="Engine not found")
     return (await rt.engines.describe(refresh=refresh, only=engine_id))[0]
+
+
+@router.post("/{engine_id}/refresh-models", response_model=EngineResponse)
+async def refresh_engine_models(engine_id: str, response: Response, rt: ThreadRuntime = Depends(get_runtime)):
+    """Force live model discovery and status check for one engine."""
+    from app.services.acp_adapter import InvalidConfig
+    from app.services.engine_registry import UnknownEngine
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await rt.engines.refresh_models(engine_id)
+    except UnknownEngine:
+        raise HTTPException(status_code=404, detail="Engine not found") from None
+    except InvalidConfig as exc:
+        raise _error(409, "engine_refresh_failed", str(exc)) from None
+
+
+@router.get("/{engine_id}/usage-limits")
+async def get_engine_usage_limits_route(
+    engine_id: str,
+    refresh: bool = False,
+    rt: ThreadRuntime = Depends(get_runtime),
+):
+    """Return real account usage limits if the engine reports them (e.g. Antigravity/Gemini),
+    or null if the engine is unsupported or not signed in. Never returns dummy data."""
+    if engine_id not in rt.adapters:
+        raise HTTPException(status_code=404, detail="Engine not found")
+    return await get_engine_usage_limits(engine_id, refresh=refresh)
 
 
 @router.put("/{engine_id}/config", response_model=EngineResponse)

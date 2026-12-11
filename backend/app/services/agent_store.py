@@ -6,15 +6,17 @@ providers or processes: the router checks the provider name and the runtime
 applies an agent's settings to a turn.
 """
 
+import hashlib
 from datetime import UTC, datetime
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Agent, Thread
+from app.db.models import Agent, AppSetting, Thread
 from app.db.models.agent import APPROVAL_MODES
 from app.db.transactions import begin_write
+from app.services import agent_history
 
 # The longest name the API and an agent file accept.
 NAME_MAX_CHARS = 80
@@ -27,9 +29,14 @@ _EDITABLE = (
     "instructions",
     "provider",
     "model",
+    "effort",
     "workspace_path",
     "approval_mode",
     "pinned",
+    "section",
+    "sidebar_order",
+    "main_thread_id",
+    "folders",
     "memory_enabled",
     "recall_enabled",
     "memory_upkeep",
@@ -37,8 +44,20 @@ _EDITABLE = (
     "use_helper",
     "fallback_provider",
     "fallback_model",
+    "claude_account",
     "connector_scopes",
     "connector_account_scopes",
+    "connector_shares",
+    "tool_scope",
+    "tools_off",
+    "works_on",
+    "outbound_policy",
+    "reply_style",
+    "check_work",
+    "cache_keep_warm",
+    "is_department_lead",
+    "managed_sections",
+    "auto_continue",
 )
 
 
@@ -69,8 +88,8 @@ async def list_agents(
     query = select(Agent).where(Agent.owner_id == owner_id)
     if not include_archived:
         query = query.where(Agent.archived_at.is_(None))
-    # Pinned first, then by name, so a list in a picker is stable.
-    query = query.order_by(Agent.pinned.desc(), Agent.name, Agent.id)
+    # Pinned first, then manual sidebar order, then by name.
+    query = query.order_by(Agent.pinned.desc(), Agent.sidebar_order.asc(), Agent.name, Agent.id)
     return list((await db.execute(query)).scalars())
 
 
@@ -84,9 +103,14 @@ async def create_agent(
     instructions: str = "",
     provider: str = "claude",
     model: str | None = None,
+    effort: str | None = None,
     workspace_path: str | None = None,
     approval_mode: str = "ask",
     pinned: bool = False,
+    section: str | None = None,
+    sidebar_order: int = 0,
+    main_thread_id: int | None = None,
+    folders: list[dict] | None = None,
     memory_enabled: bool = True,
     recall_enabled: bool = True,
     memory_upkeep: bool = True,
@@ -95,6 +119,17 @@ async def create_agent(
     make_lead: bool = False,
     fallback_provider: str | None = None,
     fallback_model: str | None = None,
+    claude_account: str | None = None,
+    tool_scope: dict | None = None,
+    tools_off: list[str] | None = None,
+    works_on: str = "auto",
+    outbound_policy: str = "ask",
+    reply_style: str = "default",
+    check_work: dict | None = None,
+    cache_keep_warm: bool | None = None,
+    is_department_lead: bool = False,
+    managed_sections: list[str] | None = None,
+    auto_continue: bool = False,
 ) -> Agent:
     """Raises ValueError (blank name, unknown approval mode) or AgentNameTaken."""
     name = name.strip()
@@ -111,9 +146,14 @@ async def create_agent(
         instructions=instructions,
         provider=provider,
         model=model,
+        effort=effort,
         workspace_path=workspace_path,
         approval_mode=approval_mode,
         pinned=pinned,
+        section=section,
+        sidebar_order=sidebar_order,
+        main_thread_id=main_thread_id,
+        folders=list(folders or []),
         memory_enabled=memory_enabled,
         recall_enabled=recall_enabled,
         memory_upkeep=memory_upkeep,
@@ -121,6 +161,17 @@ async def create_agent(
         use_helper=use_helper,
         fallback_provider=fallback_provider,
         fallback_model=fallback_model,
+        claude_account=claude_account,
+        tool_scope=tool_scope,
+        tools_off=list(tools_off or []),
+        works_on=works_on,
+        outbound_policy=outbound_policy,
+        reply_style=reply_style,
+        check_work=check_work,
+        cache_keep_warm=cache_keep_warm,
+        is_department_lead=is_department_lead,
+        managed_sections=list(managed_sections) if managed_sections is not None else None,
+        auto_continue=bool(auto_continue),
         created_at=now,
         updated_at=now,
     )
@@ -140,7 +191,8 @@ async def create_agent(
 
 
 async def update_agent(
-    db: AsyncSession, agent_id: int, *, archived: bool | None = None, make_lead: bool | None = None, **changes
+    db: AsyncSession, agent_id: int, *, archived: bool | None = None, make_lead: bool | None = None,
+    revision_source: str = "edit", restored_from: int | None = None, **changes
 ) -> Agent:
     """Change the given fields. Raises AgentNotFound, ValueError, or
     AgentNameTaken (also when un-archiving into a name now in use)."""
@@ -158,8 +210,17 @@ async def update_agent(
     if agent is None:
         await db.rollback()
         raise AgentNotFound(agent_id)
+    before = agent_history.profile_of(agent)
     for field, value in changes.items():
         setattr(agent, field, value)
+    if "folders" in changes:
+        kept_ids = {f.get("id") for f in (changes["folders"] or []) if isinstance(f, dict) and f.get("id")}
+        clear_stmt = update(Thread).where(Thread.agent_id == agent_id, Thread.folder_id.is_not(None))
+        if kept_ids:
+            clear_stmt = clear_stmt.where(Thread.folder_id.notin_(kept_ids))
+        await db.execute(
+            clear_stmt.values(folder_id=None, updated_at=Thread.updated_at).execution_options(synchronize_session=False)
+        )
     if "instructions" in changes:
         # The person wrote or looked at these instructions.
         agent.instructions_reviewed_at = _utcnow()
@@ -167,6 +228,7 @@ async def update_agent(
         agent.archived_at = _utcnow() if archived else None
         if archived:
             await _leave_team(db, agent)
+            await _pause_agent_routines(db, agent, "archived")
     if make_lead is True:
         if agent.archived_at is not None:
             raise ValueError('Restore this agent before making it lead.')
@@ -183,6 +245,7 @@ async def update_agent(
     name = agent.name  # read now: after a rollback the row is expired
     try:
         await db.flush()
+        await agent_history.record(db, agent, before, source=revision_source, restored_from=restored_from)
         await db.commit()
     except IntegrityError:
         await db.rollback()
@@ -213,9 +276,11 @@ async def free_name(db: AsyncSession, owner_id: str, base: str, tag: str = "") -
     return name
 
 
-async def duplicate_agent(db: AsyncSession, agent_id: int) -> Agent:
+async def duplicate_agent(db: AsyncSession, agent_id: int, *, safe: bool = False) -> Agent:
     """A copy with the same settings, named "<name> copy" (then "copy 2", ...).
     The copy is live and unpinned, and starts with no notes of its own.
+    With `safe`, the copy is never looser than the source: it gets its own folder
+    instead of the source's `workspace_path`, and "accept_edits" becomes "ask".
     Raises AgentNotFound."""
     source = await db.get(Agent, agent_id)
     if source is None:
@@ -230,8 +295,9 @@ async def duplicate_agent(db: AsyncSession, agent_id: int) -> Agent:
         instructions=source.instructions,
         provider=source.provider,
         model=source.model,
-        workspace_path=source.workspace_path,
-        approval_mode=source.approval_mode,
+        effort=source.effort,
+        workspace_path=None if safe else source.workspace_path,
+        approval_mode="ask" if safe and source.approval_mode == "accept_edits" else source.approval_mode,
         memory_enabled=source.memory_enabled,
         recall_enabled=source.recall_enabled,
         memory_upkeep=source.memory_upkeep,
@@ -239,7 +305,48 @@ async def duplicate_agent(db: AsyncSession, agent_id: int) -> Agent:
         use_helper=source.use_helper,
         fallback_provider=source.fallback_provider,
         fallback_model=source.fallback_model,
+        claude_account=source.claude_account,
+        tool_scope=source.tool_scope,
+        tools_off=list(source.tools_off or []),
+        works_on="auto" if safe else getattr(source, "works_on", "auto"),
+        outbound_policy="ask" if safe else source.outbound_policy,
+        reply_style=source.reply_style,
+        check_work=source.check_work,
+        cache_keep_warm=source.cache_keep_warm,
+        auto_continue=False if safe else bool(source.auto_continue),
     )
+
+
+async def _pause_agent_routines(db: AsyncSession, agent: Agent, reason_verb: str) -> None:
+    from app.db.models.routine import Routine, RoutineRun
+    now = _utcnow()
+    routine_ids = list((await db.execute(select(Routine.id).where(Routine.agent_id == agent.id))).scalars().all())
+    if routine_ids:
+        if reason_verb == "deleted":
+            err = "Its agent no longer exists."
+            reason = "Its agent no longer exists. Choose another agent, then resume."
+        else:
+            err = "Its agent is archived."
+            reason = "Its agent is archived. Unarchive it or choose another agent, then resume."
+        await db.execute(
+            update(RoutineRun)
+            .where(RoutineRun.routine_id.in_(routine_ids), RoutineRun.state == "queued")
+            .values(
+                state="failed",
+                finished_at=now,
+                error=err,
+            )
+        )
+        await db.execute(
+            update(Routine)
+            .where(Routine.id.in_(routine_ids))
+            .values(
+                paused=True,
+                paused_reason=reason,
+                next_run_at=None,
+                updated_at=now,
+            )
+        )
 
 
 async def _leave_team(db: AsyncSession, agent: Agent) -> None:
@@ -265,6 +372,7 @@ async def delete_agent(db: AsyncSession, agent_id: int) -> None:
         await db.rollback()
         raise AgentNotFound(agent_id)
     await _leave_team(db, agent)
+    await _pause_agent_routines(db, agent, "deleted")
     await db.execute(
         update(Thread)
         .where(Thread.agent_id == agent_id)
@@ -273,3 +381,56 @@ async def delete_agent(db: AsyncSession, agent_id: int) -> None:
     )
     await db.delete(agent)
     await db.commit()
+
+
+async def rename_section(db: AsyncSession, owner_id: str, old_name: str, new_name: str) -> None:
+    """Rename a sidebar section across all of an owner's agents."""
+    await begin_write(db)
+    await db.execute(
+        update(Agent)
+        .where(Agent.owner_id == owner_id, Agent.section == old_name)
+        .values(section=new_name)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+
+
+async def remove_section(db: AsyncSession, owner_id: str, name: str) -> None:
+    """Unassign agents from a deleted section (never removes the agents themselves)."""
+    await begin_write(db)
+    await db.execute(
+        update(Agent)
+        .where(Agent.owner_id == owner_id, Agent.section == name)
+        .values(section=None)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+
+
+def _sections_key(owner_id: str) -> str:
+    digest = hashlib.sha256(owner_id.encode("utf-8")).hexdigest()
+    return f"sidebar.sections.v1.{digest}"
+
+
+async def get_sidebar_sections(db: AsyncSession, owner_id: str) -> list[str]:
+    row = await db.get(AppSetting, _sections_key(owner_id))
+    if row and isinstance(row.value_json, list):
+        return [s for s in row.value_json if isinstance(s, str) and s.strip()]
+    return []
+
+
+async def set_sidebar_sections(db: AsyncSession, owner_id: str, sections: list[str]) -> list[str]:
+    key = _sections_key(owner_id)
+    await begin_write(db)
+    row = await db.get(AppSetting, key, with_for_update=True)
+    now = _utcnow()
+    if row is None:
+        row = AppSetting(key=key, value_json=list(sections), version=1, updated_at=now, updated_by=owner_id)
+        db.add(row)
+    else:
+        row.value_json = list(sections)
+        row.version = (row.version or 0) + 1
+        row.updated_at = now
+        row.updated_by = owner_id
+    await db.commit()
+    return list(sections)

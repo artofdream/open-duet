@@ -1,20 +1,45 @@
+import { readCachedPreference, resolveEngineModel } from "./engine-selection.ts";
+import { WORKSPACE_OFFLINE_CODE, WORKSPACE_OFFLINE_MESSAGE, isWorkspaceOfflineBody } from "./workspace-offline.ts";
+import type { SlackLinkCode, SlackStatus } from "./slack";
+import type { DiscordLinkCode, DiscordStatus } from "./discord";
 import type { SkillDoc, SkillPreview, SkillSave, SkillSummary, SkillLearnPreview, SkillLearnSource } from "./skills";
-import type { TemplateCatalog, TemplateSkill } from "./templates";
+import type { SpendLimits, SpendLimitsChange, SpendOverview, WorkerSpend } from "./spend";
+import type { HireReceipt, LatestSuggestion, SuggestGoal, Suggestion, TemplateCatalog, TemplateSkill } from "./templates";
 import type { ComposioAccount, ComposioApp, ComposioLink } from "./connected-apps";
+import type { AppEventConfig, AppEventStatus, GenericAppEventConfig } from "./app-event";
+import type { ShadowReport } from "./shadow-report";
+import type { FeedbackBody, FeedbackResult, ShareSuggestion } from "./shadow-feedback";
+import type { UndoResult, WorkerLabels } from "./worker-labels";
+import type { AccountUpdate, ForgetResult, HistoryAccount, HistoryLearning, Lesson, Lessons } from "./history-learning";
 import type { MarketplaceCatalog, MarketplaceConnection, MarketplaceSection, MarketplaceTool } from "./marketplace";
-const API_BASE =
+import type { CustomMcpConnection, CustomMcpDraft, CustomMcpTool } from "./custom-mcp";
+import type { ServiceAudit, ServiceCandidate, ServiceKind, ServicePreset, ServiceProvider, ServiceResource } from "./agent-services";
+export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000/api/v1";
+
+export function isLocalApiEndpoint(): boolean {
+  try {
+    const hostname = new URL(API_BASE).hostname.toLowerCase();
+    return hostname === "localhost" || hostname.endsWith(".localhost") || hostname.startsWith("127.") || hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
 
 class ApiError extends Error {
   status: number;
   // The backend's machine-readable cause when it gives one (for example
   // "turn_running"); null otherwise.
   code: string | null;
+  // The error's own object when it has extra fields (for example summary and confirmation on a page's needs_approval);
+  // null otherwise.
+  detail: Record<string, unknown> | null;
 
-  constructor(status: number, message: string, code: string | null = null) {
+  constructor(status: number, message: string, code: string | null = null, detail: Record<string, unknown> | null = null) {
     super(message);
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -130,6 +155,18 @@ function authHeaders(method: string | undefined): Record<string, string> {
   return !safe && csrfToken ? { "X-CSRF-Token": csrfToken } : {};
 }
 
+export type ShadowReportResponse = ShadowReport;
+export type ShadowFeedbackBody = FeedbackBody;
+export type ShadowFeedbackResult = FeedbackResult;
+export type ShareSuggestionResponse = ShareSuggestion;
+export type WorkerLabelsResponse = WorkerLabels;
+export type WorkerLabelsUndoResponse = UndoResult;
+export type HistoryLearningResponse = HistoryLearning;
+export type HistoryAccountResponse = HistoryAccount;
+export type LessonsResponse = Lessons;
+export type LessonResponse = Lesson;
+export type HistoryForgetResponse = ForgetResult;
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -140,14 +177,20 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let detail = res.statusText;
     let code: string | null = null;
+    let extra: Record<string, unknown> | null = null;
     try {
       const body = await res.json();
+      if (body?.detail && typeof body.detail === "object" && !Array.isArray(body.detail)) extra = body.detail;
       detail = formatErrorDetail(body?.detail, detail);
       if (typeof body?.detail?.error_code === "string") code = body.detail.error_code;
+      if (isWorkspaceOfflineBody(body)) {
+        code = WORKSPACE_OFFLINE_CODE;
+        detail = WORKSPACE_OFFLINE_MESSAGE;
+      }
     } catch {
       // response body wasn't JSON — fall back to statusText
     }
-    const error = new ApiError(res.status, detail, code);
+    const error = new ApiError(res.status, detail, code, extra);
     if (res.status === 401 && isSignedOutError(error)) onSignedOut?.();
     throw error;
   }
@@ -166,6 +209,10 @@ async function requestText(path: string): Promise<string> {
       const body = await res.json();
       detail = formatErrorDetail(body?.detail, detail);
       if (typeof body?.detail?.error_code === "string") code = body.detail.error_code;
+      if (isWorkspaceOfflineBody(body)) {
+        code = WORKSPACE_OFFLINE_CODE;
+        detail = WORKSPACE_OFFLINE_MESSAGE;
+      }
     } catch {
       // not JSON
     }
@@ -375,7 +422,7 @@ export type PermissionAsk = {
   answered_at: string | null;
 };
 
-export type ApprovalMode = "ask" | "accept_edits" | "plan";
+export type ApprovalMode = "ask" | "accept_edits" | "approve_for_me" | "plan" | "full_access";
 
 // An agent's own isolated machine (a Docker container) where its turns run
 // their commands and file edits. Older backends never send these fields.
@@ -396,6 +443,13 @@ export function desktopViewerUrl(id: number, ticket: string, pageUrl: string): s
   url.searchParams.set("ticket", ticket);
   return url.toString();
 }
+
+export function browserDownloadUrl(agentId: number, guid: string, fileName: string): string {
+  return `${API_BASE}/agents/${agentId}/browser/downloads/${encodeURIComponent(guid)}?name=${encodeURIComponent(fileName)}`;
+}
+
+export type BrowserProfileMode = "persistent" | "guest";
+export type BrowserProfileInfo = { mode: BrowserProfileMode; running: boolean };
 
 export type ComputerKind = "shell" | "desktop";
 
@@ -466,6 +520,51 @@ export type ComputerSettings = {
 
 // A named agent: instructions, model, workspace and how much it asks first.
 // Conversations started with it keep using it.
+export type ClaudeAccount = { id: string; label: string; created_at: string | null };
+
+export type OutboundPolicy = "ask" | "allow";
+export type ReplyStyle = "default" | "conversational";
+export type ToolScope = { allow?: string[]; deny?: string[] } | null;
+export type AgentWorksOn = "auto" | "cloud" | "private" | "local" | "browser" | "off";
+export type CheckWorkConfig = { enabled: boolean; checker_agent_id: number | null } | null;
+
+export type AgentOverview = {
+  agent_id: number;
+  who: {
+    name: string;
+    title: string | null;
+    description: string | null;
+    instructions_lead: string | null;
+  };
+  setup: { id: string; label: string; done: boolean; section: string }[];
+  summary: {
+    provider: string;
+    provider_label: string;
+    model: string | null;
+    effort: string | null;
+    approval_mode: ApprovalMode;
+    workspace_path: string | null;
+    memory_enabled: boolean;
+    skills_count: number;
+    apps_count: number;
+    routines_count: number;
+    revisions_count: number;
+  };
+};
+
+export type AgentPromptPreview = {
+  sections: { id: string; label: string; text: string; bytes: number }[];
+  total_bytes: number;
+  approx_tokens: number;
+  note: string;
+};
+
+export type AgentFolder = {
+  id: string;
+  name: string;
+  emoji?: string | null;
+};
+
 export type Agent = {
   id: number;
   name: string;
@@ -475,9 +574,14 @@ export type Agent = {
   instructions: string | null;
   provider: string;
   model: string | null;
+  effort?: string | null;
   workspace_path: string | null;
   approval_mode: ApprovalMode;
   pinned?: boolean;
+  section?: string | null;
+  sidebar_order?: number;
+  main_thread_id?: number | null;
+  folders?: AgentFolder[];
   // Off: the agent's notes (MEMORY.md) are not loaded into its conversations.
   memory_enabled?: boolean;
   // Off: no notes or earlier conversations are recalled before a turn.
@@ -486,6 +590,8 @@ export type Agent = {
   connector_scopes?: Record<string, string> | null;
   // Exact connected accounts this agent may use, keyed by Composio app slug.
   connector_account_scopes?: Record<string, string[]>;
+  // The share of a mailbox it may see, {app: {accountId: {percent, pins}}}; no entry means all mail. Never a seed.
+  connector_shares?: Record<string, Record<string, { percent: number; pins?: string[] }>>;
   // Off: no quick model call files facts noticed in its conversations.
   memory_upkeep?: boolean;
   compaction_summary?: boolean;
@@ -494,12 +600,56 @@ export type Agent = {
   // refuses it for a limit before starting on it (docs/ENGINES.md).
   fallback_provider?: string | null;
   fallback_model?: string | null;
+  // A named Claude account id; null or missing is the default account.
+  claude_account?: string | null;
+  tool_scope?: ToolScope;
+  tools_off?: string[];
+  works_on?: AgentWorksOn;
+  outbound_policy?: OutboundPolicy;
+  reply_style?: ReplyStyle;
+  check_work?: CheckWorkConfig;
+  cache_keep_warm?: boolean | null;
+  team_id?: number | null;
+  delegation_enabled?: boolean;
+  is_department_lead?: boolean;
+  managed_sections?: string[] | null;
+  auto_continue?: boolean;
   archived_at: string | null;
   created_at?: string;
   updated_at?: string;
   // Its computer, when it has one; its turns then run their tools there.
   computer_id?: number | null;
   computer?: ComputerSummary | null;
+};
+
+export type AgentMigrationFileProfilePreview = {
+  key: string;
+  name: string;
+  title: string | null;
+  document: Record<string, unknown>;
+  skipped: string[];
+  redacted: string[];
+};
+
+export type AgentMigrationFilePreview = {
+  format: "suparagent.agent-migration";
+  version: number;
+  source: "grok" | "hermes";
+  profiles: AgentMigrationFileProfilePreview[];
+  skipped: string[];
+};
+
+export type OpenBotDatabaseProfilePreview = {
+  key: string;
+  name: string;
+  title: string;
+  instructions: string;
+  document: Record<string, unknown>;
+};
+
+export type OpenBotDatabasePreview = {
+  schema_version: number;
+  profiles: OpenBotDatabaseProfilePreview[];
 };
 
 export type AgentInput = {
@@ -510,9 +660,14 @@ export type AgentInput = {
   instructions?: string;
   provider?: string;
   model?: string | null;
+  effort?: string | null;
   workspace_path?: string | null;
   approval_mode?: ApprovalMode;
   pinned?: boolean;
+  section?: string | null;
+  sidebar_order?: number;
+  main_thread_id?: number | null;
+  folders?: AgentFolder[];
   memory_enabled?: boolean;
   recall_enabled?: boolean;
   memory_upkeep?: boolean;
@@ -520,10 +675,24 @@ export type AgentInput = {
   use_helper?: boolean;
   fallback_provider?: string | null;
   fallback_model?: string | null;
+  // A named Claude account id; null or missing is the default account.
+  claude_account?: string | null;
+  tool_scope?: ToolScope;
+  tools_off?: string[];
+  works_on?: AgentWorksOn;
+  outbound_policy?: OutboundPolicy;
+  reply_style?: ReplyStyle;
+  check_work?: CheckWorkConfig;
+  cache_keep_warm?: boolean | null;
+  is_department_lead?: boolean;
+  managed_sections?: string[] | null;
+  auto_continue?: boolean;
   // Update only: connected apps this agent may read, {app: "read"}; null or {} for none.
   connector_scopes?: Record<string, string> | null;
   // Update only: exact connected account IDs this agent may use, keyed by app.
   connector_account_scopes?: Record<string, string[]>;
+  // Update only: the share of a mailbox it may see per account ({gmail: {accountId: {percent}}}); omit to leave it unchanged.
+  connector_shares?: Record<string, Record<string, { percent: number; pins?: string[] }>>;
   // Create only: the first contents of the agent's notes.
   starter_notes?: string | null;
 };
@@ -557,7 +726,7 @@ export type Engine = {
   models: EngineModel[];
   default_model: string | null;
   custom_models: boolean;
-  capabilities: { tools: boolean; approvals: boolean; mcp: boolean; images: boolean; resume: boolean; computers: boolean };
+  capabilities: { tools: boolean; approvals: boolean; mcp: boolean; images: boolean; resume: boolean; computers: boolean; steering?: boolean };
   configurable: boolean;
   can_write_text?: boolean;
   config: Record<string, unknown> | null;
@@ -577,6 +746,21 @@ export type EngineLimit = {
   resets_at: string | null;
   since: string;
   message: string;
+};
+export type EngineUsageWindow = {
+  name: string;
+  left_percent: number;
+  used_percent: number;
+  resets_at: string | null;
+};
+export type EngineUsageReport = {
+  engine: string;
+  name: string;
+  user_email?: string | null;
+  checked_at: number;
+  windows: EngineUsageWindow[];
+  primary_left_percent: number;
+  tone: "fine" | "near" | "out";
 };
 export type EngineConfigInput = {
   command?: string;
@@ -600,6 +784,16 @@ export type CodexLoginOperation = {
 };
 
 export type ClaudeLoginOperation = Omit<CodexLoginOperation, "user_code"> & { code_sent?: boolean };
+
+export type VersionInfo = {
+  current_version: string;
+  commit?: string | null;
+  latest_version?: string | null;
+  update_available: boolean;
+  install_kind: "docker" | "service" | "git" | "source";
+  update_command: string;
+  release_notes_url: string;
+};
 
 export type GoogleSetupOperation = {
   id: string;
@@ -668,6 +862,8 @@ export type MemoryUpkeepStatus = {
 // Installation-wide: the same for every agent.
 export type MemorySettings = {
   learn_from_rooms: boolean;
+  // Keep recent Claude and Codex chats cached with a tiny message every few minutes (off by default).
+  keep_cache_warm?: boolean;
   tidy_hour: number;
   helper_models: Record<string, string>;
   // The saved helper, and the one in force (the environment can set or switch it off).
@@ -675,6 +871,29 @@ export type MemorySettings = {
   helper_active?: { engine: string; model: string | null; source: "environment" | "settings" } | null;
 };
 export type LearnedFact = { id: string; text: string; line: string; agent_id: number | null; agent_name: string; at: number };
+// The workspace's business profile: one short note per field that every agent reads and only the person writes.
+export type BusinessProfile = {
+  fields: Record<string, string>;
+  hash: string;
+  limits: Record<string, number>;
+  labels: Record<string, string>;
+  updated_at: number;
+  empty: boolean;
+};
+// A change a worker suggested to one profile field. It waits for the person; nothing is applied until they accept.
+export type ProfileProposal = {
+  id: string;
+  field: string;
+  label: string;
+  text: string;
+  reason: string;
+  agent_id: number | null;
+  agent_name: string;
+  // What the field said when the suggestion was made.
+  base_text: string;
+  created_at: number;
+};
+export type ProfileProposals = { items: ProfileProposal[]; max_pending: number };
 export type AboutMe = { text: string; hash: string; learned: LearnedFact[]; max_chars: number; redacted?: number };
 export type MemoryProposal = {
   id: string;
@@ -720,6 +939,7 @@ export type AgentExport = {
 
 export type Thread = {
   id: number;
+  kind?: string;
   // Present once the backend supports named agents; null for a plain chat.
   agent_id?: number | null;
   title: string | null;
@@ -728,15 +948,34 @@ export type Thread = {
   effort?: string | null;
   // The folder Claude works in; saved command rules can be tied to it.
   workspace_path?: string | null;
+  // The conversation this one was branched from (edit and resend), if any.
+  branched_from_thread_id?: number | null;
   // The computer this conversation's tools run in (its agent's), or null.
   computer?: ComputerSummary | null;
   // new | active | broken | none. "broken": the Claude session cannot be found
   // and must be reset before the thread takes another message.
   session_state: string;
   last_seq: number;
+  last_read_seq?: number;
+  pinned?: boolean;
+  folder_id?: string | null;
+  closed_at?: string | null;
+  snoozed_until?: string | null;
+  team_id?: number | null;
+  delegation_enabled?: boolean;
+  is_department_lead?: boolean;
+  managed_sections?: string[] | null;
   archived_at: string | null;
   created_at: string;
   updated_at: string;
+  is_working?: boolean;
+  is_waiting?: boolean;
+  waiting_kind?: string | null;
+  pending_approvals_count?: number;
+  waiting_for_teammates?: boolean;
+  open_asks_count?: number;
+  has_unread?: boolean;
+  active_turn_started_at?: string | null;
 };
 
 export type ThreadTurn = {
@@ -787,7 +1026,16 @@ async function readEventStream<T extends StreamEnvelope>(
     signal,
   });
   if (!res.ok || !res.body) {
-    throw new ApiError(res.status, res.statusText || "Could not open the live stream");
+    // The hosted router names its own cause at the top level of the body ({"error": "sandbox_unreachable"}).
+    let code: string | null = null;
+    try {
+      const body = await res.json();
+      if (typeof body?.error === "string") code = body.error;
+      else if (typeof body?.detail?.error_code === "string") code = body.detail.error_code;
+    } catch {
+      // not JSON
+    }
+    throw new ApiError(res.status, res.statusText || "Could not open the live stream", code);
   }
   onOpen?.();
   const parser = createSseParser<T>(onEvent);
@@ -821,7 +1069,8 @@ export type DesktopSettings = {
 
 // --- Routines (docs/ROUTINES.md) ---
 
-export type ScheduleKind = "cron" | "weekdays" | "interval" | "once" | "manual";
+export type ScheduleKind = "cron" | "weekdays" | "interval" | "once" | "manual" | "limit_reset";
+export type RoutineRunTrigger = "schedule" | "manual" | "webhook" | "app_event" | "startup" | "limit_reset" | "retry";
 export type RoutineRunState =
   | "queued"
   | "running"
@@ -830,17 +1079,19 @@ export type RoutineRunState =
   | "failed"
   | "missed"
   | "skipped"
-  | "interrupted";
+  | "interrupted"
+  | "cancelled";
 
 export type RoutineRun = {
   id: number;
   routine_id: number;
-  trigger: "schedule" | "manual" | "webhook" | "retry";
+  trigger: RoutineRunTrigger;
   state: RoutineRunState;
   scheduled_for: string | null;
+  prompt?: string | null;
   thread_id: number | null;
   turn_id: number | null;
-  outcome?: "no_change" | "report" | "unknown" | "source_failed" | "failed" | "interrupted" | null;
+  outcome?: "no_change" | "report" | "unknown" | "source_failed" | "failed" | "interrupted" | "partial" | null;
   outcome_details?: Record<string, unknown> | null;
   result: string | null;
   error: string | null;
@@ -848,9 +1099,23 @@ export type RoutineRun = {
   waited_seconds: number;
   attempt: number;
   retry_of: number | null;
+  seen_at?: string | null;
+  trigger_payload?: Record<string, unknown> | null;
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
+};
+
+// A routine run paused on questions, for the agent's own chat. Answer through
+// answerThreadApproval with thread_id.
+export type WaitingRoutineRun = {
+  run_id: number;
+  routine_id: number;
+  routine_name: string;
+  thread_id: number;
+  waiting_since: string | null;
+  approval_timeout_minutes: number;
+  approvals: { id: string; tool: string; summary: string | null; kind: string | null; input: Record<string, unknown>; created_at: string }[];
 };
 
 // Routine connector grants are exact read tools, each bound to one connected account.
@@ -865,6 +1130,8 @@ export type RoutineAppAction = {
   created_at: string;
 };
 
+export type RoutineQuietWindow = { from?: string; to?: string; start?: string; end?: string };
+
 export type Routine = {
   id: number;
   agent_id: number;
@@ -873,6 +1140,19 @@ export type Routine = {
   schedule_kind: ScheduleKind;
   schedule_spec: Record<string, unknown>;
   timezone: string;
+  duration_minutes?: number;
+  computer?: "local" | "vm" | "cloud" | "browser" | string | null;
+  model_override?: string | null;
+  effort_override?: string | null;
+  same_conversation?: boolean;
+  results_thread_id?: number | null;
+  delivery_mode?: "run" | "post" | string;
+  group_id?: number | null;
+  overlap_policy?: "skip" | "queue" | string;
+  run_on_startup?: boolean;
+  max_runs?: number | null;
+  expires_at?: string | null;
+  quiet_window?: RoutineQuietWindow | null;
   paused: boolean;
   paused_reason: string | null;
   next_run_at: string | null;
@@ -887,11 +1167,24 @@ export type Routine = {
   created_at: string;
   updated_at: string;
   summary: string;
+  status?: "on" | "off" | "done";
   next_dates: string[];
   webhook_enabled: boolean;
+  webhook_hmac_enabled?: boolean;
+  webhook_path?: string | null;
+  webhook_event_types?: string[];
+  webhook_payload_filter?: Record<string, unknown> | null;
+  webhook_max_pending?: number;
+  webhook_delivery_count?: number;
+  failure_streak?: number;
+  skipped_runs?: number;
+  last_skipped_at?: string | null;
   latest_run: RoutineRun | null;
   connected_app_grants: ConnectedAppGrant[];
   uninterrupted_access: boolean;
+  // Optional app-event trigger and live health metrics.
+  app_event?: AppEventConfig | GenericAppEventConfig | null;
+  app_event_status?: AppEventStatus | null;
 };
 
 export type RoutineInput = {
@@ -901,6 +1194,19 @@ export type RoutineInput = {
   schedule_kind: ScheduleKind;
   schedule_spec: Record<string, unknown>;
   timezone: string;
+  duration_minutes?: number;
+  computer?: "local" | "vm" | "cloud" | "browser" | null;
+  model_override?: string | null;
+  effort_override?: string | null;
+  same_conversation?: boolean;
+  results_thread_id?: number | null;
+  delivery_mode?: "run" | "post" | string;
+  group_id?: number | null;
+  overlap_policy?: "skip" | "queue";
+  run_on_startup?: boolean;
+  max_runs?: number | null;
+  expires_at?: string | null;
+  quiet_window?: RoutineQuietWindow | null;
   run_limit_minutes: number;
   approval_mode: ApprovalMode;
   approval_timeout_minutes: number;
@@ -910,10 +1216,224 @@ export type RoutineInput = {
   retry_delay_minutes: number;
   connected_app_grants: ConnectedAppGrant[];
   uninterrupted_access: boolean;
+  webhook_event_types?: string[];
+  webhook_payload_filter?: Record<string, string> | null;
+  webhook_max_pending?: number;
+  // A config turns the trigger on, null removes it, leaving it out keeps what the routine has.
+  app_event?: AppEventConfig | GenericAppEventConfig | null;
 };
 
 export type SchedulePreview = { summary: string; next_dates: string[] };
 export type WebhookSecret = { routine: Routine; secret: string; path: string };
+export type WebhookHmacSecret = { routine: Routine; hmac_secret: string };
+export type WebhookAttempt = {
+  id: number;
+  routine_id: number;
+  outcome: string;
+  status_code: number;
+  event_name: string | null;
+  delivery_id: string | null;
+  preview: string | null;
+  reason: string | null;
+  run_id: number | null;
+  thread_id: number | null;
+  created_at: string;
+};
+export type WebhookTestResult = {
+  accepted: boolean;
+  run_id: number | null;
+};
+export type BulkPauseResult = { updated: Routine[]; skipped: { id?: number; routine_id?: number; reason?: string }[] };
+export type LimitResetWindow = {
+  name: string;
+  left_percent: number;
+  used_percent: number;
+  resets_at: string | null;
+};
+export type LimitResetEngine = {
+  engine: string;
+  name: string;
+  tone: string | null;
+  primary_left_percent: number | null;
+  resets_at: string | null;
+  due_before_reset: number;
+  windows: LimitResetWindow[];
+};
+export type RoutineStreamEvent = {
+  event: string;
+  data: Record<string, unknown>;
+};
+export type RoutineCalendarEvent = {
+  id: string;
+  kind: "routine" | "run" | "call";
+  routine_id?: number | null;
+  call_id?: number | null;
+  agent_id?: number | null;
+  agent_ids?: number[];
+  title: string;
+  at: string;
+  duration_minutes: number;
+  paused?: boolean;
+  schedule_kind?: string | null;
+  trigger_kind?: string | null;
+  state: string;
+  thread_id: number | null;
+  room_id?: number | null;
+  work_item_id?: number | null;
+};
+export type RoutineCalendarResponse = { events: RoutineCalendarEvent[]; warnings: string[] };
+export type AppEventReadiness = { can_receive: boolean; public_base: string | null; reason: string | null };
+export type AppEventCatalogField = {
+  name: string;
+  label?: string | null;
+  type?: string | null;
+  required?: boolean;
+  description?: string | null;
+  options?: string[];
+  default?: unknown;
+};
+export type AppEventCatalogItem = {
+  slug: string;
+  name: string;
+  description?: string | null;
+  toolkit: string;
+  app?: string;
+  delivery?: "webhook" | "poll" | string | null;
+  config_fields?: AppEventCatalogField[];
+  config?: Record<string, unknown>;
+  payload?: Record<string, unknown>;
+};
+export type CalendarCall = {
+  id: number;
+  owner_id?: string;
+  name: string;
+  description: string;
+  agent_ids: number[];
+  schedule_kind: "once" | "daily" | "weekdays" | string;
+  schedule_spec: Record<string, unknown>;
+  timezone: string;
+  duration_minutes: number;
+  paused: boolean;
+  room_id: number | null;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+export type CalendarCallInput = {
+  name: string;
+  description?: string;
+  agent_ids: number[];
+  schedule_kind?: "once" | "daily" | "weekdays";
+  schedule_spec?: Record<string, unknown>;
+  timezone?: string;
+  duration_minutes?: number;
+  paused?: boolean;
+};
+
+
+export type WorkflowStep = {
+  id: string;
+  name: string;
+  type: "action" | "llm" | "agent" | "condition" | "approval" | "end" | "note" | "shape" | "trigger" | "section" | "text";
+  trigger_type?: "manual" | "schedule" | "webhook" | "message";
+  schedule_kind?: "daily" | "hourly" | "weekly" | "monthly" | "cron";
+  schedule_days?: string;
+  schedule_time?: string;
+  schedule_hours?: number;
+  schedule_cron?: string;
+  webhook_url?: string;
+  webhook_secret?: string;
+  message_keyword?: string;
+  agent_id?: number;
+  prompt?: string;
+  text?: string;
+  font_size?: string;
+  shape?: "rectangle" | "circle" | "diamond" | "triangle" | "inverted" | "oval" | "star";
+  tone?: string;
+  ink?: string;
+  font?: string;
+  size?: string | number;
+  align?: string;
+  bold?: boolean;
+  model?: string;
+  effort?: string | null;
+  system_prompt?: string | null;
+  approval_mode?: ApprovalMode;
+  next_step_id?: string | null;
+  target_port?: "text" | "image" | "file";
+  target?: string;
+  operator?: "contains" | "not_contains" | "equals" | "not_equals" | "matches_regex" | "is_empty" | "is_not_empty";
+  value?: string;
+  if_true?: string;
+  if_true_target_port?: "text" | "image" | "file";
+  if_false?: string;
+  if_false_target_port?: "text" | "image" | "file";
+  timeout_minutes?: number;
+  on_approve?: string;
+  on_approve_target_port?: "text" | "image" | "file";
+  on_reject?: string | null;
+  on_reject_target_port?: "text" | "image" | "file";
+  status?: "completed" | "failed";
+  message?: string;
+  color?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+};
+
+export type Workflow = {
+  id: number;
+  owner_id: string;
+  name: string;
+  description: string | null;
+  trigger_type: "manual" | "schedule" | "webhook";
+  trigger_spec: Record<string, unknown>;
+  steps: WorkflowStep[];
+  paused: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type WorkflowRun = {
+  id: number;
+  workflow_id: number;
+  owner_id: string;
+  trigger: string;
+  status: "running" | "waiting_approval" | "completed" | "failed" | "cancelled";
+  current_step_id: string | null;
+  context: Record<string, unknown>;
+  step_states: Record<string, {
+    id: string;
+    name: string;
+    type: string;
+    status: string;
+    output?: string;
+    result?: boolean;
+    branch_taken?: string;
+    decision?: string;
+    notes?: string;
+    prompt?: string;
+    message?: string;
+    started_at?: string;
+    finished_at?: string;
+  }>;
+  pending_approval: {
+    step_id: string;
+    name: string;
+    prompt: string;
+    timeout_minutes: number;
+    on_approve?: string;
+    on_reject?: string | null;
+    requested_at: string;
+  } | null;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
 
 export type AppNotification = {
   id: number;
@@ -927,11 +1447,73 @@ export type AppNotification = {
   created_at: string;
 };
 
+export type NotificationPreferences = {
+  desktop_enabled: boolean;
+  notify_needs_you: boolean;
+  notify_failures: boolean;
+  notify_task_due: boolean;
+  notify_turn_completed?: boolean;
+  sound_enabled: boolean;
+  quiet_hours_enabled?: boolean;
+  quiet_hours_start?: string;
+  quiet_hours_end?: string;
+};
+
+export type {
+  DataCard,
+  DataChartSpec,
+  DataColumn,
+  DataColumnStats,
+  DataError,
+  DataExportFormat,
+  DataHistogram,
+  DataPage,
+  DataPageRequest,
+  DataReduction,
+  DataRunRequest,
+  DataRunResponse,
+  DataSheet,
+  DataSheetResponse,
+  DataSource,
+  DataTable,
+} from "./data-types";
+
 export const api = {
+  speak: (body: { text: string; voice?: string }, signal?: AbortSignal) => requestSpeech(body, signal),
+  speechVoices: () => request<import("./speechReplies").SpeechVoices>("/speech/voices"),
+  clearSavedSpeech: () => request<{ removed: number }>("/speech/cache", { method: "DELETE" }),
+  listImageProviders: () => request<import("./image-gen").ImageProvider[]>("/images/providers"),
+  generateImage: (body: { prompt: string; provider?: string; size?: string }) =>
+    request<import("./image-gen").GeneratedImage>("/images/generate", { method: "POST", body: JSON.stringify(body) }),
+  generatedImageUrl: (imageId: string) => requestBlobUrl(`/images/${encodeURIComponent(imageId)}`),
+  setAgentAvatar: (agentId: number, imageId: string) =>
+    request<void>(`/agents/${agentId}/avatar`, { method: "PUT", body: JSON.stringify({ image_id: imageId }) }),
+  clearAgentAvatar: (agentId: number) => request<void>(`/agents/${agentId}/avatar`, { method: "DELETE" }),
+  agentAvatarUrl: (agentId: number) => requestBlobUrl(`/agents/${agentId}/avatar`),
+  listAgentRevisions: (agentId: number) => request<import("./agent-history").AgentRevision[]>(`/agents/${agentId}/revisions`),
+  restoreAgentRevision: (agentId: number, number: number, expectedRevision: number | null) =>
+    request<Agent>(`/agents/${agentId}/revisions/${number}/restore`, {
+      method: "POST",
+      body: JSON.stringify({ expected_revision: expectedRevision }),
+    }),
+  listWorkspaceSnapshots: (threadId: number) => request<import("./workspace-undo").WorkspaceSnapshot[]>(`/threads/${threadId}/snapshots`),
+  restoreWorkspaceSnapshot: (threadId: number, snapshotId: string) =>
+    request<import("./workspace-undo").RestoreResult>(`/threads/${threadId}/snapshots/${encodeURIComponent(snapshotId)}/restore`, { method: "POST" }),
+  getVersionInfo: (refresh = false) => request<VersionInfo>(`/version${refresh ? "?refresh=true" : ""}`),
   roomExportUrl: (id: number, format: "md" | "json") => requestBlobUrl(`/rooms/${id}/export?format=${format}`),
   getNeedsYou: () => request<import("./needs-you").NeedsYouSnapshot>("/needs-you?refresh=true"),
   requestTeamLead: (agentId: number) => request<{ id: number; lead_agent_id: number }>("/team/lead", { method: "POST", body: JSON.stringify({ agent_id: agentId }) }),
   getEngines: (refresh = false) => request<Engine[]>(`/engines${refresh ? "?refresh=true" : ""}`),
+  getEngine: (engineId: string, refresh = false) =>
+    request<Engine>(`/engines/${encodeURIComponent(engineId)}${refresh ? "?refresh=true" : ""}`),
+  refreshEngineModels: (engineId: string) =>
+    request<Engine>(`/engines/${encodeURIComponent(engineId)}/refresh-models`, {
+      method: "POST",
+    }),
+  getEngineUsageLimits: (engineId: string, refresh = false) =>
+    request<EngineUsageReport | null>(
+      `/engines/${encodeURIComponent(engineId)}/usage-limits${refresh ? "?refresh=true" : ""}`,
+    ),
   getEnginePreference: () => request<EnginePreference>("/engines/preference"),
   setEnginePreference: (preference: EnginePreference) => request<EnginePreference>("/engines/preference", { method: "PUT", body: JSON.stringify(preference) }),
   logoutClaudeEngine: () => request<void>("/engines/claude/logout", { method: "POST" }),
@@ -963,6 +1545,28 @@ export const api = {
   saveComposioKey: (apiKey: string) => request<ComposioStatus>("/integrations/composio/key", { method: "PUT", body: JSON.stringify({ api_key: apiKey }) }),
   deleteComposioKey: () => request<void>("/integrations/composio/key", { method: "DELETE" }),
   listComposioAccounts: () => request<ComposioAccount[]>("/integrations/composio/accounts"),
+  // A support worker's shadow-mode comparison (numbers and thread ids only). `refresh` asks the server to recompute; it may answer 429.
+  getShadowReport: (agentId: number, options: { days?: number; refresh?: boolean } = {}) =>
+    request<ShadowReportResponse>(`/agents/${agentId}/shadow-report?days=${options.days ?? 28}&refresh=${options.refresh ? "true" : "false"}`),
+  // The owner's "that was wrong, and why" about a thread the worker predicted, and the proposal to raise or lower its share of the
+  // mailbox (a proposal only: the share changes when the owner saves it through updateAgent).
+  sendShadowFeedback: (agentId: number, body: ShadowFeedbackBody) =>
+    request<ShadowFeedbackResult>(`/agents/${agentId}/shadow-feedback`, { method: "POST", body: JSON.stringify(body) }),
+  getShareSuggestion: (agentId: number, options: { refresh?: boolean } = {}) =>
+    request<ShareSuggestionResponse>(`/agents/${agentId}/share-suggestion?refresh=${options.refresh ? "true" : "false"}`),
+  // The labels a support worker added under Worker/ (counts and names only), and the one-click removal of exactly those.
+  getWorkerLabels: (agentId: number) => request<WorkerLabelsResponse>(`/agents/${agentId}/worker-labels`),
+  undoWorkerLabels: (agentId: number) => request<WorkerLabelsUndoResponse>(`/agents/${agentId}/worker-labels/undo`, { method: "POST" }),
+  // Learning from the owner's past replies (BL-174): the opt-in per Gmail account, and the lessons to review.
+  getHistoryLearning: (agentId: number) => request<HistoryLearningResponse>(`/agents/${agentId}/history-learning`),
+  updateHistoryLearning: (agentId: number, accountId: string, body: AccountUpdate) =>
+    request<HistoryAccountResponse>(`/agents/${agentId}/history-learning/${encodeURIComponent(accountId)}`, { method: "PUT", body: JSON.stringify(body) }),
+  forgetHistoryLearning: (agentId: number) => request<HistoryForgetResponse>(`/agents/${agentId}/history-learning`, { method: "DELETE" }),
+  getLessons: (agentId: number) => request<LessonsResponse>(`/agents/${agentId}/lessons`),
+  acceptLesson: (agentId: number, lessonId: string, text?: string) =>
+    request<LessonResponse>(`/agents/${agentId}/lessons/${encodeURIComponent(lessonId)}/accept`, { method: "POST", body: JSON.stringify(text === undefined ? {} : { text }) }),
+  dismissLesson: (agentId: number, lessonId: string) =>
+    request<void>(`/agents/${agentId}/lessons/${encodeURIComponent(lessonId)}/dismiss`, { method: "POST" }),
   connectComposioApp: (toolkit: string, alias?: string) =>
     request<ComposioLink>("/integrations/composio/connect", { method: "POST", body: JSON.stringify(alias ? { toolkit, alias } : { toolkit }) }),
   disconnectComposioAccount: (id: string) => request<void>(`/integrations/composio/accounts/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -989,6 +1593,102 @@ export const api = {
     request<{ tool_names: string[] }>(`/integrations/marketplace/connections/${encodeURIComponent(connectionId)}/agents/${agentId}/grants`, {
       method: "PUT", body: JSON.stringify({ tools }),
     }),
+  // First-party MuAPI data API. The key stays in the backend's encrypted credential store.
+  getMuapiIntegration: () => request<{ configured: boolean }>("/integrations/muapi"),
+  saveMuapiIntegration: (apiKey: string) =>
+    request<{ configured: boolean }>("/integrations/muapi", { method: "PUT", body: JSON.stringify({ api_key: apiKey }) }),
+  deleteMuapiIntegration: () => request<void>("/integrations/muapi", { method: "DELETE" }),
+  getMuapiAgentGrants: (agentId: number) =>
+    request<{ tool_names: string[] }>(`/integrations/muapi/agents/${agentId}/grants`),
+  setMuapiAgentGrants: (agentId: number, tools: string[]) =>
+    request<{ tool_names: string[] }>(`/integrations/muapi/agents/${agentId}/grants`, {
+      method: "PUT", body: JSON.stringify({ tools }),
+    }),
+  // Social posts queued through MuAPI. The owner can look and cancel; scheduling is done by an agent behind an approval card.
+  getMuapiSocialAccounts: () => request<{ accounts: MuapiSocialAccount[] }>("/integrations/muapi/social/accounts"),
+  getMuapiSocialPosts: () => request<{ posts: MuapiSocialPost[] }>("/integrations/muapi/social/posts"),
+  scheduleMuapiSocialPost: (post: { account_id: number; scheduled_at: string; caption: string; media_url: string }) =>
+    request<{ post_id: number; status: string; scheduled_at: string }>("/integrations/muapi/social/posts", {
+      method: "POST", body: JSON.stringify(post),
+    }),
+  cancelMuapiSocialPost: (postId: number) =>
+    request<{ post_id: number; deleted: boolean }>(`/integrations/muapi/social/posts/${postId}`, { method: "DELETE" }),
+  // The Slack channel. Both tokens are write-only: no route ever returns one.
+  getSlackIntegration: () => request<SlackStatus>("/integrations/slack"),
+  saveSlackIntegration: (botToken: string, appToken: string) =>
+    request<SlackStatus>("/integrations/slack/credentials", { method: "PUT", body: JSON.stringify({ bot_token: botToken, app_token: appToken }) }),
+  createSlackLinkCode: () => request<SlackLinkCode>("/integrations/slack/link-code", { method: "POST" }),
+  setSlackAgent: (agentId: number) =>
+    request<SlackStatus>("/integrations/slack/agent", { method: "PUT", body: JSON.stringify({ agent_id: agentId }) }),
+  deleteSlackIntegration: () => request<void>("/integrations/slack", { method: "DELETE" }),
+  getDiscordIntegration: () => request<DiscordStatus>("/integrations/discord"),
+  saveDiscordIntegration: (botToken: string) =>
+    request<DiscordStatus>("/integrations/discord/credentials", { method: "PUT", body: JSON.stringify({ bot_token: botToken }) }),
+  createDiscordLinkCode: () => request<DiscordLinkCode>("/integrations/discord/link-code", { method: "POST" }),
+  setDiscordAgent: (agentId: number) =>
+    request<DiscordStatus>("/integrations/discord/agent", { method: "PUT", body: JSON.stringify({ agent_id: agentId }) }),
+  deleteDiscordIntegration: () => request<void>("/integrations/discord", { method: "DELETE" }),
+  // Owner-added custom MCP servers. Secrets are write-only: no route ever returns one.
+  listCustomMcp: () => request<CustomMcpConnection[]>("/integrations/custom-mcp/connections"),
+  createCustomMcp: (draft: CustomMcpDraft) =>
+    request<CustomMcpConnection>("/integrations/custom-mcp/connections", { method: "POST", body: JSON.stringify(draft) }),
+  updateCustomMcp: (id: string, body: Record<string, unknown>) =>
+    request<CustomMcpConnection>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  testCustomMcp: (id: string, revision: number) =>
+    request<CustomMcpConnection>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}/test`, { method: "POST", body: JSON.stringify({ revision }) }),
+  setCustomMcpEnabled: (id: string, revision: number, enabled: boolean) =>
+    request<CustomMcpConnection>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}/${enabled ? "enable" : "disable"}`, {
+      method: "POST", body: JSON.stringify({ revision }),
+    }),
+  getCustomMcpRedirect: () =>
+    request<{ redirect_uri: string | null; fixed: boolean; pattern: string | null }>("/integrations/custom-mcp/oauth/redirect-uri"),
+  startCustomMcpSignIn: (id: string, revision: number) =>
+    request<{ authorization_url: string }>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}/oauth/start`, {
+      method: "POST", body: JSON.stringify({ revision }),
+    }),
+  signOutCustomMcp: (id: string, revision: number) =>
+    request<CustomMcpConnection>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}/oauth/sign-out`, {
+      method: "POST", body: JSON.stringify({ revision }),
+    }),
+  setCustomMcpSharing: (id: string, revision: number, shared: boolean) =>
+    request<CustomMcpConnection>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}/sharing`, {
+      method: "POST", body: JSON.stringify({ revision, shared }),
+    }),
+  removeCustomMcpCredential: (id: string, revision: number) =>
+    request<CustomMcpConnection>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}/credential?revision=${revision}`, { method: "DELETE" }),
+  deleteCustomMcp: (id: string) =>
+    request<void>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getCustomMcpTools: (id: string) =>
+    request<CustomMcpTool[]>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}/tools`),
+  getCustomMcpGrants: (id: string, agentId: number) =>
+    request<{ tool_names: string[] }>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}/agents/${agentId}/grants`),
+  saveCustomMcpGrants: (id: string, agentId: number, revision: number, tools: { name: string; schema_digest: string }[]) =>
+    request<{ tool_names: string[] }>(`/integrations/custom-mcp/connections/${encodeURIComponent(id)}/agents/${agentId}/grants`, {
+      method: "PUT", body: JSON.stringify({ revision, tools }),
+    }),
+  listServicePresets: () => request<ServicePreset[]>("/integrations/agent-services/presets"),
+  listServiceProviders: () => request<ServiceProvider[]>("/integrations/agent-services/providers"),
+  addServiceProvider: (preset: string, resourceLimit: number) =>
+    request<ServiceProvider>("/integrations/agent-services/providers", { method: "POST", body: JSON.stringify({ preset, resource_limit: resourceLimit }) }),
+  setServiceProviderLimit: (connectionId: string, provider: string, resourceLimit: number) =>
+    request<ServiceProvider>(`/integrations/agent-services/providers/${encodeURIComponent(connectionId)}`, {
+      method: "PUT", body: JSON.stringify({ provider, resource_limit: resourceLimit }),
+    }),
+  clearServiceProvider: (connectionId: string) =>
+    request<void>(`/integrations/agent-services/providers/${encodeURIComponent(connectionId)}`, { method: "DELETE" }),
+  listServiceResources: () => request<ServiceResource[]>("/integrations/agent-services/resources"),
+  addServiceResource: (body: { connection_id: string; kind: ServiceKind; address: string; label: string; provider_resource_id?: string }) =>
+    request<ServiceResource>("/integrations/agent-services/resources", { method: "POST", body: JSON.stringify(body) }),
+  deleteServiceResource: (id: string) =>
+    request<void>(`/integrations/agent-services/resources/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  assignServiceResource: (id: string, agentIds: number[]) =>
+    request<ServiceResource>(`/integrations/agent-services/resources/${encodeURIComponent(id)}/agents`, {
+      method: "PUT", body: JSON.stringify({ agent_ids: agentIds }),
+    }),
+  listServiceAudit: (limit = 20, offset = 0, agentId?: number) =>
+    request<ServiceAudit[]>(`/integrations/agent-services/audit?limit=${limit}&offset=${offset}${agentId !== undefined ? `&agent_id=${agentId}` : ""}`),
+  lookUpServiceProvider: (connectionId: string) =>
+    request<ServiceCandidate[]>(`/integrations/agent-services/providers/${encodeURIComponent(connectionId)}/lookup`),
   getDesktopSettings: () => request<DesktopSettings>("/settings"),
   saveDesktopSetting: (key: string, value: unknown, expectedVersion: number) =>
     request<ApplicationSetting>(`/settings/${encodeURIComponent(key)}`, {
@@ -1089,7 +1789,36 @@ export const api = {
 
   getThread: (threadId: number) => request<ThreadDetail>(`/threads/${threadId}`),
 
-  createThread: (agentId?: number | null, selection?: { provider?: string; model?: string | null; effort?: string | null }) =>
+  markThreadSeen: (threadId: number) =>
+    request<void>(`/threads/${threadId}/seen`, { method: "POST" }),
+
+  // Edit a past message and resend it in a new conversation that keeps the
+  // history before it. The original is not changed.
+  branchThread: (
+    threadId: number,
+    turnId: number,
+    promptText?: string | null,
+    options?: { inclusive?: boolean },
+  ) =>
+    request<Thread>(`/threads/${threadId}/branch`, {
+      method: "POST",
+      body: JSON.stringify({
+        turn_id: turnId,
+        ...(promptText !== undefined && promptText !== null ? { prompt_text: promptText } : {}),
+        ...(options?.inclusive ? { inclusive: true } : {}),
+      }),
+    }),
+
+  createThread: (
+    agentId?: number | null,
+    selection?: {
+      provider?: string;
+      model?: string | null;
+      effort?: string | null;
+      pinned?: boolean;
+      folder_id?: string | null;
+    },
+  ) =>
     request<Thread>("/threads", {
       method: "POST",
       body: JSON.stringify({ ...(agentId != null ? { agent_id: agentId } : {}), ...selection }),
@@ -1108,8 +1837,61 @@ export const api = {
   updateAgent: (agentId: number, change: Partial<AgentInput> & { archived?: boolean }) =>
     request<Agent>(`/agents/${agentId}`, { method: "PATCH", body: JSON.stringify(change) }),
 
+  getSidebarSections: () =>
+    request<{ sections: string[] }>("/agents/sidebar-sections"),
+
+  saveSidebarSections: (sections: string[]) =>
+    request<{ sections: string[] }>("/agents/sidebar-sections", {
+      method: "PUT",
+      body: JSON.stringify({ sections }),
+    }),
+
+  renameSidebarSection: (oldName: string, newName: string) =>
+    request<{ sections: string[] }>("/agents/sidebar-sections/rename", {
+      method: "POST",
+      body: JSON.stringify({ old_name: oldName, new_name: newName }),
+    }),
+
+  removeSidebarSection: (name: string) =>
+    request<{ sections: string[] }>("/agents/sidebar-sections/remove", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+
+  getAgentOverview: (agentId: number) =>
+    request<AgentOverview>(`/agents/${agentId}/overview`),
+
+  getAgentPromptPreview: (agentId: number) =>
+    request<AgentPromptPreview>(`/agents/${agentId}/prompt-preview`),
+
   // Ready-made agents (/templates): a bundled, read-only catalog.
   listTemplates: () => request<TemplateCatalog>("/templates"),
+  // Spending limits for paid tools. Owner only; changing the limits works in the desktop app (404 elsewhere).
+  getSpend: () => request<SpendOverview>("/spend-limits"),
+  saveSpendLimits: (limits: SpendLimitsChange) => request<SpendLimits>("/spend-limits", { method: "PUT", body: JSON.stringify(limits) }),
+  setWorkerPaidUse: (agentId: number, scheduledPaidUse: boolean) =>
+    request<WorkerSpend>(`/spend-limits/workers/${agentId}`, { method: "PUT", body: JSON.stringify({ scheduled_paid_use: scheduledPaidUse }) }),
+  // With no engine named, hire onto the engine this person has connected (their saved choice if it is ready, else
+  // the first ready one). The server's own fallback is Claude, which may not be signed in.
+  hireTemplates: async (templateIds: string[], provider?: string, model?: string | null) => {
+    if (!provider) {
+      try {
+        const choice = resolveEngineModel(readCachedPreference(), await api.getEngines());
+        provider = choice.provider;
+        model = model ?? choice.model;
+      } catch { /* the server's default applies */ }
+    }
+    return request<HireReceipt>("/templates/hire", { method: "POST", body: JSON.stringify({ template_ids: templateIds, ...(provider ? { provider } : {}), ...(model ? { model } : {}) }) });
+  },
+  suggestGoals: () => request<SuggestGoal[]>("/templates/suggest/goals"),
+  latestWorkerSuggestion: () => request<LatestSuggestion | null>("/templates/suggest/latest"),
+  suggestTemplates: (goals: string[], about: string, maxSetup: "express" | "guided") =>
+    request<{ suggestions: Suggestion[] }>("/templates/suggest", {
+      method: "POST",
+      body: JSON.stringify({ goals, about, max_setup: maxSetup }),
+    }),
+  undoHire: (agentIds: number[]) =>
+    request<{ removed: number[] }>("/templates/hire/undo", { method: "POST", body: JSON.stringify({ agent_ids: agentIds }) }),
 
   // A template's suggested skill, saved on the new agent after it exists. An older
   // backend with no skills library answers 404.
@@ -1169,6 +1951,27 @@ export const api = {
   saveMemorySettings: (change: Partial<MemorySettings>) =>
     request<MemorySettings>("/memory/settings", { method: "PUT", body: JSON.stringify(change) }),
 
+  businessProfile: () => request<BusinessProfile>("/business-profile"),
+
+  // `expectedHash` is the hash of the profile that was opened; a stale one is a 409 (code profile_changed).
+  saveBusinessProfile: (fields: Record<string, string>, expectedHash: string | null) =>
+    request<BusinessProfile>("/business-profile", {
+      method: "PUT",
+      body: JSON.stringify(expectedHash ? { fields, expected_hash: expectedHash } : { fields }),
+    }),
+
+  profileProposals: () => request<ProfileProposals>("/business-profile/proposals"),
+
+  // A stale one (the field changed since it was suggested) is a 409 with code proposal_stale; pass overwrite to apply it anyway.
+  acceptProfileProposal: (id: string, overwrite = false) =>
+    request<BusinessProfile>(`/business-profile/proposals/${encodeURIComponent(id)}/accept`, {
+      method: "POST",
+      body: JSON.stringify({ overwrite }),
+    }),
+
+  dismissProfileProposal: (id: string) =>
+    request<{ ok: boolean }>(`/business-profile/proposals/${encodeURIComponent(id)}/dismiss`, { method: "POST" }),
+
   aboutMe: () => request<AboutMe>("/memory/about-me"),
 
   // `expectedHash` is the hash of the text that was opened; a stale one is a 409 (code memory_changed).
@@ -1197,19 +2000,39 @@ export const api = {
 
   // A new agent from an agent file; it always starts on "Ask first".
   // 422 invalid_agent_file when the file is not one.
-  importAgent: (document: unknown, includeNotes = true) =>
+  importAgent: (document: unknown, includeNotes = true, includeSkills = false) =>
     request<Agent>("/agents/import", {
       method: "POST",
-      body: JSON.stringify({ document, include_notes: includeNotes }),
+      body: JSON.stringify({ document, include_notes: includeNotes, include_skills: includeSkills }),
     }),
+
+  previewAgentMigration: (file: File) =>
+    request<AgentMigrationFilePreview>("/agents/import/migration/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    }),
+
+  previewOpenBotDatabase: (file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return requestForm<OpenBotDatabasePreview>("/agents/import/openbot/preview", form);
+  },
 
   // --- Agent computers. An older backend answers 404 here: callers treat that
   // as "computers are not available" and keep working. ---
 
   computersHealth: () => request<ComputerHealth>("/computers/health"),
+  listComputers: () => request<Computer[]>("/computers"),
+  muapiCredentialStatus: () => request<{ configured: boolean }>("/computers/muapi-credentials"),
+  saveMuapiCredential: (apiKey: string) => request<{ configured: boolean }>("/computers/muapi-credentials", { method: "PUT", body: JSON.stringify({ api_key: apiKey }) }),
+  deleteMuapiCredential: () => request<void>("/computers/muapi-credentials", { method: "DELETE" }),
   boatCredentialStatus: () => request<{ configured: boolean }>("/computers/boat-credentials"),
   saveBoatCredential: (apiKey: string) => request<{ configured: boolean }>("/computers/boat-credentials", { method: "PUT", body: JSON.stringify({ api_key: apiKey }) }),
   deleteBoatCredential: () => request<void>("/computers/boat-credentials", { method: "DELETE" }),
+  boxdCredentialStatus: () => request<{ configured: boolean }>("/computers/boxd-credentials"),
+  saveBoxdCredential: (apiKey: string) => request<{ configured: boolean }>("/computers/boxd-credentials", { method: "PUT", body: JSON.stringify({ api_key: apiKey }) }),
+  deleteBoxdCredential: () => request<void>("/computers/boxd-credentials", { method: "DELETE" }),
   boatDesktopUrl: (id: number, leaseId: string) => request<{ url: string }>(`/computers/${id}/boat-desktop-url`, { method: "POST", body: JSON.stringify({ lease_id: leaseId }) }),
 
   getAgentComputer: (agentId: number) => request<Computer>(`/agents/${agentId}/computer`),
@@ -1220,12 +2043,38 @@ export const api = {
   releaseComputerControl: (id: number, leaseId: string) => request<ControlSnapshot>(`/computers/${id}/control`, { method: "POST", keepalive: true, body: JSON.stringify({ action: "release", lease_id: leaseId }) }),
   computerControlHeartbeat: (id: number, leaseId: string) => request<void>(`/computers/${id}/control/heartbeat`, { method: "POST", body: JSON.stringify({ lease_id: leaseId }) }),
   computerViewerTicket: (id: number, leaseId: string) => request<{ ticket: string }>(`/computers/${id}/viewer-ticket`, { method: "POST", body: JSON.stringify({ mode: "control", lease_id: leaseId }) }),
-  browserViewTicket: (agentId: number) => request<{ ticket: string; view_only: boolean }>(`/agents/${agentId}/browser/view`, { method: "POST" }),
+  startBrowser: (agentId: number, url?: string, profileMode?: BrowserProfileMode) =>
+    request<{ status: string; port: number }>(`/agents/${agentId}/browser/start`, {
+      method: "POST",
+      body: JSON.stringify({ url: url ?? null, ...(profileMode ? { profile_mode: profileMode } : {}) }),
+    }),
+  restartBrowser: (agentId: number, profileMode?: BrowserProfileMode) =>
+    request<{ status: string; port: number }>(`/agents/${agentId}/browser/restart`, {
+      method: "POST",
+      body: JSON.stringify({ ...(profileMode ? { profile_mode: profileMode } : {}) }),
+    }),
+  getBrowserProfile: (agentId: number) =>
+    request<BrowserProfileInfo>(`/agents/${agentId}/browser/profile`),
+  updateBrowserProfile: (agentId: number, payload: { action: "switch" | "reset"; mode?: BrowserProfileMode }) =>
+    request<{ mode: BrowserProfileMode; running?: boolean; cleared?: boolean; restarted?: boolean }>(`/agents/${agentId}/browser/profile`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  uploadBrowserFiles: (agentId: number, files: Array<{ name: string; data_base64: string }>) =>
+    request<{ paths: string[] }>(`/agents/${agentId}/browser/upload`, {
+      method: "POST",
+      body: JSON.stringify({ files }),
+    }),
+  browserViewTicket: (agentId: number, start = false) =>
+    request<{ ticket: string; view_only: boolean }>(
+      `/agents/${agentId}/browser/view${start ? "?start=true" : ""}`,
+      { method: "POST" },
+    ),
   takeBrowserControl: (agentId: number, leaseId?: string) => request<TakeControl>(`/agents/${agentId}/browser/control`, { method: "POST", body: JSON.stringify({ action: "take", ...(leaseId ? { lease_id: leaseId } : {}) }) }),
   releaseBrowserControl: (agentId: number, leaseId: string) => request<ControlSnapshot>(`/agents/${agentId}/browser/control`, { method: "POST", keepalive: true, body: JSON.stringify({ action: "release", lease_id: leaseId }) }),
   browserControlHeartbeat: (agentId: number, leaseId: string) => request<void>(`/agents/${agentId}/browser/control/heartbeat`, { method: "POST", body: JSON.stringify({ lease_id: leaseId }) }),
   computerScreenshot: (id: number) => requestBlobUrl(`/computers/${id}/screenshot`),
-  createAgentComputer: (agentId: number, settings: ComputerSettings & { provider?: "docker" | "boat"; kind?: ComputerKind; start?: boolean } = {}) =>
+  createAgentComputer: (agentId: number, settings: ComputerSettings & { provider?: "docker" | "muapi" | "boat" | "boxd"; kind?: ComputerKind; start?: boolean } = {}) =>
     request<Computer>(`/agents/${agentId}/computer`, { method: "POST", body: JSON.stringify(settings) }),
 
   getComputer: (computerId: number) => request<Computer>(`/computers/${computerId}`),
@@ -1248,6 +2097,9 @@ export const api = {
     request<SkillDoc>(`/agents/${agentId}/skills/${encodeURIComponent(name)}`),
   saveSkill: (agentId: number, name: string, body: SkillSave) =>
     request<SkillDoc>(`/agents/${agentId}/skills/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(body) }),
+  // Enabled skills whose trigger phrase appears in the text. Suggests only; nothing is picked or run.
+  suggestSkills: (agentId: number, text: string) =>
+    request<SkillSummary[]>(`/agents/${agentId}/skills/suggest`, { method: "POST", body: JSON.stringify({ text }) }),
   deleteSkill: (agentId: number, name: string) =>
     request<void>(`/agents/${agentId}/skills/${encodeURIComponent(name)}`, { method: "DELETE" }),
   learnSkill: (agentId: number, source: SkillLearnSource) =>
@@ -1275,15 +2127,45 @@ export const api = {
       }),
     }),
 
+  // Send text into the active turn for engines that support live steering.
+  steerThread: (threadId: number, text: string) =>
+    request<{ status: "steered"; turn_id: number }>(`/threads/${threadId}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+
   // Stop the running answer. 202 once Claude was told to stop; the end arrives as
   // a turn.cancelled event. 409 no_running_turn: it had already ended.
   // 409 turn_not_stoppable: it is running in another process.
   stopThread: (threadId: number) =>
     request<{ status: string; turn_id: number }>(`/threads/${threadId}/stop`, { method: "POST" }),
 
-  // Rename and/or archive. 409 turn_running: stop the answer first (archive only).
-  updateThread: (threadId: number, change: { title?: string; archived?: boolean; model?: string | null; effort?: string | null }) =>
+  // Rename, archive, pin, move to folder, close, snooze or change model.
+  updateThread: (
+    threadId: number,
+    change: {
+      title?: string;
+      archived?: boolean;
+      pinned?: boolean;
+      folder_id?: string | null;
+      closed?: boolean;
+      snoozed_until?: string | null;
+      model?: string | null;
+      effort?: string | null;
+    },
+  ) =>
     request<Thread>(`/threads/${threadId}`, { method: "PATCH", body: JSON.stringify(change) }),
+
+  bulkDeleteThreads: (threadIds: number[], scope: "all" | "closed" = "all") =>
+    request<{
+      deleted_ids: number[];
+      busy_ids: number[];
+      missing_ids: number[];
+      not_closed_ids: number[];
+    }>("/threads/bulk-delete", {
+      method: "POST",
+      body: JSON.stringify({ thread_ids: threadIds, scope }),
+    }),
 
   // Permanent: the conversation's messages, tool calls and approvals in this app's
   // database. 409 turn_running: stop the answer first.
@@ -1407,7 +2289,15 @@ export const api = {
       `/schedules/${scheduleId}?user_id=${encodeURIComponent(userId)}`,
       { method: "DELETE" }
     ),
-  listRoutines: () => request<Routine[]>("/routines"),
+  listRoutines: (params?: { agent_id?: number; paused?: boolean; trigger_kind?: string; q?: string }) => {
+    const search = new URLSearchParams();
+    if (params?.agent_id !== undefined) search.set("agent_id", String(params.agent_id));
+    if (params?.paused !== undefined) search.set("paused", String(params.paused));
+    if (params?.trigger_kind) search.set("trigger_kind", params.trigger_kind);
+    if (params?.q) search.set("q", params.q);
+    const qs = search.toString();
+    return request<Routine[]>(qs ? `/routines?${qs}` : "/routines");
+  },
   getRoutine: (id: number) => request<Routine>(`/routines/${id}`),
   createRoutine: (input: RoutineInput & { paused?: boolean }) =>
     request<Routine>("/routines", { method: "POST", body: JSON.stringify(input) }),
@@ -1416,8 +2306,68 @@ export const api = {
   deleteRoutine: (id: number) => request<void>(`/routines/${id}`, { method: "DELETE" }),
   pauseRoutine: (id: number) => request<Routine>(`/routines/${id}/pause`, { method: "POST" }),
   resumeRoutine: (id: number) => request<Routine>(`/routines/${id}/resume`, { method: "POST" }),
-  runRoutineNow: (id: number) => request<RoutineRun>(`/routines/${id}/run`, { method: "POST" }),
-  listRoutineRuns: (id: number, limit = 50) => request<RoutineRun[]>(`/routines/${id}/runs?limit=${limit}`),
+  bulkPauseRoutines: (routine_ids: number[], paused: boolean) =>
+    request<BulkPauseResult>("/routines/bulk-pause", {
+      method: "POST",
+      body: JSON.stringify({ routine_ids, paused }),
+    }),
+  duplicateRoutine: (id: number) => request<Routine>(`/routines/${id}/duplicate`, { method: "POST" }),
+  moveRoutine: (id: number, target_at: string, original_at?: string | null) =>
+    request<Routine>(`/routines/${id}/move`, {
+      method: "POST",
+      body: JSON.stringify({ target_at, original_at: original_at ?? undefined }),
+    }),
+  exportRoutine: (id: number) => request<Record<string, unknown>>(`/routines/${id}/export`),
+  importRoutines: (agent_id: number, documents: Record<string, unknown>[]) =>
+    request<Routine[]>("/routines/import", {
+      method: "POST",
+      body: JSON.stringify({ agent_id, documents }),
+    }),
+  listWaitingRoutineRuns: (agentId: number) => request<WaitingRoutineRun[]>(`/routines/waiting?agent_id=${agentId}`),
+  runRoutineNow: (
+    id: number,
+    input?: { payload?: string; content_type?: string; event_name?: string; override_prompt?: string }
+  ) =>
+    request<RoutineRun>(
+      `/routines/${id}/run`,
+      input ? { method: "POST", body: JSON.stringify(input) } : { method: "POST" }
+    ),
+  listRoutineRuns: (id: number, limit = 50, opts?: { state?: string; trigger?: string; offset?: number }) => {
+    const search = new URLSearchParams({ limit: String(limit) });
+    if (opts?.state) search.set("state", opts.state);
+    if (opts?.trigger) search.set("trigger", opts.trigger);
+    if (opts?.offset !== undefined) search.set("offset", String(opts.offset));
+    return request<RoutineRun[]>(`/routines/${id}/runs?${search.toString()}`);
+  },
+  listAllRoutineRuns: (params?: {
+    routine_id?: number;
+    agent_id?: number;
+    state?: string;
+    trigger?: string;
+    start?: string;
+    end?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const search = new URLSearchParams();
+    if (params?.routine_id !== undefined) search.set("routine_id", String(params.routine_id));
+    if (params?.agent_id !== undefined) search.set("agent_id", String(params.agent_id));
+    if (params?.state) search.set("state", params.state);
+    if (params?.trigger) search.set("trigger", params.trigger);
+    if (params?.start) search.set("start", params.start);
+    if (params?.end) search.set("end", params.end);
+    if (params?.limit !== undefined) search.set("limit", String(params.limit));
+    if (params?.offset !== undefined) search.set("offset", String(params.offset));
+    const qs = search.toString();
+    return request<RoutineRun[]>(qs ? `/routines/runs?${qs}` : "/routines/runs");
+  },
+  cancelRoutineRun: (routineId: number, runId: number) =>
+    request<RoutineRun>(`/routines/${routineId}/runs/${runId}/cancel`, { method: "POST" }),
+  markRoutineRunSeen: (runId: number) => request<RoutineRun>(`/routines/runs/${runId}/seen`, { method: "POST" }),
+  markAllRoutineRunsSeen: (routineId?: number) => {
+    const qs = routineId !== undefined ? `?routine_id=${routineId}` : "";
+    return request<{ updated: number }>(`/routines/runs/seen-all${qs}`, { method: "POST" });
+  },
   listRoutineRunAppActions: (routineId: number, runId: number) =>
     request<RoutineAppAction[]>(`/routines/${routineId}/runs/${runId}/app-actions`),
   previewSchedule: (kind: ScheduleKind, spec: Record<string, unknown>, timezone: string) =>
@@ -1425,12 +2375,191 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ schedule_kind: kind, schedule_spec: spec, timezone }),
     }),
+  getRoutineCalendar: (params: {
+    start: string;
+    end: string;
+    agent_id?: number;
+    include_paused?: boolean;
+    kind?: string;
+    trigger_kind?: string;
+  }) => {
+    const search = new URLSearchParams({ start: params.start, end: params.end });
+    if (params.agent_id !== undefined) search.set("agent_id", String(params.agent_id));
+    if (params.include_paused !== undefined) search.set("include_paused", String(params.include_paused));
+    if (params.kind) search.set("kind", params.kind);
+    if (params.trigger_kind) search.set("trigger_kind", params.trigger_kind);
+    return request<RoutineCalendarResponse>(`/routines/calendar?${search.toString()}`);
+  },
+  listWebhookAttempts: (routineId: number, limit = 30) =>
+    request<WebhookAttempt[]>(`/routines/${routineId}/webhook/attempts?limit=${limit}`),
+  testRoutineWebhook: (
+    routineId: number,
+    input: { payload?: Record<string, unknown> | string; content_type?: string; event_name?: string | null } = {}
+  ) => {
+    const serialized =
+      typeof input.payload === "string"
+        ? input.payload
+        : JSON.stringify(input.payload ?? {});
+    return request<WebhookTestResult>(`/routines/${routineId}/webhook/test`, {
+      method: "POST",
+      body: JSON.stringify({
+        payload: serialized,
+        content_type: input.content_type ?? "application/json",
+        event_name: input.event_name ?? null,
+      }),
+    });
+  },
+  getRoutineLimitResets: () => request<LimitResetEngine[]>("/routines/limit-resets"),
+  moveRoutineAfterReset: (input: { routine_id: number; engine?: string | null; reset_at?: string | null }) =>
+    request<Routine>("/routines/limit-resets/after-reset", { method: "POST", body: JSON.stringify(input) }),
+  enableRoutineWebhookHmac: (id: number) =>
+    request<WebhookHmacSecret>(`/routines/${id}/webhook/hmac`, { method: "POST" }),
+  disableRoutineWebhookHmac: (id: number) =>
+    request<Routine>(`/routines/${id}/webhook/hmac`, { method: "DELETE" }),
+  getAppEventReadiness: () => request<AppEventReadiness>("/routines/app-event/readiness"),
+  listAppEventCatalog: (agentId?: number | null) => {
+    const qs = agentId !== undefined && agentId !== null ? `?agent_id=${agentId}` : "";
+    return request<{ events: AppEventCatalogItem[] }>(`/routines/app-event/events${qs}`);
+  },
+  listCalendarCalls: () => request<CalendarCall[]>("/calendar-calls"),
+  createCalendarCall: (input: CalendarCallInput) =>
+    request<CalendarCall>("/calendar-calls", { method: "POST", body: JSON.stringify(input) }),
+  updateCalendarCall: (id: number, input: Partial<CalendarCallInput>) =>
+    request<CalendarCall>(`/calendar-calls/${id}`, { method: "PATCH", body: JSON.stringify(input) }),
+  deleteCalendarCall: (id: number) => request<void>(`/calendar-calls/${id}`, { method: "DELETE" }),
+  openCalendarCallRoom: (id: number) => request<CalendarCall>(`/calendar-calls/${id}/room`, { method: "POST" }),
+  listClaudeAccounts: () => request<ClaudeAccount[]>("/engines/claude/accounts"),
+  createClaudeAccount: (label: string) => request<ClaudeAccount>("/engines/claude/accounts", { method: "POST", body: JSON.stringify({ label }) }),
+  renameClaudeAccount: (id: string, label: string) => request<ClaudeAccount>(`/engines/claude/accounts/${id}`, { method: "PATCH", body: JSON.stringify({ label }) }),
+  deleteClaudeAccount: (id: string) => request<void>(`/engines/claude/accounts/${id}`, { method: "DELETE" }),
+  startClaudeAccountLogin: (id: string) => request<{ id: string; phase: string; authorization_url?: string }>(`/engines/claude/accounts/${id}/login`, { method: "POST" }),
+  enableRoomWebhook: (id: number) => request<{ secret: string; path: string }>(`/rooms/${id}/webhook`, { method: "POST" }),
+  disableRoomWebhook: (id: number) => request<void>(`/rooms/${id}/webhook`, { method: "DELETE" }),
   enableRoutineWebhook: (id: number) => request<WebhookSecret>(`/routines/${id}/webhook`, { method: "POST" }),
   disableRoutineWebhook: (id: number) => request<Routine>(`/routines/${id}/webhook`, { method: "DELETE" }),
+  // --- Multi-step Workflows ---
+  listWorkflows: () => request<Workflow[]>("/workflows"),
+  getWorkflow: (id: number) => request<Workflow>(`/workflows/${id}`),
+  createWorkflow: (data: Partial<Workflow>) =>
+    request<Workflow>("/workflows", { method: "POST", body: JSON.stringify(data) }),
+  updateWorkflow: (id: number, data: Partial<Workflow>) =>
+    request<Workflow>(`/workflows/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteWorkflow: (id: number) => request<void>(`/workflows/${id}`, { method: "DELETE" }),
+  startWorkflowRun: (id: number, input: Record<string, unknown> = {}, background = false) =>
+    request<WorkflowRun>(`/workflows/${id}/runs`, {
+      method: "POST",
+      body: JSON.stringify({ input, background }),
+    }),
+  listWorkflowRuns: (id: number, limit = 50) =>
+    request<WorkflowRun[]>(`/workflows/${id}/runs?limit=${limit}`),
+  listAllWorkflowRuns: (limit = 50) =>
+    request<WorkflowRun[]>(`/workflows/runs/all?limit=${limit}`),
+  getWorkflowRun: (runId: number) => request<WorkflowRun>(`/workflows/runs/${runId}`),
+  approveWorkflowRun: (runId: number, decision: "approve" | "reject", notes?: string) =>
+    request<WorkflowRun>(`/workflows/runs/${runId}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ decision, notes }),
+    }),
+  cancelWorkflowRun: (runId: number) =>
+    request<WorkflowRun>(`/workflows/runs/${runId}/cancel`, { method: "POST" }),
+  runWorkflowStep: (workflowId: number, stepId: string, input: Record<string, unknown> = {}) =>
+    request<{ step_id: string; status: string; output: string }>(
+      `/workflows/${workflowId}/steps/${stepId}/run`,
+      { method: "POST", body: JSON.stringify({ input }) }
+    ),
+  triggerWorkflowWebhook: (id: number, payload: Record<string, unknown> = {}) =>
+    request<WorkflowRun>(`/workflows/${id}/trigger`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // --- Workspace Data Surface ---
+  getAgentData: (agentId: number) =>
+    request<import("./data-types").DataSheetResponse>(`/agents/${agentId}/data`),
+  importAgentDataFile: (
+    agentId: number,
+    file: File,
+    options?: { name?: string; sheet?: string; replace?: boolean },
+    signal?: AbortSignal,
+  ) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    if (options?.name) form.append("name", options.name);
+    if (options?.sheet) form.append("sheet", options.sheet);
+    if (options?.replace !== undefined) form.append("replace", String(options.replace));
+    return requestForm<import("./data-types").DataSheetResponse>(`/agents/${agentId}/data/import`, form, signal);
+  },
+  importAgentCsv: (agentId: number, tableName: string, csvContent: string) =>
+    request<{ agent_id: number; tables: import("./data-types").DataTable[] }>(`/agents/${agentId}/data/import`, {
+      method: "POST",
+      body: JSON.stringify({ table_name: tableName, csv_content: csvContent }),
+    }),
+  pageAgentData: (agentId: number, body: import("./data-types").DataPageRequest, signal?: AbortSignal) =>
+    request<import("./data-types").DataPage>(`/agents/${agentId}/data/page`, {
+      method: "POST",
+      signal,
+      body: JSON.stringify(body),
+    }),
+  runAgentDataSql: (agentId: number, body: import("./data-types").DataRunRequest, signal?: AbortSignal) =>
+    request<import("./data-types").DataRunResponse>(`/agents/${agentId}/data/run`, {
+      method: "POST",
+      signal,
+      body: JSON.stringify(body),
+    }),
+  cancelAgentDataRun: (agentId: number, cardId: string) =>
+    request<{ card: import("./data-types").DataCard; sheet: import("./data-types").DataSheet }>(`/agents/${agentId}/data/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ cardId }),
+    }),
+  patchAgentDataCard: (agentId: number, cardId: string, patch: { title?: string; pinned?: boolean }) =>
+    request<{ card: import("./data-types").DataCard; sheet: import("./data-types").DataSheet }>(
+      `/agents/${agentId}/data/cards/${encodeURIComponent(cardId)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    ),
+  deleteAgentDataCard: (agentId: number, cardId: string) =>
+    request<{ ok: boolean; sheet: import("./data-types").DataSheet }>(
+      `/agents/${agentId}/data/cards/${encodeURIComponent(cardId)}`,
+      { method: "DELETE" },
+    ),
+  getAgentTableStats: (agentId: number, table: string, signal?: AbortSignal) =>
+    request<import("./data-types").DataColumnStats>(`/agents/${agentId}/data/tables/${encodeURIComponent(table)}/stats`, { signal }),
+  getAgentTableHistogram: (agentId: number, table: string, column: string, bins = 20, signal?: AbortSignal) =>
+    request<import("./data-types").DataHistogram>(
+      `/agents/${agentId}/data/tables/${encodeURIComponent(table)}/histogram?column=${encodeURIComponent(column)}&bins=${bins}`,
+      { signal },
+    ),
+  exportAgentData: (
+    agentId: number,
+    body: { cardId?: string; table?: string; format: import("./data-types").DataExportFormat },
+  ) =>
+    request<{ path: string; bytes: number; rowCount?: number }>(`/agents/${agentId}/data/export`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  exportAgentDataBlob: async (
+    agentId: number,
+    body: { cardId?: string; table?: string; format: import("./data-types").DataExportFormat },
+    theme: "light" | "dark" = "light",
+  ): Promise<Blob> => {
+    const res = await fetch(`${API_BASE}/agents/${agentId}/data/export?download=true&theme=${theme}`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json", ...authHeaders("POST") },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw await errorFrom(res);
+    }
+    return res.blob();
+  },
+
   listNotifications: (limit = 30) => request<AppNotification[]>(`/notifications?limit=${limit}`),
   unreadNotifications: () => request<{ unread: number }>("/notifications/unread-count"),
   readNotification: (id: number) => request<void>(`/notifications/${id}/read`, { method: "POST" }),
   readAllNotifications: () => request<{ unread: number }>("/notifications/read-all", { method: "POST" }),
+  getNotificationPreferences: () => request<NotificationPreferences>("/notifications/preferences"),
+  updateNotificationPreferences: (prefs: NotificationPreferences) =>
+    request<NotificationPreferences>("/notifications/preferences", { method: "PUT", body: JSON.stringify(prefs) }),
 
   // --- Everyday features (docs/EVERYDAY.md) ---
   searchConversations: (query: string, filter: SearchFilter = {}) =>
@@ -1442,6 +2571,11 @@ export const api = {
     return requestForm<UploadedAttachment>(`/threads/${threadId}/attachments`, form, signal);
   },
   audioCapabilities: () => request<{ provider: string; provider_label: string; available: boolean; retention: string }>("/threads/audio/capabilities"),
+  dictateAudio: (file: Blob | File, filename = "recording.webm", signal?: AbortSignal) => {
+    const form = new FormData();
+    form.append("file", file, filename);
+    return requestForm<{ text: string; duration_seconds: number; device: string }>("/threads/audio/dictate", form, signal);
+  },
   importAudioUrl: (threadId: number, url: string, consentProvider: string, signal?: AbortSignal) => request<UploadedAttachment>(`/threads/${threadId}/attachments/audio-url`, { method: "POST", signal, body: JSON.stringify({ url, consent_provider: consentProvider }) }),
   // Object URLs for bytes behind the session (an <img> cannot send the CSRF or
   // launch headers some setups need). The caller revokes them.
@@ -1452,6 +2586,9 @@ export const api = {
   previewWorkspaceFile: (threadId: number, path: string) =>
     request<FilePreview>(`/threads/${threadId}/files/content?path=${encodeURIComponent(path)}`),
   workspaceImageUrl: (threadId: number, path: string) =>
+    requestBlobUrl(`/threads/${threadId}/files/raw?path=${encodeURIComponent(path)}`),
+  // The same raw endpoint serves videos (mp4, webm, mov) for the player.
+  workspaceMediaUrl: (threadId: number, path: string) =>
     requestBlobUrl(`/threads/${threadId}/files/raw?path=${encodeURIComponent(path)}`),
   workspaceDownloadUrl: (threadId: number, path: string) =>
     requestBlobUrl(`/threads/${threadId}/files/download?path=${encodeURIComponent(path)}`),
@@ -1508,7 +2645,7 @@ export type FilePreview = {
   name: string;
   bytes: number;
   mime: string;
-  kind: "text" | "image" | "binary";
+  kind: "text" | "image" | "video" | "binary";
   text: string | null;
   truncated: boolean;
 };
@@ -1556,6 +2693,10 @@ async function errorFrom(res: Response): Promise<ApiError> {
     const body = await res.json();
     detail = formatErrorDetail(body?.detail, detail);
     if (typeof body?.detail?.error_code === "string") code = body.detail.error_code;
+    if (isWorkspaceOfflineBody(body)) {
+      code = WORKSPACE_OFFLINE_CODE;
+      detail = WORKSPACE_OFFLINE_MESSAGE;
+    }
   } catch {
     // not JSON
   }
@@ -1583,4 +2724,100 @@ async function requestBlobUrl(path: string): Promise<string> {
   return URL.createObjectURL(await res.blob());
 }
 
+// Read one reply aloud (BL-53). The server keeps the audio so the same reply can be played again for
+// free; the cost, whether the text was cut and whether it came from saved audio come back as headers.
+// The caller revokes the object URL.
+async function requestSpeech(body: { text: string; voice?: string }, signal?: AbortSignal): Promise<import("./speechReplies").SpokenReply> {
+  const res = await fetch(`${API_BASE}/speech/speak`, {
+    method: "POST",
+    credentials: "include",
+    signal,
+    headers: { "Content-Type": "application/json", ...authHeaders("POST") },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await errorFrom(res);
+  const quoted = res.headers.get("X-Speech-Cost-Usd");
+  const cost = quoted === null ? Number.NaN : Number(quoted);
+  return {
+    url: URL.createObjectURL(await res.blob()),
+    costUsd: Number.isFinite(cost) ? cost : null,
+    truncated: res.headers.get("X-Speech-Truncated") === "1",
+    cached: res.headers.get("X-Speech-Cached") === "1",
+  };
+}
+
 export { ApiError };
+
+export function subscribeRoutineEvents(
+  onEvent: (event: RoutineStreamEvent) => void,
+  onError?: (err: unknown) => void,
+): () => void {
+  const controller = new AbortController();
+  let stopped = false;
+
+  const runLoop = async () => {
+    let reconnectDelay = 2000;
+    while (!stopped && !controller.signal.aborted) {
+      try {
+        const res = await fetch(`${API_BASE}/routines/stream`, {
+          credentials: "include",
+          headers: authHeaders("GET"),
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          throw new ApiError(res.status, res.statusText || "Routine stream unavailable");
+        }
+        reconnectDelay = 2000;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (!stopped && !controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+          const blocks = buffer.split("\n\n");
+          buffer = blocks.pop() ?? "";
+          for (const block of blocks) {
+            let eventName = "message";
+            const dataLines: string[] = [];
+            for (const line of block.split("\n")) {
+              if (!line || line.startsWith(":")) continue;
+              const idx = line.indexOf(":");
+              const field = idx === -1 ? line : line.slice(0, idx);
+              let val = idx === -1 ? "" : line.slice(idx + 1);
+              if (val.startsWith(" ")) val = val.slice(1);
+              if (field === "event") eventName = val;
+              else if (field === "data") dataLines.push(val);
+            }
+            if (dataLines.length === 0) continue;
+            try {
+              const parsed = JSON.parse(dataLines.join("\n"));
+              if (parsed && typeof parsed === "object") {
+                onEvent({ event: eventName, data: parsed as Record<string, unknown> });
+              }
+            } catch {
+              // ignore malformed SSE frame
+            }
+          }
+        }
+      } catch (err) {
+        if (stopped || controller.signal.aborted) break;
+        onError?.(err);
+        await new Promise((resolve) => setTimeout(resolve, reconnectDelay));
+        reconnectDelay = Math.min(reconnectDelay * 2, 15_000);
+      }
+    }
+  };
+
+  void runLoop();
+  return () => {
+    stopped = true;
+    controller.abort();
+  };
+}
+
+export type MuapiSocialAccount = { account_id: number; network: string; name: string; connected: boolean; listed_price_usd: number | null };
+export type MuapiSocialPost = {
+  post_id: number; account_id: number; status: string; scheduled_at: string | null; published_at: string | null;
+  caption: string; media_url: string; error: string | null;
+};

@@ -26,6 +26,9 @@ def test_strictest_origin():
     assert policy.strictest(['person', 'routine']) == 'routine'
     assert policy.strictest(['person', 'outside', 'routine']) == 'outside'
     assert policy.strictest([]) == 'person'
+    assert policy.strictest(['person', 'check_back']) == 'check_back'
+    assert policy.strictest(['check_back', 'routine']) == 'routine'
+    assert 'check_back' in policy.UNATTENDED
 
 
 async def test_room_member_turn_keeps_the_origin_of_what_it_read(harness, sessions):
@@ -77,6 +80,20 @@ async def test_lead_route_refuses_engine_without_team_tools(harness, sessions, o
         ok = await client.post('/team/lead', json={'agent_id': lead.id})
         assert ok.status_code == 200 and ok.json()['team']['lead_agent_id'] == lead.id
         assert (await client.get('/team')).json()['lead_ready']['ok'] is True
+
+
+async def test_antigravity_supports_team_tools_and_acp_tool_matching():
+    from app.services.antigravity_adapter import AntigravityAdapter
+    from app.services.acp_adapter import AcpAdapter
+    from app.team.bridge import match_acp_team_tool
+
+    assert AntigravityAdapter.capabilities.mcp is True
+    assert AcpAdapter.capabilities.mcp is False
+    assert match_acp_team_tool(title='mcp__team__list_agents') == 'list_agents'
+    assert match_acp_team_tool(title='team/delegate') == 'delegate'
+    assert match_acp_team_tool(title='ask_agent (team MCP Server)') == 'ask_agent'
+    assert match_acp_team_tool(title='Bash', kind='execute') is None
+    assert match_acp_team_tool(title='read_file (computer MCP Server)') is None
 
 
 async def test_deleting_or_archiving_the_lead_clears_the_team_pointer(harness, sessions, owner):

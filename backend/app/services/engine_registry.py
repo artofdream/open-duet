@@ -82,7 +82,7 @@ def hosted_adapters() -> dict:
 
     labels = {"codex": "Codex", "cursor": "Cursor", "gemini": "Gemini CLI",
               "antigravity": "Google Gemini (Antigravity)", "opencode": "OpenCode (experimental)",
-              "openrouter": "OpenRouter", "acp": "ACP agent", "openai_compat": "OpenAI-compatible"}
+              "openrouter": "OpenRouter", "muapi": "MuAPI", "acp": "ACP agent", "openai_compat": "OpenAI-compatible"}
     adapters: dict = {"claude": BoatClaudeAdapter(SdkBoatBoxes())}
     for key, label in labels.items():
         adapters[key] = UnavailableAdapter(key, label, HOSTED_REASON)
@@ -97,10 +97,10 @@ def default_adapters() -> dict:
         return hosted_adapters()
     from app.services.acp_adapter import AcpAdapter
     from app.services.antigravity_adapter import AntigravityAdapter
-    from app.services.acp_presets import GeminiAdapter, CursorAdapter, OpenCodeAdapter
+    from app.services.acp_presets import CopilotAdapter, DevinAdapter, GeminiAdapter, CursorAdapter, KimiAdapter, MistralVibeAdapter, OpenCodeAdapter
     from app.services.claude_adapter import ClaudeAdapter
     from app.services.codex_adapter import CodexAdapter
-    from app.services.openai_chat_adapter import OpenAIChatAdapter, OpenRouterAdapter
+    from app.services.openai_chat_adapter import MuapiChatAdapter, OpenAIChatAdapter, OpenRouterAdapter
 
     adapters: dict = {}
     for key, label, factory in (
@@ -110,13 +110,18 @@ def default_adapters() -> dict:
         ("gemini", "Gemini CLI", GeminiAdapter),
         ("antigravity", "Google Gemini (Antigravity)", AntigravityAdapter),
         ("opencode", "OpenCode (experimental)", OpenCodeAdapter),
+        ("copilot", "GitHub Copilot (experimental)", CopilotAdapter),
+        ("vibe", "Mistral Vibe (experimental)", MistralVibeAdapter),
+        ("devin", "Devin (experimental)", DevinAdapter),
+        ("kimi", "Kimi Code (experimental)", KimiAdapter),
         ("openrouter", "OpenRouter", OpenRouterAdapter),
+        ("muapi", "MuAPI", MuapiChatAdapter),
         ("acp", "ACP agent", AcpAdapter),
         ("openai_compat", "OpenAI-compatible", OpenAIChatAdapter),
     ):
-        selected = os.environ.get("OPEN_DOTS_PRESET_ENGINES")
-        enabled = {name.strip() for name in selected.split(",")} if selected is not None else {"gemini", "cursor", "openrouter", "antigravity"}
-        if key in {"gemini", "cursor", "opencode", "openrouter", "antigravity"} and key not in enabled:
+        selected = os.environ.get("SUPARAGENT_PRESET_ENGINES")
+        enabled = {name.strip() for name in selected.split(",")} if selected is not None else {"gemini", "cursor", "openrouter", "muapi", "antigravity"}
+        if key in {"gemini", "cursor", "opencode", "copilot", "vibe", "devin", "kimi", "openrouter", "muapi", "antigravity"} and key not in enabled:
             continue
         try:
             adapters[key] = factory()
@@ -124,6 +129,36 @@ def default_adapters() -> dict:
             logger.exception("could not set up an engine", engine=key)
             adapters[key] = UnavailableAdapter(key, label, f"This engine could not be set up ({exc.__class__.__name__}).")
     return adapters
+
+
+def sync_experimental_engines(adapters: dict, busy=()) -> None:
+    """Add or remove the experimental engines to match the saved desktop setting (EXPERIMENTAL_ENGINES).
+
+    Only the desktop app uses it. A server decides with SUPARAGENT_PRESET_ENGINES, which wins when it is set, and a
+    hosted deployment has none of these engines. An engine with a turn running stays until that turn is over, and
+    its saved configuration is never touched, so turning the setting back on finds it as it was.
+    """
+    from app.core import app_settings
+    from app.core.config import settings
+    from app.desktop import profile
+
+    if settings.HOST_EXECUTION_DISABLED or not profile.active() or os.environ.get("SUPARAGENT_PRESET_ENGINES") is not None:
+        return
+    from app.services import acp_presets
+
+    wanted = bool(app_settings.get("EXPERIMENTAL_ENGINES", live=True))
+    for key, factory in (
+        ("copilot", acp_presets.CopilotAdapter), ("vibe", acp_presets.MistralVibeAdapter),
+        ("devin", acp_presets.DevinAdapter), ("kimi", acp_presets.KimiAdapter),
+    ):
+        if wanted and key not in adapters:
+            try:
+                adapters[key] = factory()
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("could not set up an engine", engine=key)
+                adapters[key] = UnavailableAdapter(key, factory.label, f"This engine could not be set up ({exc.__class__.__name__}).")
+        elif not wanted and key in adapters and key not in busy:
+            del adapters[key]
 
 
 def label_of(adapter, key: str) -> str:
@@ -240,6 +275,16 @@ class EngineRegistry:
             self._cache.clear()
         else:
             self._cache.pop(engine_id, None)
+
+    async def refresh_models(self, engine_id: str) -> dict:
+        """Re-discover live models for one engine (clearing any adapter model cache) and re-probe its status."""
+        adapter = self.get(engine_id)
+        await self.runtime.prepare_adapter(engine_id, adapter)
+        hook = getattr(adapter, "refresh_models", None)
+        if callable(hook):
+            await hook()
+        self.forget(engine_id)
+        return (await self.describe(refresh=True, only=engine_id))[0]
 
     async def _probe(self, engine_id: str, adapter, refresh: bool) -> EngineProbe:
         loop = asyncio.get_running_loop()

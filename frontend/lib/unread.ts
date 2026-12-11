@@ -6,7 +6,9 @@
 export type SeenMap = Record<string, string>;
 type ThreadLike = { id: number; updated_at: string; archived_at: string | null };
 
-const KEY = "open-duet:thread-seen";
+const KEY = "suparagent:thread-seen";
+export const SEEN_CHANGED_EVENT = "suparagent:seen-changed";
+const UNREAD_EPOCH = "1970-01-01T00:00:00.000Z";
 
 export function loadSeen(): SeenMap {
   try {
@@ -24,6 +26,32 @@ export function saveSeen(seen: SeenMap): void {
   } catch {
     // Private window or blocked storage: unread simply resets on reload.
   }
+}
+
+function notifySeenChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(SEEN_CHANGED_EVENT));
+  }
+}
+
+export function markThreadsSeen(threads: readonly ThreadLike[]): void {
+  if (!threads.length) return;
+  const seen = { ...loadSeen() };
+  for (const thread of threads) {
+    seen[String(thread.id)] = thread.updated_at;
+  }
+  saveSeen(seen);
+  notifySeenChanged();
+}
+
+export function markThreadsUnread(threads: readonly ThreadLike[]): void {
+  if (!threads.length) return;
+  const seen = { ...loadSeen() };
+  for (const thread of threads) {
+    seen[String(thread.id)] = UNREAD_EPOCH;
+  }
+  saveSeen(seen);
+  notifySeenChanged();
 }
 
 // Moves the map forward for the threads now listed: one never seen before is taken as read (so

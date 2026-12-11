@@ -14,6 +14,19 @@ export function workingPhase(items: TranscriptItem[]): WorkingPhase {
   return { kind: "thinking" };
 }
 
+// After this long a turn that is still only thinking gets a hint saying so is normal, and after the second
+// threshold a longer one. Engines differ a lot: the same message can take seconds on one and minutes on another.
+export const SLOW_AFTER_SECONDS = 60;
+export const SLOWER_AFTER_SECONDS = 180;
+
+// The hint to show under the timer, or null. Only while thinking: a running tool or a wait for the person has
+// its own label, and a long tool run is not a sign of a slow engine.
+export function slowHintKey(phase: WorkingPhase, elapsedSeconds: number): "chat.working.slow" | "chat.working.slower" | null {
+  if (phase.kind !== "thinking") return null;
+  if (elapsedSeconds >= SLOWER_AFTER_SECONDS) return "chat.working.slower";
+  return elapsedSeconds >= SLOW_AFTER_SECONDS ? "chat.working.slow" : null;
+}
+
 // 7s, 1m 05s, 12m 00s.
 export function formatElapsed(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));

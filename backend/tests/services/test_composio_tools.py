@@ -51,8 +51,9 @@ def test_bad_arguments_are_refused_not_dropped(name, args):
 
 
 def test_every_tool_is_one_fixed_tool_and_writes_are_a_short_list():
-    assert tools.TOOLS and all(t.kind in tools.LEVELS for t in tools.TOOLS)
-    prefixes = {"github": "GITHUB_", "gmail": "GMAIL_", "googlecalendar": "GOOGLECALENDAR_"}
+    assert tools.TOOLS and all(t.kind in {"read", "label", "write"} for t in tools.TOOLS)  # a tool's kind; the level is spelled labels
+    prefixes = {"github": "GITHUB_", "gmail": "GMAIL_", "googlecalendar": "GOOGLECALENDAR_", "googleads": "GOOGLEADS_", "metaads": "METAADS_",
+                "google_search_console": "GOOGLE_SEARCH_CONSOLE_", "google_analytics": "GOOGLE_ANALYTICS_"}
     assert all(t.slug.startswith(prefixes[t.app]) and t.slug.isupper() for t in tools.TOOLS)
     assert len({t.name for t in tools.TOOLS}) == len(tools.TOOLS)
     aliases = {slug: {t.name for t in tools.TOOLS if t.slug == slug} for slug in {t.slug for t in tools.TOOLS}}
@@ -60,8 +61,8 @@ def test_every_tool_is_one_fixed_tool_and_writes_are_a_short_list():
         "GMAIL_CREATE_EMAIL_DRAFT": {"gmail_create_draft_reply", "gmail_prepare_checked_reply"}}
 
     writes = {t.name for t in tools.TOOLS if t.kind == "write"}
-    assert writes == {"github_create_issue", "github_comment_on_issue", "github_close_issue", "github_reopen_issue", "github_dispatch_workflow", "github_fork_repository", "github_create_branch", "github_commit_file", "gmail_create_draft_reply", "gmail_send_email", "googlecalendar_create_event", "gmail_prepare_checked_reply"}
-    for word in ("delete", "merge", "push", "force", "settings", "collaborator", "secret", "token"):
+    assert writes == {"github_create_issue", "github_comment_on_issue", "github_close_issue", "github_reopen_issue", "github_dispatch_workflow", "github_merge_pull_request", "github_create_pull_request", "github_fork_repository", "github_create_branch", "github_commit_file", "gmail_create_draft_reply", "gmail_send_email", "googlecalendar_create_event", "gmail_prepare_checked_reply"}
+    for word in ("delete", "push", "force", "settings", "collaborator", "secret", "token"):
         assert not any(word in t.name or word in t.slug.lower() for t in tools.TOOLS), word
 
 
@@ -69,7 +70,7 @@ def test_the_shim_shows_tools_by_level():
     read = {t["name"] for t in tools.mcp_tools({"github": "read"})}
     write = {t["name"] for t in tools.mcp_tools({"github": "write"})}
     assert tools.LIST_ACCOUNTS in read and tools.LIST_ACCOUNTS in write
-    assert read < write and write - read == {"github_create_issue", "github_comment_on_issue", "github_close_issue", "github_reopen_issue", "github_dispatch_workflow", "github_fork_repository", "github_create_branch", "github_commit_file"}
+    assert read < write and write - read == {"github_create_issue", "github_comment_on_issue", "github_close_issue", "github_reopen_issue", "github_dispatch_workflow", "github_merge_pull_request", "github_create_pull_request", "github_fork_repository", "github_create_branch", "github_commit_file"}
     assert [t["name"] for t in tools.mcp_tools({})] == [tools.LIST_ACCOUNTS]
     assert [t["name"] for t in tools.mcp_tools({"github": "admin"})] == [tools.LIST_ACCOUNTS]
     assert all(t["inputSchema"]["additionalProperties"] is False for t in tools.mcp_tools({"github": "write"}))
@@ -82,6 +83,8 @@ def test_the_shim_shows_tools_by_level():
 @pytest.mark.parametrize("level, kind, ok", [
     ("read", "read", True), ("write", "read", True), ("write", "write", True),
     ("read", "write", False), (None, "read", False), ("admin", "read", False), ("", "write", False),
+    ("labels", "read", True), ("labels", "label", True), ("labels", "write", False),
+    ("read", "label", False), ("write", "label", True), ("labels", "labels", True), ("write", "bogus", False),
 ])
 def test_a_level_allows_its_own_tools_and_the_ones_below(level, kind, ok):
     assert tools.allows(level, kind) is ok
@@ -101,6 +104,8 @@ O, R = "o", "r"
     ("github_get_file", {"owner": O, "repo": R, "path": "/etc/passwd"}),
     ("github_get_file", {"owner": O, "repo": R, "path": "a\x00b"}),
     ("github_get_file", {"owner": O, "repo": R, "path": ""}),
+    ("github_get_file", {"owner": O, "repo": R, "path": "."}),
+    ("github_get_file", {"owner": O, "repo": R, "path": "./docs"}),
     ("github_get_file", {"owner": O, "repo": R, "path": "x", "ref": "a..b"}),
     ("github_get_file", {"owner": O, "repo": R, "path": "x", "ref": "main; rm"}),
     ("github_list_commits", {"owner": O, "repo": R, "sha": "x" * 201}),
@@ -135,6 +140,7 @@ def test_good_arguments_for_the_new_tools_are_rebuilt_as_given():
     closed = {"owner": O, "repo": R, "issue_number": 7, "state_reason": "not_planned"}
     assert tools.clean_arguments(tool("github_close_issue"), {**closed, "account": "work"}) == (closed, "work")
     assert tools.clean_arguments(tool("github_get_file"), {"owner": O, "repo": R, "path": "docs/guide.md", "ref": "feature/x-1"})[0]["path"] == "docs/guide.md"
+    assert tools.clean_arguments(tool("github_get_file"), {"owner": O, "repo": R})[0]["path"] == ""  # repo root: Composio needs the field
     assert tools.clean_arguments(tool("github_search_issues"), {"q": "repo:o/r is:open label:bug"})[0] == {"q": "repo:o/r is:open label:bug", "per_page": 10}
     assert tools.clean_arguments(tool("github_list_commits"), {"owner": O, "repo": R})[0]["per_page"] == 10
 
@@ -365,7 +371,7 @@ def test_the_shim_lists_only_allowed_apps_and_carries_a_call_through_the_mailbox
     ], backend)
     assert replies[0]["result"]["serverInfo"]["name"] == "composio"
     assert {t["name"] for t in replies[1]["result"]["tools"]} == {
-        "list_accounts", *(t.name for t in tools.TOOLS if t.app == "github" and t.kind == "read")
+        "list_accounts", "read_saved_result", *(t.name for t in tools.TOOLS if t.app == "github" and t.kind == "read")
     }
     assert seen == [{"name": "github_list_issues", "arguments": {"owner": "o", "repo": "r"}}]
     assert json.loads(replies[2]["result"]["content"][0]["text"])["count"] == 0
@@ -514,3 +520,309 @@ def test_calendar_policy(name, levels, expected):
 
 def test_a_calendar_change_is_never_allowed_in_plan_mode():
     assert composio_policy.automatic(composio_policy.PREFIX + "googlecalendar_create_event", "plan", {"googlecalendar": "write"}) == ("denied", "plan_mode")
+
+
+def test_merge_pull_request_needs_the_approved_head_commit():
+    merge = tool("github_merge_pull_request")
+    ok = {"owner": O, "repo": R, "pull_number": 5, "sha": "a" * 40, "merge_method": "squash"}
+    assert tools.clean_arguments(merge, ok) == (ok, None)
+    for bad in ({k: v for k, v in ok.items() if k != "sha"}, {**ok, "sha": "main"}, {**ok, "merge_method": "fast"}, {**ok, "force": True}):
+        with pytest.raises(Exception):
+            tools.clean_arguments(merge, bad)
+
+
+def test_create_pull_request_only_from_campaign_branches():
+    pr = tool("github_create_pull_request")
+    ok = {"owner": O, "repo": R, "title": "Add MuAPI", "head": "me:campaign/muapi", "base": "main", "body": "Disclosure.", "draft": True}
+    assert tools.clean_arguments(pr, ok) == (ok, None)
+    assert tools.clean_arguments(pr, {**ok, "head": "campaign/x"})[0]["head"] == "campaign/x"
+    for bad in ({**ok, "head": "main"}, {**ok, "head": "me:main"}, {**ok, "head": "campaign/../x"}, {**ok, "base": "a..b"},
+                {k: v for k, v in ok.items() if k != "base"}, {**ok, "maintainer_can_modify": True}):
+        with pytest.raises(Exception):
+            tools.clean_arguments(pr, bad)
+    assert {"github_fork_repository", "github_create_pull_request"} <= set(tools.ROUTINE_WRITE_TOOLS)
+    assert "github_merge_pull_request" not in tools.ROUTINE_WRITE_TOOLS
+
+
+def test_review_reads_are_read_only_and_bound_to_one_pull_request():
+    for name in ("github_list_pull_request_reviews", "github_list_pull_request_review_comments"):
+        t = tool(name)
+        assert t.kind == "read" and t.required == ("owner", "repo", "pull_number")
+        ok = {"owner": O, "repo": R, "pull_number": 7}
+        assert tools.clean_arguments(t, ok)[0]["pull_number"] == 7
+        with pytest.raises(Exception):
+            tools.clean_arguments(t, {**ok, "body": "x"})
+        with pytest.raises(Exception):
+            tools.clean_arguments(t, {"owner": O, "repo": R})
+
+
+# -- ad accounts: read-only Google Ads and Meta Ads ---------------------------
+
+AD_TOOLS = ("googleads_search", "metaads_get_ad_accounts", "metaads_list_campaigns", "metaads_get_insights")
+
+
+def test_ad_apps_have_only_read_tools():
+    assert {t.name for t in tools.TOOLS if t.app in ("googleads", "metaads")} == set(AD_TOOLS)
+    assert all(tool(name).kind == "read" for name in AD_TOOLS)
+    assert not tools.has_write_tools("googleads") and not tools.has_write_tools("metaads")
+    shown = {t["name"] for t in tools.mcp_tools({"googleads": "read", "metaads": "read"})}
+    assert {"googleads_search", "metaads_get_insights"} <= shown
+
+
+def test_gaql_search_is_one_read_query_with_a_small_limit():
+    q = "SELECT campaign.name, metrics.clicks FROM campaign WHERE segments.date DURING LAST_7_DAYS LIMIT 50"
+    sent, _ = tools.clean_arguments(tool("googleads_search"), {"query": q, "customer_id": "123-456-7890"})
+    assert sent == {"query": q, "customer_id": "123-456-7890", "validate_only": False}
+
+
+@pytest.mark.parametrize("args", [
+    {},                                                                                   # no query
+    {"query": "campaign.name FROM campaign LIMIT 5"},                                      # not a SELECT
+    {"query": "SELECT campaign.name FROM campaign"},                                       # no limit
+    {"query": "SELECT campaign.name FROM campaign LIMIT 101"},                             # limit too big
+    {"query": "SELECT campaign.name FROM campaign LIMIT 5; SELECT 1 FROM customer LIMIT 1"},  # two statements
+    {"query": "SELECT campaign.name FROM campaign LIMIT 5", "customer_id": "12345"},       # not a customer ID
+    {"query": "SELECT campaign.name FROM campaign LIMIT 5", "validate_only": True},        # not an argument
+    {"query": "SELECT campaign.name FROM campaign LIMIT 5", "login_customer_id": "1234567890"},
+])
+def test_gaql_search_refuses_what_does_not_fit(args):
+    with pytest.raises(tools.BadArguments):
+        tools.clean_arguments(tool("googleads_search"), args)
+
+
+def test_meta_insights_use_fixed_fields_and_preset_dates():
+    sent, _ = tools.clean_arguments(tool("metaads_get_insights"), {"object_id": "act_123456789", "level": "campaign", "date_preset": "last_30d"})
+    assert sent["object_id"] == "act_123456789" and sent["level"] == "campaign" and sent["date_preset"] == "last_30d"
+    assert sent["limit"] == 25 and "actions" not in sent["fields"] and "time_range" not in sent
+
+
+@pytest.mark.parametrize("name,args", [
+    ("metaads_get_insights", {}),
+    ("metaads_get_insights", {"object_id": "act_1"}),                                       # too short
+    ("metaads_get_insights", {"object_id": "123456789/../me"}),
+    ("metaads_get_insights", {"object_id": "act_123456789", "date_preset": "last_year"}),
+    ("metaads_get_insights", {"object_id": "act_123456789", "level": "business"}),
+    ("metaads_get_insights", {"object_id": "act_123456789", "fields": "spend,actions"}),     # fields are fixed
+    ("metaads_get_insights", {"object_id": "act_123456789", "time_range": {"since": "2026-01-01", "until": "2026-01-31"}}),
+    ("metaads_list_campaigns", {}),
+    ("metaads_list_campaigns", {"ad_account_id": "me"}),
+    ("metaads_list_campaigns", {"ad_account_id": "act_123456789", "limit": 31}),
+    ("metaads_get_ad_accounts", {"fields": "id,name,access_token"}),
+])
+def test_meta_ads_refuse_what_does_not_fit(name, args):
+    with pytest.raises(tools.BadArguments):
+        tools.clean_arguments(tool(name), args)
+
+
+def test_ad_results_are_cut_to_whitelisted_numbers():
+    found = tools.project(tool("metaads_get_insights"), {"data": [
+        {"campaign_name": "Spring", "campaign_id": "1", "impressions": "1000", "clicks": "20", "spend": "12.50",
+         "actions": [{"action_type": "purchase", "value": "3"}], "access_token": "SECRET"}], "paging": {"cursors": {"after": "abc"}}})
+    assert found["count"] == 1 and found["result"][0]["spend"] == "12.50"
+    assert "SECRET" not in json.dumps(found) and "purchase" not in json.dumps(found)
+    assert found["next_page_token"] == "abc" and "third-party" in found["notice"] or "other people" in found["notice"]
+    rows = tools.project(tool("googleads_search"), {"results": [
+        {"campaign": {"name": "Brand", "id": "9", "resourceName": "customers/1/campaigns/9"},
+         "metrics": {"clicks": "7", "costMicros": "2500000"}, "secretField": "x"}], "next_page_token": "p2"})
+    assert rows["result"][0]["campaign_name"] == "Brand" and rows["result"][0]["metrics_costMicros"] == "2500000"
+    assert "resourceName" not in json.dumps(rows) and "secretField" not in json.dumps(rows) and rows["next_page_token"] == "p2"
+
+
+@pytest.mark.parametrize("name,levels,expected", [
+    ("googleads_search", {"googleads": "read"}, ("allowed", "composio_read")),
+    ("metaads_get_insights", {"metaads": "read"}, ("allowed", "composio_read")),
+    ("metaads_get_insights", {"googleads": "read"}, ("denied", "app_not_allowed")),
+])
+def test_ad_policy(name, levels, expected):
+    assert composio_policy.automatic(composio_policy.PREFIX + name, "ask", levels) == expected
+
+
+def test_the_three_levels_and_the_tools_each_one_shows():
+    assert tools.LEVELS == ("read", "labels", "write")
+    read = {t["name"] for t in tools.mcp_tools({"gmail": "read"})}
+    labels = {t["name"] for t in tools.mcp_tools({"gmail": "labels"})}
+    write = {t["name"] for t in tools.mcp_tools({"gmail": "write"})}
+    assert read < labels < write
+    assert labels - read == {tools.LABEL_APPLY}
+    assert tools.LABEL_LIST in read and tools.TRIAGE_MARK in read and tools.LABEL_APPLY not in read
+    assert {"gmail_send_email", "gmail_create_draft_reply"} <= write - labels
+    assert not {"gmail_send_email", "gmail_create_draft_reply", "gmail_prepare_checked_reply"} & labels
+
+
+def test_the_least_of_two_levels():
+    assert tools.lower_level("write", "labels") == "labels" and tools.lower_level("labels", "write") == "labels"
+    assert tools.lower_level("write", "read") == "read" and tools.lower_level("labels", "labels") == "labels"
+    assert tools.lower_level("write", None) == "read" and tools.lower_level("bogus", "write") == "read"
+
+
+def test_the_label_tool_takes_only_a_thread_and_a_fixed_word_and_the_dangerous_slugs_are_not_tools():
+    label = tool(tools.LABEL_APPLY)
+    assert label.kind == "label" and label.slug == "GMAIL_MODIFY_THREAD_LABELS" and tools.LABEL_APPLY in tools.ROUTINE_WRITE_TOOLS
+    assert set(label.properties) == {"thread_id", "label"} and label.required == ("thread_id", "label")
+    sent, _ = tools.clean_arguments(label, {"thread_id": "t1", "label": "At risk"})
+    assert sent == {"thread_id": "t1", "label": "At risk"}
+    for bad in ({"thread_id": "t1", "label": "Worker/Urgent"}, {"thread_id": "t1", "label": "INBOX"}, {"thread_id": "t1", "label": "Spam"},
+                {"thread_id": "t1", "label": "Urgent", "add_label_ids": ["L1"]}, {"thread_id": "t1", "label": "Urgent", "remove_label_ids": ["INBOX"]},
+                {"thread_id": "t1"}, {"label": "Urgent"}):
+        with pytest.raises(tools.BadArguments):
+            tools.clean_arguments(label, bad)
+    slugs = {t.slug for t in tools.TOOLS}
+    assert not slugs & {"GMAIL_DELETE_LABEL", "GMAIL_PATCH_LABEL", "GMAIL_UPDATE_LABEL", "GMAIL_REMOVE_LABEL", "GMAIL_MOVE_TO_TRASH",
+                        "GMAIL_MOVE_THREAD_TO_TRASH", "GMAIL_UNTRASH_MESSAGE", "GMAIL_UNTRASH_THREAD", "GMAIL_ADD_LABEL_TO_EMAIL"}
+    assert tools.has_label_tools("gmail") and not tools.has_label_tools("github")
+
+
+def test_the_note_tells_a_labels_agent_what_it_can_and_cannot_do():
+    note = tools.tool_note({"gmail": "labels"})
+    assert "gmail_apply_worker_label" in note and "Worker/<word>" in note and "never remove or change a label" in note
+    assert "gmail_apply_worker_label" not in tools.tool_note({"gmail": "read"})
+    assert "saving a draft reply" in tools.tool_note({"gmail": "write"}) and "saving a draft reply" not in note
+
+
+# -- Search Console and Google Analytics: read-only --------------------------------------------------------------------
+
+SEARCH_TOOLS = ("searchconsole_list_sites", "searchconsole_list_sitemaps", "searchconsole_query", "searchconsole_inspect_url",
+                "analytics_list_properties", "analytics_run_report")
+SITE = "https://www.example.com/"
+
+
+def test_search_and_analytics_apps_have_only_read_tools():
+    assert {t.name for t in tools.TOOLS if t.app in ("google_search_console", "google_analytics")} == set(SEARCH_TOOLS)
+    assert all(tool(name).kind == "read" for name in SEARCH_TOOLS)
+    assert not tools.has_write_tools("google_search_console") and not tools.has_write_tools("google_analytics")
+    shown = {t["name"] for t in tools.mcp_tools({"google_search_console": "read", "google_analytics": "read"})}
+    assert set(SEARCH_TOOLS) <= shown
+    assert not {t["name"] for t in tools.mcp_tools({"google_search_console": "read"})} & {"analytics_run_report"}
+
+
+def test_search_console_query_is_rebuilt_with_fixed_defaults():
+    sent, _ = tools.clean_arguments(tool("searchconsole_query"), {
+        "site_url": SITE, "start_date": "2026-10-01", "end_date": "2026-10-28", "dimensions": ["query", "page"]})
+    assert sent == {"site_url": SITE, "start_date": "2026-10-01", "end_date": "2026-10-28", "dimensions": ["query", "page"],
+                    "row_limit": 100, "data_state": "final", "search_type": "web"}
+    domain, _ = tools.clean_arguments(tool("searchconsole_query"), {"site_url": "sc-domain:example.com", "start_date": "2026-10-01", "end_date": "2026-10-01", "row_limit": 250})
+    assert domain["site_url"] == "sc-domain:example.com" and domain["row_limit"] == 250
+
+
+@pytest.mark.parametrize("args", [
+    {},
+    {"site_url": "https://www.example.com", "start_date": "2026-10-01", "end_date": "2026-10-28"},      # no trailing slash
+    {"site_url": "file:///etc/passwd", "start_date": "2026-10-01", "end_date": "2026-10-28"},
+    {"site_url": SITE, "start_date": "2026-10-1", "end_date": "2026-10-28"},                             # not YYYY-MM-DD
+    {"site_url": SITE, "start_date": "2026-02-30", "end_date": "2026-03-01"},                            # not a day
+    {"site_url": SITE, "start_date": "2026-10-28", "end_date": "2026-10-01"},                            # backwards
+    {"site_url": SITE, "start_date": "2024-01-01", "end_date": "2026-01-01"},                            # over 500 days
+    {"site_url": SITE, "start_date": "2026-10-01", "end_date": "2026-10-28", "dimensions": ["query", "page", "date", "country"]},
+    {"site_url": SITE, "start_date": "2026-10-01", "end_date": "2026-10-28", "dimensions": ["searchAppearance"]},
+    {"site_url": SITE, "start_date": "2026-10-01", "end_date": "2026-10-28", "row_limit": 251},
+    {"site_url": SITE, "start_date": "2026-10-01", "end_date": "2026-10-28", "search_type": "discover"},
+    {"site_url": SITE, "start_date": "2026-10-01", "end_date": "2026-10-28", "dimension_filter_groups": []},   # filters are not offered
+])
+def test_search_console_query_refuses_what_does_not_fit(args):
+    with pytest.raises(tools.BadArguments):
+        tools.clean_arguments(tool("searchconsole_query"), args)
+
+
+def test_url_inspection_must_stay_inside_the_property():
+    sent, _ = tools.clean_arguments(tool("searchconsole_inspect_url"), {"site_url": SITE, "inspection_url": SITE + "blog/post"})
+    assert sent == {"site_url": SITE, "inspection_url": SITE + "blog/post"}
+    tools.clean_arguments(tool("searchconsole_inspect_url"), {"site_url": "sc-domain:example.com", "inspection_url": "https://shop.example.com/a"})
+    for args in ({"site_url": SITE, "inspection_url": "https://other.com/"}, {"site_url": SITE, "inspection_url": "https://www.example.com.evil.com/"},
+                 {"site_url": "sc-domain:example.com", "inspection_url": "https://notexample.com/"}, {"site_url": SITE, "inspection_url": "ftp://www.example.com/"},
+                 {"site_url": SITE, "inspection_url": SITE + "a b"}, {"site_url": SITE}):
+        with pytest.raises(tools.BadArguments):
+            tools.clean_arguments(tool("searchconsole_inspect_url"), args)
+
+
+def test_analytics_report_is_rebuilt_the_way_the_action_takes_it():
+    sent, _ = tools.clean_arguments(tool("analytics_run_report"), {
+        "property": "properties/123456789", "start_date": "28daysAgo", "end_date": "yesterday",
+        "metrics": ["sessions", "keyEvents"], "dimensions": ["sessionDefaultChannelGroup"], "order_by": "sessions"})
+    assert sent == {"property": "properties/123456789", "metrics": [{"name": "sessions"}, {"name": "keyEvents"}],
+                    "dimensions": [{"name": "sessionDefaultChannelGroup"}], "dateRanges": [{"startDate": "28daysAgo", "endDate": "yesterday"}],
+                    "orderBys": [{"desc": True, "metric": {"metricName": "sessions"}}], "limit": 100, "offset": 0}
+    plain, _ = tools.clean_arguments(tool("analytics_run_report"), {"property": "properties/1234", "start_date": "2026-10-01", "end_date": "2026-10-28", "metrics": ["activeUsers"]})
+    assert plain["dimensions"] == [] and "orderBys" not in plain and "start_date" not in plain
+
+
+@pytest.mark.parametrize("args", [
+    {"start_date": "7daysAgo", "end_date": "today", "metrics": ["sessions"]},                                        # no property
+    {"property": "123456789", "start_date": "7daysAgo", "end_date": "today", "metrics": ["sessions"]},
+    {"property": "properties/12", "start_date": "7daysAgo", "end_date": "today", "metrics": ["sessions"]},           # too short
+    {"property": "properties/123456789", "start_date": "7daysAgo", "end_date": "today", "metrics": []},
+    {"property": "properties/123456789", "start_date": "7daysAgo", "end_date": "today", "metrics": ["exits"]},       # not a whitelisted metric
+    {"property": "properties/123456789", "start_date": "7daysAgo", "end_date": "today", "metrics": ["sessions", "sessions"]},
+    {"property": "properties/123456789", "start_date": "7daysAgo", "end_date": "today", "metrics": ["sessions"], "dimensions": ["userGender"]},
+    {"property": "properties/123456789", "start_date": "7daysAgo", "end_date": "today", "metrics": ["sessions"], "order_by": "activeUsers"},
+    {"property": "properties/123456789", "start_date": "last week", "end_date": "today", "metrics": ["sessions"]},
+    {"property": "properties/123456789", "start_date": "2026-10-28", "end_date": "2026-10-01", "metrics": ["sessions"]},
+    {"property": "properties/123456789", "start_date": "2024-01-01", "end_date": "2026-10-01", "metrics": ["sessions"]},   # over 550 days
+    {"property": "properties/123456789", "start_date": "7daysAgo", "end_date": "today", "metrics": ["sessions"], "limit": 251},
+    {"property": "properties/123456789", "start_date": "7daysAgo", "end_date": "today", "metrics": ["sessions"], "cohortSpec": {}},
+    {"property": "properties/123456789", "start_date": "7daysAgo", "end_date": "today", "metrics": ["sessions"], "dimensionFilter": {}},
+])
+def test_analytics_report_refuses_what_does_not_fit(args):
+    with pytest.raises(tools.BadArguments):
+        tools.clean_arguments(tool("analytics_run_report"), args)
+
+
+def test_search_console_results_keep_only_the_numbers():
+    found = tools.project(tool("searchconsole_query"), {"rows": [
+        {"keys": ["running shoes", "https://www.example.com/shoes"], "clicks": 12, "impressions": 340, "ctr": 0.035, "position": 8.4, "secret": "x"}],
+        "responseAggregationType": "byPage"})
+    assert found["count"] == 1 and found["result"][0] == {"keys": ["running shoes", "https://www.example.com/shoes"], "clicks": 12,
+                                                          "impressions": 340, "ctr": 0.035, "position": 8.4}
+    assert "secret" not in json.dumps(found) and "other people" in found["notice"]
+    empty = tools.project(tool("searchconsole_query"), {"responseAggregationType": "auto"})
+    assert empty["count"] == 0 and empty["result"] == []
+    with pytest.raises(tools.BadArguments):
+        tools.project(tool("searchconsole_query"), "oops")
+    many = tools.project(tool("searchconsole_query"), {"rows": [{"keys": [str(i)], "clicks": i} for i in range(300)]})
+    assert 30 < many["count"] <= 250 and many["truncated"] is True
+
+
+def test_url_inspection_results_are_cut_to_index_facts():
+    found = tools.project(tool("searchconsole_inspect_url"), {"inspectionResult": {
+        "inspectionResultLink": "https://search.google.com/x", "indexStatusResult": {
+            "verdict": "NEUTRAL", "coverageState": "Crawled - currently not indexed", "robotsTxtState": "ALLOWED",
+            "lastCrawlTime": "2026-11-20T10:00:00Z", "googleCanonical": "https://www.example.com/a", "userCanonical": "https://www.example.com/b",
+            "referringUrls": ["https://x"], "sitemap": ["https://www.example.com/sitemap.xml"]},
+        "mobileUsabilityResult": {"verdict": "PASS"}}})
+    result = found["result"]
+    assert result["inspectionResult_indexStatusResult_coverageState"] == "Crawled - currently not indexed"
+    assert result["inspectionResult_indexStatusResult_googleCanonical"] != result["inspectionResult_indexStatusResult_userCanonical"]
+    assert "inspectionResultLink" not in json.dumps(found) and "referringUrls" not in json.dumps(found)
+
+
+def test_analytics_report_rows_are_flattened_by_header_name():
+    found = tools.project(tool("analytics_run_report"), {
+        "dimensionHeaders": [{"name": "sessionDefaultChannelGroup"}], "metricHeaders": [{"name": "sessions", "type": "TYPE_INTEGER"}, {"name": "bad name!"}],
+        "rows": [{"dimensionValues": [{"value": "Organic Search"}], "metricValues": [{"value": "120"}, {"value": "9"}]}], "rowCount": 1,
+        "metadata": {"timeZone": "America/New_York"}})
+    assert found["result"] == [{"sessionDefaultChannelGroup": "Organic Search", "sessions": "120"}]
+    assert "timeZone" not in json.dumps(found)
+    assert tools.project(tool("analytics_run_report"), {"dimensionHeaders": [], "metricHeaders": [{"name": "sessions"}]})["result"] == []
+    wrapped = tools.project(tool("analytics_run_report"), {"response_data": {"metricHeaders": [{"name": "sessions"}], "rows": [{"metricValues": [{"value": "5"}]}]}})
+    assert wrapped["result"] == [{"sessions": "5"}]
+    with pytest.raises(tools.BadArguments):
+        tools.project(tool("analytics_run_report"), ["nope"])
+
+
+def test_analytics_properties_list_the_property_ids():
+    found = tools.project(tool("analytics_list_properties"), {"accountSummaries": [
+        {"account": "accounts/1", "displayName": "Acme", "propertySummaries": [
+            {"property": "properties/111", "displayName": "Acme site", "propertyType": "PROPERTY_TYPE_ORDINARY"},
+            {"property": "properties/222", "displayName": "Acme app"}]}], "nextPageToken": "t2"})
+    assert found["result"] == [{"account": "Acme", "property": "properties/111", "property_name": "Acme site"},
+                               {"account": "Acme", "property": "properties/222", "property_name": "Acme app"}]
+    assert found["next_page_token"] == "t2" and "propertyType" not in json.dumps(found)
+    assert tools.project(tool("analytics_list_properties"), {})["result"] == []
+
+
+@pytest.mark.parametrize("name,levels,expected", [
+    ("searchconsole_query", {"google_search_console": "read"}, ("allowed", "composio_read")),
+    ("analytics_run_report", {"google_analytics": "read"}, ("allowed", "composio_read")),
+    ("analytics_run_report", {"google_search_console": "read"}, ("denied", "app_not_allowed")),
+])
+def test_search_and_analytics_policy(name, levels, expected):
+    assert composio_policy.automatic(composio_policy.PREFIX + name, "ask", levels) == expected

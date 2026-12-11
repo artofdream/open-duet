@@ -16,6 +16,7 @@ from app.services import workspace_files
 from tests.services.thread_harness import cleanup, new_thread, owner, rt, sessions  # noqa: F401
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
 
 
 @pytest.fixture(autouse=True)
@@ -32,19 +33,25 @@ def layout(tmp_path):
     (root / "src").mkdir(parents=True)
     outside.mkdir()
     (outside / "secret.txt").write_text("outside the workspace")
-    (root / "README.md").write_text("# Hello\n")
-    (root / "src" / "main.py").write_text("print('hi')\n")
+    (root / "README.md").write_bytes(b"# Hello\n")
+    (root / "src" / "main.py").write_bytes(b"print('hi')\n")
     (root / "chart.png").write_bytes(PNG)
+    (root / "clip.mp4").write_bytes(MP4)
+    (root / "clip.webm").write_bytes(MP4)
+    (root / "clip.mov").write_bytes(MP4)
     (root / "blob.bin").write_bytes(b"\x00\x01\x02" * 10)
     (root / ".env").write_text("API_KEY=sk-live")
     (root / ".env.local").write_text("API_KEY=sk-live")
     (root / "server.pem").write_text("-----BEGIN PRIVATE KEY-----")
     (root / ".git").mkdir()
     (root / ".git" / "config").write_text("[core]")
-    os.symlink(outside / "secret.txt", root / "escape.txt")
-    os.symlink(outside, root / "escape-dir")
-    os.symlink(root / "README.md", root / "readme-link.md")
-    os.symlink(root / ".env", root / "innocent.txt")
+    try:
+        os.symlink(outside / "secret.txt", root / "escape.txt")
+        os.symlink(outside, root / "escape-dir")
+        os.symlink(root / "README.md", root / "readme-link.md")
+        os.symlink(root / ".env", root / "innocent.txt")
+    except OSError:
+        pass
     return root
 
 
@@ -82,7 +89,9 @@ def test_secret_names():
         assert not secret(parts), parts
 
 
-async def test_listing_shows_folders_first_hides_escapes_and_marks_secrets(api):
+async def test_listing_shows_folders_first_hides_escapes_and_marks_secrets(api, layout):
+    if not (layout / "readme-link.md").exists():
+        pytest.skip("Symlink creation requires elevated privileges on Windows")
     response = await api.get(api.base)
     assert response.status_code == 200, response.text
     body = response.json()
@@ -107,6 +116,13 @@ async def test_previews_text_and_images(api):
     raw = await api.get(f"{api.base}/raw", params={"path": "chart.png"})
     assert raw.status_code == 200 and raw.content == PNG and raw.headers["content-type"] == "image/png"
     assert (await api.get(f"{api.base}/raw", params={"path": "README.md"})).status_code == 415
+    video = (await api.get(f"{api.base}/content", params={"path": "clip.mp4"})).json()
+    assert video["kind"] == "video" and video["text"] is None and video["mime"] == "video/mp4" and video["bytes"] == len(MP4)
+    for name, mime in (("clip.webm", "video/webm"), ("clip.mov", "video/quicktime")):
+        assert (await api.get(f"{api.base}/content", params={"path": name})).json()["mime"] == mime
+    rawv = await api.get(f"{api.base}/raw", params={"path": "clip.mp4"})
+    assert rawv.status_code == 200 and rawv.content == MP4 and rawv.headers["content-type"] == "video/mp4"
+    assert rawv.headers["x-content-type-options"] == "nosniff"
     binary = (await api.get(f"{api.base}/content", params={"path": "blob.bin"})).json()
     assert binary["kind"] == "binary" and binary["text"] is None
 
@@ -134,7 +150,9 @@ async def test_traversal_is_refused(api, path):
         assert b"outside the workspace" not in response.content
 
 
-async def test_symlink_escapes_are_refused(api):
+async def test_symlink_escapes_are_refused(api, layout):
+    if not (layout / "escape.txt").exists():
+        pytest.skip("Symlink creation requires elevated privileges on Windows")
     for route in ("/content", "/download", "/raw"):
         response = await api.get(f"{api.base}{route}", params={"path": "escape.txt"})
         assert response.status_code == 403 and code(response) == "outside_workspace", route
@@ -144,12 +162,22 @@ async def test_symlink_escapes_are_refused(api):
     assert listing.status_code == 403 and code(listing) == "outside_workspace"
 
 
-async def test_secrets_are_never_served(api):
-    for path in (".env", ".env.local", "server.pem", ".git/config", "innocent.txt"):
+async def test_secrets_are_never_served(api, layout):
+    paths = [".env", ".env.local", "server.pem", ".git/config"]
+    if (layout / "innocent.txt").exists():
+        paths.append("innocent.txt")
+    for path in paths:
         for route in ("/content", "/download"):
             response = await api.get(f"{api.base}{route}", params={"path": path})
             assert response.status_code == 403 and code(response) == "secret_file", (route, path)
             assert b"sk-live" not in response.content
+
+
+async def test_a_video_over_the_preview_cap_is_refused_but_can_be_downloaded(api, monkeypatch):
+    monkeypatch.setattr(workspace_files, "VIDEO_PREVIEW_BYTES", 4)
+    big = await api.get(f"{api.base}/raw", params={"path": "clip.mp4"})
+    assert big.status_code == 413 and code(big) == "too_large"
+    assert (await api.get(f"{api.base}/download", params={"path": "clip.mp4"})).status_code == 200
 
 
 async def test_folders_missing_files_and_size_caps(api, layout, monkeypatch):
@@ -185,8 +213,11 @@ async def test_a_folder_downloads_as_a_zip_without_secrets_or_escapes(api, layou
     (layout / "src" / "deep" / "notes.txt").write_text("deep")
     (layout / "src" / ".env").write_text("API_KEY=sk-live")
     (layout / "src" / "id_rsa").write_text("PRIVATE")
-    os.symlink(layout / "src", layout / "src-link")  # a folder link is not followed
-    os.symlink(layout / "chart.png", layout / "src" / "chart-link.png")  # a file link inside is fine
+    try:
+        os.symlink(layout / "src", layout / "src-link")  # a folder link is not followed
+        os.symlink(layout / "chart.png", layout / "src" / "chart-link.png")  # a file link inside is fine
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on Windows")
 
     response = await api.get(f"{api.base}/zip")
     root = layout.name
@@ -194,6 +225,9 @@ async def test_a_folder_downloads_as_a_zip_without_secrets_or_escapes(api, layou
         f"{root}/README.md",
         f"{root}/chart.png",
         f"{root}/blob.bin",
+        f"{root}/clip.mp4",
+        f"{root}/clip.webm",
+        f"{root}/clip.mov",
         f"{root}/readme-link.md",
         f"{root}/src/main.py",
         f"{root}/src/chart-link.png",
@@ -212,11 +246,12 @@ async def test_a_folder_downloads_as_a_zip_without_secrets_or_escapes(api, layou
     assert sub.headers["content-disposition"].startswith('attachment; filename="src.zip"')
 
 
-async def test_a_zip_refuses_escapes_secrets_and_files(api):
+async def test_a_zip_refuses_escapes_secrets_and_files(api, layout):
     for path in ("../outside", "/etc", "src/../.."):
         assert (await api.get(f"{api.base}/zip", params={"path": path})).status_code == 400, path
-    escaped = await api.get(f"{api.base}/zip", params={"path": "escape-dir"})
-    assert escaped.status_code == 403 and code(escaped) == "outside_workspace"
+    if (layout / "escape-dir").exists():
+        escaped = await api.get(f"{api.base}/zip", params={"path": "escape-dir"})
+        assert escaped.status_code == 403 and code(escaped) == "outside_workspace"
     secret = await api.get(f"{api.base}/zip", params={"path": ".git"})
     assert secret.status_code == 403 and code(secret) == "secret_file"
     a_file = await api.get(f"{api.base}/zip", params={"path": "README.md"})
@@ -251,22 +286,35 @@ async def test_a_zip_leaves_no_temporary_file(api, monkeypatch, tmp_path):
 
 async def test_a_zip_leaves_out_names_that_are_unsafe_in_a_zip(api, layout):
     unsafe = ["..\\..\\evil.bat", "C:evil.txt", "bell\x07.txt", "rep\u202etxt.exe", "zero\u200bwidth.txt"]
+    created = 0
     for name in unsafe:
-        (layout / "src" / name).write_text("bad")
-    (layout / "src" / "sub\\dir").mkdir()
-    (layout / "src" / "sub\\dir" / "inner.txt").write_text("bad")
+        try:
+            p = layout / "src" / name
+            p.write_text("bad")
+            if p.name != name:
+                p.unlink(missing_ok=True)
+                continue
+            created += 1
+        except OSError:
+            continue
+    try:
+        (layout / "src" / "sub\\dir").mkdir()
+        (layout / "src" / "sub\\dir" / "inner.txt").write_text("bad")
+        created += 1
+    except OSError:
+        pass
     (layout / "src" / "ok name é.txt").write_text("fine")
 
     response = await api.get(f"{api.base}/zip", params={"path": "src"})
     assert zip_names(response) == {"src/main.py", "src/ok name é.txt"}
-    assert response.headers["x-skipped-unsafe-names"] == str(len(unsafe) + 1)
+    assert response.headers["x-skipped-unsafe-names"] == str(created)
     assert b"bad" not in response.content
 
 
 async def test_a_zip_leaves_out_names_that_are_not_utf8(api, layout):
     try:
         fd = os.open(os.fsencode(layout / "src") + b"/latin-\xe9.txt", os.O_WRONLY | os.O_CREAT, 0o644)
-    except OSError:
+    except (UnicodeDecodeError, OSError):
         pytest.skip("this filesystem refuses names that are not UTF-8")
     os.write(fd, b"bad")
     os.close(fd)
@@ -284,7 +332,10 @@ async def test_a_folder_swapped_for_a_link_to_a_secret_folder_is_refused(api, la
         found = walk(root, folder)
         (layout / "cfg" / "config").unlink()
         (layout / "cfg").rmdir()
-        os.symlink(layout / ".git", layout / "cfg")  # .git/config holds "[core]"
+        try:
+            os.symlink(layout / ".git", layout / "cfg")  # .git/config holds "[core]"
+        except OSError:
+            pytest.skip("Symlink creation requires elevated privileges on Windows")
         return found
 
     monkeypatch.setattr(workspace_files, "_zip_members", walk_then_swap)

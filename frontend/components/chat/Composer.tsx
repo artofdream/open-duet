@@ -1,17 +1,48 @@
 "use client";
 
-import { ArrowUp, Paperclip, Sparkles, Square, X } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { ArrowUp, Check, FileText, Image as ImageIcon, Loader2, Mic, Music, Plus, Reply, Sparkles, Square, Video as VideoIcon, X } from "lucide-react";
+import { useEffect, useId, useRef, useState, useDeferredValue } from "react";
 import { cn } from "@/lib/cn";
+import { api, type Engine } from "@/lib/api";
+import type { CitationAttachment, ReplyTarget } from "@/lib/citations";
+import { CitationBadge } from "./CitationUI";
 import { isLongPaste, isSendKey, livePastes, removePaste } from "@/lib/composer";
 import { loadDraft, saveDraft } from "@/lib/drafts";
 import { useT } from "@/lib/use-i18n";
-import { MAX_SKILLS_PER_MESSAGE, skillCompletions, type SkillSummary } from "@/lib/skills";
+import { MAX_SKILLS_PER_MESSAGE, skillCompletions, suggestSkills, type SkillSummary } from "@/lib/skills";
 import { Button } from "@/components/ui/Button";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { PendingAttachments } from "./Attachments";
+import { ModelPicker } from "./ModelPicker";
 
 const MAX_HEIGHT_PX = 200;
+
+const UPLOAD_CATEGORIES = [
+  {
+    id: "documents",
+    label: "Document",
+    icon: FileText,
+    accept: ".pdf,.docx,.doc,.xlsx,.xls,.pptx,.txt,.md,.csv,.tsv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.tsx,.py,.sh,.sql,.toml,.ini,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/msword,application/vnd.ms-excel",
+  },
+  {
+    id: "images",
+    label: "Image",
+    icon: ImageIcon,
+    accept: "image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp",
+  },
+  {
+    id: "videos",
+    label: "Video",
+    icon: VideoIcon,
+    accept: "video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.mkv",
+  },
+  {
+    id: "audio",
+    label: "Audio",
+    icon: Music,
+    accept: "audio/*,.wav,.mp3,.m4a,.ogg,.flac,.webm",
+  },
+];
 
 // The message box: full-width text area with chips on top and action bar (paperclip, skills, Send/Stop) on the bottom.
 // Enter sends, Shift+Enter adds a line, and Enter during IME composition does neither.
@@ -24,6 +55,7 @@ export function Composer({
   blockedAction,
   error,
   running,
+  workingMode = null,
   stopping,
   onStop,
   files = [],
@@ -37,6 +69,19 @@ export function Composer({
   onToggleSkill,
   onSaveAsSkill,
   draftKey = null,
+  engines,
+  selectedProvider,
+  selectedModel,
+  selectedEffort,
+  isNewThread = false,
+  onModelChange,
+  onEnginesRefreshed,
+  replyTo = null,
+  onClearReply,
+  citations = [],
+  onUpdateCitation,
+  onRemoveCitation,
+  onNavigateCitation,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -50,6 +95,8 @@ export function Composer({
   error: string | null;
   // An answer is being written: the button becomes Stop.
   running: boolean;
+  // While running, text is steered into the live turn or queued for the next one.
+  workingMode?: "steer" | "queue" | null;
   // Stop was pressed and the answer has not ended yet.
   stopping: boolean;
   onStop: () => void;
@@ -73,25 +120,53 @@ export function Composer({
   // Identifies the conversation (its id, or "new"). With it the unsent text is kept per
   // conversation and put back when you return. Without it nothing is stored.
   draftKey?: string | null;
+  engines?: Engine[] | null;
+  selectedProvider?: string;
+  selectedModel?: string | null;
+  selectedEffort?: string | null;
+  isNewThread?: boolean;
+  onModelChange?: (provider: string, model: string | null, effort?: string | null, scope?: "thread" | "default") => void;
+  onEnginesRefreshed?: (engines: Engine[]) => void;
+  replyTo?: ReplyTarget | null;
+  onClearReply?: () => void;
+  citations?: CitationAttachment[];
+  onUpdateCitation?: (id: string, next: CitationAttachment) => void;
+  onRemoveCitation?: (id: string) => void;
+  onNavigateCitation?: (citation: CitationAttachment) => boolean;
 }) {
   const t = useT();
   const box = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const attachMenuRef = useRef<HTMLDivElement>(null);
+  const attachButtonRef = useRef<HTMLButtonElement>(null);
   const [focused, setFocused] = useState(false);
   const menuId = useId();
   // Long pasted blocks show as a chip; the text stays in the box so Send still includes it.
   const [pasted, setPasted] = useState<{ key: string | null; list: string[] }>({ key: draftKey, list: [] });
+  const latestValue = useRef(value);
+  useEffect(() => { latestValue.current = value; }, [value]);
+  const [dictationError, setDictationError] = useState<string | null>(null);
   const chips = pasted.key === draftKey ? livePastes(value, pasted.list) : [];
   const setPastes = (update: (all: string[]) => string[]) => setPasted({ key: draftKey, list: update(pasted.key === draftKey ? pasted.list : []) });
   // Drafts: put the saved text back when the conversation changes, then keep saving edits.
   // `restored` stops the old text being written under the new key before it is swapped.
+  // The box's text is owned by the parent, so a conversation with no saved draft must be set to empty here;
+  // otherwise the previous conversation's text stays in the box and is then saved under the new key.
   const restored = useRef<string | null>(null);
+  const previousKey = useRef<string | null | undefined>(undefined);
   useEffect(() => {
-    restored.current = draftKey;
+    const changed = previousKey.current !== undefined && previousKey.current !== draftKey;
+    previousKey.current = draftKey;
+    restored.current = changed ? null : draftKey;
     const saved = loadDraft(draftKey);
     if (draftKey && saved) onChange(saved);
+    else if (changed && latestValue.current !== "") onChange("");
+    // Text that arrives later (a first task, a prefilled draft) lands in this conversation, so saving resumes
+    // after the swap has rendered.
+    if (changed) queueMicrotask(() => { restored.current = draftKey; });
     // Only a change of conversation restores; later edits flow through `value`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey]);
@@ -101,25 +176,30 @@ export function Composer({
   const [menu, setMenu] = useState({ context: "", index: 0, dismissed: false });
   const enabledSkills = (skills ?? []).filter((s) => s.enabled);
   const completions = onToggleSkill ? skillCompletions(value, enabledSkills, chosenSkills) : [];
+  // Skills whose trigger phrase appears in the draft: offered as chips, never picked or run for the person.
+  const deferredValue = useDeferredValue(value);
+  const suggested = onToggleSkill && !sending && !running && deferredValue.trim().length >= 3 && !deferredValue.startsWith("/")
+    && enabledSkills.some((s) => (s.triggers?.length ?? 0) > 0)
+    ? suggestSkills(deferredValue, enabledSkills, chosenSkills) : [];
   // A changed query or available list starts at the first result, even after Escape.
   const menuContext = JSON.stringify([value, completions.map((s) => s.name)]);
   const activeIndex = menu.context === menuContext ? Math.min(menu.index, Math.max(0, completions.length - 1)) : 0;
-  const slashOpen = focused && !sending && !pickerOpen && !!onToggleSkill && /^\/[a-z0-9-]*$/.test(value)
+  const slashOpen = focused && !sending && !running && !pickerOpen && !!onToggleSkill && /^\/[a-z0-9-]*$/.test(value)
     && !(menu.context === menuContext && menu.dismissed);
   const activeOption = slashOpen && completions.length > 0 ? `${menuId}-${activeIndex}` : undefined;
   const dismissMenu = () => setMenu({ context: menuContext, index: activeIndex, dismissed: true });
   const pick = (name: string) => {
-    if (sending || (!chosenSkills.includes(name) && chosenSkills.length >= MAX_SKILLS_PER_MESSAGE)) return;
+    if (sending || running || (!chosenSkills.includes(name) && chosenSkills.length >= MAX_SKILLS_PER_MESSAGE)) return;
     onToggleSkill?.(name);
     onChange("");
     box.current?.focus();
   };
 
   useEffect(() => {
-    if (!focusRequested) return;
+    if (!focusRequested && !replyTo) return;
     box.current?.focus();
-    onFocused?.();
-  }, [focusRequested, onFocused]);
+    if (focusRequested) onFocused?.();
+  }, [focusRequested, onFocused, replyTo]);
 
   // Grows with the text up to a limit.
   useEffect(() => {
@@ -129,7 +209,150 @@ export function Composer({
     el.style.height = `${Math.min(el.scrollHeight, MAX_HEIGHT_PX)}px`;
   }, [value]);
 
-  const canSend = !sending && blockedReason === null && value.trim() !== "";
+  useEffect(() => {
+    if (!attachMenuOpen) return;
+    function onPointerDown(e: MouseEvent | TouchEvent) {
+      if (
+        attachMenuRef.current &&
+        !attachMenuRef.current.contains(e.target as Node) &&
+        attachButtonRef.current &&
+        !attachButtonRef.current.contains(e.target as Node)
+      ) {
+        setAttachMenuOpen(false);
+      }
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setAttachMenuOpen(false);
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("touchstart", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("touchstart", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [attachMenuOpen]);
+
+  const triggerUploadCategory = (acceptPattern: string) => {
+    if (!picker.current) return;
+    picker.current.accept = acceptPattern;
+    picker.current.click();
+    setAttachMenuOpen(false);
+  };
+
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+        mediaRecorderRef.current.stream.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
+
+  const startRecording = async () => {
+    try {
+      if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+        return;
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioChunksRef.current = [];
+      const mimeType = typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : "audio/webm";
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) {
+          audioChunksRef.current.push(e.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((track) => track.stop());
+        const chunks = audioChunksRef.current;
+        if (chunks.length === 0) {
+          setRecording(false);
+          setTranscribing(false);
+          return;
+        }
+        const blob = new Blob(chunks, { type: mimeType || "audio/webm" });
+        if (blob.size === 0) {
+          setRecording(false);
+          setTranscribing(false);
+          return;
+        }
+
+        setTranscribing(true);
+        setDictationError(null);
+        try {
+          const res = await api.dictateAudio(blob, "recording.webm");
+          const text = res.text?.trim();
+          if (text) {
+            const current = latestValue.current;
+            onChange(current.trim() ? `${current.trim()} ${text}` : text);
+          }
+        } catch (err) {
+          console.error("Dictation failed:", err);
+          setDictationError("Voice dictation is unavailable right now.");
+        } finally {
+          setTranscribing(false);
+          setRecording(false);
+          box.current?.focus();
+        }
+      };
+
+      recorder.start(250);
+      setRecording(true);
+      setRecordSeconds(0);
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordSeconds((sec) => sec + 1);
+      }, 1000);
+    } catch (err) {
+      console.error("Failed to access microphone:", err);
+      setRecording(false);
+    }
+  };
+
+  const stopRecording = () => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  const cancelRecording = () => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    audioChunksRef.current = [];
+    if (mediaRecorderRef.current) {
+      if (mediaRecorderRef.current.state === "recording") {
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onstop = () => {
+          mediaRecorderRef.current?.stream.getTracks().forEach((t) => t.stop());
+        };
+        mediaRecorderRef.current.stop();
+      }
+    }
+    setRecording(false);
+    setTranscribing(false);
+    setRecordSeconds(0);
+  };
+
+  const canSend = !sending && blockedReason === null && (value.trim() !== "" || citations.length > 0);
   const carriesFiles = (types: readonly string[]) => types.includes("Files");
 
   return (
@@ -163,7 +386,7 @@ export function Composer({
             </div>
           )}
           {chips.length > 0 && (
-            <ul aria-label="Pasted text" className="flex flex-wrap gap-1.5 px-2 pt-1 pb-1">
+            <ul aria-label={t("composer.pastedList")} className="flex flex-wrap gap-1.5 px-2 pt-1 pb-1">
               {chips.map((text, i) => (
                 <li key={`${i}-${text.length}`} className="inline-flex max-w-full items-center gap-1 rounded-full border border-line bg-inset py-0.5 pl-2.5 pr-1 text-xs text-ink">
                   <span className="truncate" title={text.slice(0, 200)}>{t("composer.pasted", { count: text.length.toLocaleString() })}</span>
@@ -175,20 +398,32 @@ export function Composer({
             </ul>
           )}
           {chosenSkills.length > 0 && onToggleSkill && (
-            <ul aria-label="Skills for this message" className="flex flex-wrap gap-1.5 px-2 pt-1 pb-1">
+            <ul aria-label={t("composer.skillsForMessage")} className="flex flex-wrap gap-1.5 px-2 pt-1 pb-1">
               {chosenSkills.map((name) => (
                 <li key={name} className="inline-flex max-w-full items-center gap-1 rounded-full border border-accent/40 bg-accent/10 py-0.5 pl-2.5 pr-1 text-xs text-ink">
                   <Sparkles size={12} aria-hidden="true" className="shrink-0 text-accent" />
                   <span className="truncate font-mono">{name}</span>
-                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onToggleSkill(name)} aria-label={`Remove skill ${name}`} className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted hover:bg-hover hover:text-ink">
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onToggleSkill(name)} aria-label={t("composer.removeSkill", { name })} className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted hover:bg-hover hover:text-ink">
                     <X size={12} aria-hidden="true" />
                   </button>
                 </li>
               ))}
             </ul>
           )}
+          {suggested.length > 0 && chosenSkills.length < MAX_SKILLS_PER_MESSAGE && onToggleSkill && (
+            <ul aria-label={t("composer.skills")} className="flex flex-wrap gap-1.5 px-2 pt-1 pb-1">
+              {suggested.map((sk) => (
+                <li key={sk.name} className="max-w-full">
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => onToggleSkill(sk.name)} title={sk.description} className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full border border-line bg-raised py-0.5 pl-2 pr-2.5 text-xs text-muted hover:bg-hover hover:text-ink">
+                    <Sparkles size={12} aria-hidden="true" className="shrink-0 text-accent" />
+                    <span className="truncate">{t("composer.useSkill", { name: sk.name })}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           {slashOpen && completions.length > 0 && (
-            <ul id={menuId} role="listbox" aria-label="Skills" className="mx-2 mb-2 max-h-48 overflow-y-auto rounded-field border border-line bg-raised text-sm shadow-md">
+            <ul id={menuId} role="listbox" aria-label={t("composer.skills")} className="mx-2 mb-2 max-h-48 overflow-y-auto rounded-field border border-line bg-raised text-sm shadow-md">
               {completions.map((s, i) => (
                 <li key={s.name} role="presentation">
                   <button id={`${menuId}-${i}`} type="button" role="option" aria-selected={i === activeIndex}
@@ -207,16 +442,16 @@ export function Composer({
           {slashOpen && completions.length === 0 && (
             <p role="status" className="px-3 py-2 text-xs text-muted">
               {chosenSkills.length >= MAX_SKILLS_PER_MESSAGE
-                ? `Up to ${MAX_SKILLS_PER_MESSAGE} skills per message. Remove one to choose another.`
+                ? t("composer.skillsLimitReached", { max: MAX_SKILLS_PER_MESSAGE })
                 : enabledSkills.length === 0
-                  ? "No skills are switched on for this agent. Add one in the agent's settings."
-                  : "No matching skills available. Try another name or open the skill picker."}
+                  ? t("composer.noEnabledSkills")
+                  : t("composer.noMatchingSkills")}
             </p>
           )}
           {pickerOpen && onToggleSkill && (
-            <div role="group" aria-label="Pick skills" className="mx-2 mb-2 max-h-48 overflow-y-auto rounded-field border border-line bg-raised text-sm shadow-md">
+            <div role="group" aria-label={t("composer.pickSkillsButton")} className="mx-2 mb-2 max-h-48 overflow-y-auto rounded-field border border-line bg-raised text-sm shadow-md">
               {enabledSkills.length === 0 ? (
-                <p className="px-3 py-2 text-xs text-muted">No skills are switched on for this agent. Add one in the agent&apos;s settings.</p>
+                <p className="px-3 py-2 text-xs text-muted">{t("composer.noEnabledSkills")}</p>
               ) : (
                 enabledSkills.map((s) => {
                   const on = chosenSkills.includes(s.name);
@@ -232,14 +467,45 @@ export function Composer({
                   );
                 })
               )}
-              {enabledSkills.length > 0 && <p className="px-3 py-1 text-xs text-faint">Up to {MAX_SKILLS_PER_MESSAGE} per message, used for the next message only.</p>}
+              {enabledSkills.length > 0 && <p className="px-3 py-1 text-xs text-faint">{t("composer.skillsLimit", { max: MAX_SKILLS_PER_MESSAGE })}</p>}
             </div>
           )}
-          {dragging && <p className="px-3 pb-1 text-xs text-accent">Drop to attach</p>}
+          {dragging && <p className="px-3 pb-1 text-xs text-accent">{t("composer.dropAttach")}</p>}
 
+          {replyTo && (
+            <div className="mx-1 mb-1.5 flex items-center gap-2 rounded-xl border border-line/70 bg-inset px-3 py-2 text-xs text-ink">
+              <Reply size={14} className="shrink-0 text-muted" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate text-muted">{replyTo.excerpt}</span>
+              {onClearReply && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={onClearReply}
+                  aria-label="Cancel reply"
+                  className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted hover:bg-hover hover:text-ink"
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+          {citations.length > 0 && (
+            <div aria-label="Quoted passages" className="flex flex-wrap gap-1.5 px-2 pt-1 pb-1.5">
+              {citations.map((citation) => (
+                <CitationBadge
+                  key={citation.id}
+                  citation={citation}
+                  onChange={onUpdateCitation ? (next) => onUpdateCitation(citation.id, next) : undefined}
+                  onRemove={onRemoveCitation ? () => onRemoveCitation(citation.id) : undefined}
+                  onNavigate={onNavigateCitation ? () => onNavigateCitation(citation) : undefined}
+                />
+              ))}
+            </div>
+          )}
           {/* Full-width textarea */}
           <div className="relative w-full">
             <textarea
+              data-chat-composer
               ref={box}
               value={value}
               onChange={(e) => {
@@ -270,7 +536,7 @@ export function Composer({
                 }
                 if (!onAddFiles) return;
                 e.preventDefault();
-                onAddFiles(pasted);
+                if (!running) onAddFiles(pasted);
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
@@ -288,11 +554,18 @@ export function Composer({
                     return;
                   }
                 }
-                if (e.key === "Escape" && (slashOpen || pickerOpen)) {
+                if (e.key === "Escape" && (slashOpen || pickerOpen || attachMenuOpen)) {
                   e.preventDefault();
                   e.stopPropagation();
                   dismissMenu();
                   setPickerOpen(false);
+                  setAttachMenuOpen(false);
+                  return;
+                }
+                if (e.key === "Escape" && replyTo && onClearReply) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onClearReply();
                   return;
                 }
                 if (isSendKey({ key: e.key, shiftKey: e.shiftKey, isComposing: e.nativeEvent.isComposing, keyCode: e.nativeEvent.keyCode })) {
@@ -301,9 +574,9 @@ export function Composer({
                 }
               }}
               rows={1}
-              placeholder={blockedReason ?? "Message your agent"}
-              aria-label="Message"
-              className="block w-full max-h-52 min-h-11 resize-none bg-transparent px-2.5 pt-1.5 pb-1 text-[15px] leading-relaxed text-ink outline-none placeholder:text-faint focus-visible:outline-none"
+              placeholder={blockedReason ?? (replyTo ? "Reply..." : workingMode === "steer" ? t("composer.steerPlaceholder") : workingMode === "queue" ? t("composer.queuePlaceholder") : t("composer.placeholder"))}
+              aria-label={t("composer.label")}
+              className="block w-full max-h-52 min-h-11 resize-none bg-transparent px-2.5 pt-1.5 pb-1 text-sm leading-relaxed text-ink outline-none placeholder:text-faint focus-visible:outline-none"
             />
           </div>
 
@@ -311,7 +584,7 @@ export function Composer({
           <div className="flex items-center justify-between gap-2 px-1 pt-1">
             <div className="flex items-center gap-1">
               {onAddFiles && (
-                <>
+                <div className="relative">
                   <input
                     ref={picker}
                     type="file"
@@ -319,32 +592,97 @@ export function Composer({
                     hidden
                     aria-hidden
                     tabIndex={-1}
-                    accept=".wav,.mp3,.m4a,.ogg,.flac,.webm,image/png,image/jpeg,image/gif,image/webp,.txt,.md,.csv,.tsv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.tsx,.py,.sh,.sql,.toml,.ini"
+                    accept=".pdf,.docx,.doc,.xlsx,.xls,.pptx,.wav,.mp3,.m4a,.ogg,.flac,.webm,image/png,image/jpeg,image/gif,image/webp,.mp4,.mov,.txt,.md,.csv,.tsv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.tsx,.py,.sh,.sql,.toml,.ini"
                     onChange={(e) => {
                       onAddFiles(Array.from(e.target.files ?? []));
                       e.target.value = "";
                     }}
                   />
-                  <Tooltip content="Attach files or media">
+                  <Tooltip content={attachMenuOpen ? "Close menu" : t("composer.attach")}>
                     <button
+                      ref={attachButtonRef}
                       type="button"
-                      onClick={() => picker.current?.click()}
-                      disabled={sending}
-                      aria-label="Attach files"
-                      className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition-colors duration-(--dur-fast) hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 touch:size-10"
+                      onClick={() => {
+                        dismissMenu();
+                        setPickerOpen(false);
+                        setAttachMenuOpen((open) => !open);
+                      }}
+                      disabled={sending || running}
+                      aria-label={t("composer.attachButton")}
+                      aria-haspopup="menu"
+                      aria-expanded={attachMenuOpen}
+                      className={cn(
+                        "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition-all duration-(--dur-base) hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 touch:size-10",
+                        attachMenuOpen && "bg-hover text-ink shadow-xs"
+                      )}
                     >
-                      <Paperclip size={18} aria-hidden="true" />
+                      <Plus
+                        size={19}
+                        className={cn(
+                          "transition-transform duration-(--dur-base) ease-[var(--ease-ui)]",
+                          attachMenuOpen && "rotate-45 text-accent"
+                        )}
+                        aria-hidden="true"
+                      />
                     </button>
                   </Tooltip>
-                </>
+
+                  {/* Smooth Animated Minimal Upload Category Menu */}
+                  <div
+                    ref={attachMenuRef}
+                    role="menu"
+                    aria-label="Upload options"
+                    className={cn(
+                      "absolute bottom-full left-0 mb-2 w-40 origin-bottom-left rounded-xl border border-line bg-raised/95 p-1 shadow-lg backdrop-blur-md transition-all duration-(--dur-base) ease-[var(--ease-ui)] z-50",
+                      attachMenuOpen
+                        ? "opacity-100 scale-100 translate-y-0 pointer-events-auto"
+                        : "opacity-0 scale-95 translate-y-1 pointer-events-none"
+                    )}
+                  >
+                    <div className="flex flex-col gap-0.5">
+                      {UPLOAD_CATEGORIES.map((cat) => {
+                        const Icon = cat.icon;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => triggerUploadCategory(cat.accept)}
+                            className="group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-ink transition-colors duration-(--dur-fast) hover:bg-hover hover:text-accent cursor-pointer"
+                          >
+                            <Icon size={15} className="shrink-0 text-muted transition-colors group-hover:text-accent" aria-hidden="true" />
+                            <span>{cat.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+              {engines && engines.length > 0 && selectedProvider && onModelChange && (
+                <ModelPicker
+                  key={draftKey ?? "global"}
+                  engines={engines}
+                  selectedProvider={selectedProvider}
+                  selectedModel={selectedModel ?? null}
+                  selectedEffort={selectedEffort}
+                  isNewThread={isNewThread}
+                  onChange={onModelChange}
+                  onEnginesRefreshed={onEnginesRefreshed}
+                  disabled={sending || running}
+                />
               )}
               {onToggleSkill && (
-                <Tooltip content="Pick skills (/name)">
+                <Tooltip content={t("composer.pickSkills")}>
                   <button
                     type="button"
-                    onClick={() => { dismissMenu(); setPickerOpen((open) => !open); }}
-                    disabled={sending}
-                    aria-label="Pick skills"
+                    onClick={() => {
+                      dismissMenu();
+                      setAttachMenuOpen(false);
+                      setPickerOpen((open) => !open);
+                    }}
+                    disabled={sending || running}
+                    aria-label={t("composer.pickSkillsButton")}
                     aria-expanded={pickerOpen}
                     className={cn(
                       "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition-colors duration-(--dur-fast) hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 touch:size-10",
@@ -358,26 +696,89 @@ export function Composer({
             </div>
 
             <div className="flex items-center gap-2">
-              {running ? (
-                <Tooltip content={stopping ? "Stopping answer…" : "Stop generating"}>
+              {recording ? (
+                <div className="flex items-center gap-2 rounded-full border border-danger/40 bg-danger/10 px-3 py-1 text-xs font-medium text-danger animate-pulse">
+                  <span className="size-2 rounded-full bg-danger animate-ping" />
+                  <span>
+                    {Math.floor(recordSeconds / 60)}:{String(recordSeconds % 60).padStart(2, "0")}
+                  </span>
                   <button
                     type="button"
-                    onClick={onStop}
-                    disabled={stopping}
-                    aria-label={stopping ? "Stopping answer" : "Stop generating"}
-                    className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-danger/40 bg-danger/10 text-danger shadow-xs transition-colors duration-(--dur-fast) hover:bg-danger/20 disabled:cursor-not-allowed disabled:opacity-50 touch:size-10"
+                    onClick={stopRecording}
+                    className="ml-1 inline-flex size-5 items-center justify-center rounded-full bg-danger text-white hover:opacity-90 cursor-pointer"
+                    title="Finish and transcribe"
+                    aria-label="Finish and transcribe"
                   >
-                    <Square size={13} aria-hidden="true" />
+                    <Check size={12} />
                   </button>
-                </Tooltip>
+                  <button
+                    type="button"
+                    onClick={cancelRecording}
+                    className="inline-flex size-5 items-center justify-center rounded-full bg-danger/20 text-danger hover:bg-danger/30 cursor-pointer"
+                    title="Cancel recording"
+                    aria-label="Cancel recording"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ) : transcribing ? (
+                <div className="flex items-center gap-2 rounded-full border border-line bg-raised px-3 py-1.5 text-xs text-muted shadow-xs">
+                  <Loader2 size={13} className="animate-spin text-accent" />
+                  <span>Transcribing with local Whisper…</span>
+                </div>
               ) : (
-                <Tooltip content={sending ? "Sending…" : canSend ? "Send message (Enter)" : (blockedReason ?? "Enter a message to send")}>
+                !running && (
+                  <Tooltip content="Dictate with local Whisper">
+                    <button
+                      type="button"
+                      onClick={startRecording}
+                      disabled={sending}
+                      aria-label="Dictate message"
+                      className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition-colors duration-(--dur-fast) hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 touch:size-10"
+                    >
+                      <Mic size={18} aria-hidden="true" />
+                    </button>
+                  </Tooltip>
+                )
+              )}
+
+              {running ? (
+                <>
+                  {workingMode && (
+                    <Tooltip content={workingMode === "steer" ? t("composer.steerHint") : t("composer.queueHint")}>
+                      <span>
+                        <button
+                          type="button"
+                          onClick={onSend}
+                          disabled={!canSend}
+                          aria-label={workingMode === "steer" ? t("composer.steerHint") : t("composer.queueHint")}
+                          className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-accent text-accent-fg shadow-xs transition-all duration-(--dur-fast) hover:opacity-90 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100 touch:size-10"
+                        >
+                          <ArrowUp size={16} aria-hidden="true" />
+                        </button>
+                      </span>
+                    </Tooltip>
+                  )}
+                  <Tooltip content={stopping ? t("composer.stopping") : t("composer.stopGenerating")}>
+                    <button
+                      type="button"
+                      onClick={onStop}
+                      disabled={stopping}
+                      aria-label={stopping ? t("composer.stoppingLabel") : t("composer.stopGenerating")}
+                      className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border border-danger/40 bg-danger/10 text-danger shadow-xs transition-colors duration-(--dur-fast) hover:bg-danger/20 disabled:cursor-not-allowed disabled:opacity-50 touch:size-10"
+                    >
+                      <Square size={13} aria-hidden="true" />
+                    </button>
+                  </Tooltip>
+                </>
+              ) : (
+                <Tooltip content={sending ? t("composer.sending") : canSend ? t("composer.sendHint") : (blockedReason ?? t("composer.enterMessageHint"))}>
                   <span>
                     <button
                       type="button"
                       onClick={onSend}
                       disabled={!canSend}
-                      aria-label="Send message"
+                      aria-label={t("composer.sendMessage")}
                       className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-accent text-accent-fg shadow-xs transition-all duration-(--dur-fast) hover:opacity-90 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100 touch:size-10"
                     >
                       <ArrowUp size={16} aria-hidden="true" />
@@ -391,7 +792,7 @@ export function Composer({
         {onSaveAsSkill && (
           <div className="mt-1 flex justify-end px-3">
             <button type="button" onClick={onSaveAsSkill} className="cursor-pointer text-xs text-muted underline-offset-2 hover:text-ink hover:underline">
-              Save as skill
+              {t("composer.saveSkill")}
             </button>
           </div>
         )}
@@ -400,6 +801,7 @@ export function Composer({
             <Button variant="primary" size="sm" onClick={blockedAction.onClick}>{blockedAction.label}</Button>
           </div>
         )}
+        {dictationError && <p role="alert" className="mt-1.5 px-3 text-xs text-muted">{dictationError}</p>}
         {blockedReason && value.trim() !== "" && <p className="mt-1.5 px-3 text-xs text-muted">{blockedReason}</p>}
       </div>
     </div>

@@ -3,14 +3,21 @@ import { afterEach, test } from 'node:test';
 import { api } from './api.ts';
 import { canAlwaysAllow, decisionText } from './approvals.ts';
 import {
+  activeEnvironmentOption,
   computerChip,
   computerCreationGate,
   computerStateLabel,
   computersUnsupported,
   effectiveState,
+  environmentDetails,
   hostedBrowserLine,
   imageLabel,
+  initialWorksOnPlace,
+  hostMotionRequest,
+  isCloudProvider,
   isComputerTool,
+  isDesktopComputer,
+  isHostMotionTool,
   lastCommandText,
   limitsText,
   nextActions,
@@ -30,7 +37,7 @@ function respondJson(status, body) {
 }
 
 const computer = (more = {}) => ({
-  id: 1, provider: 'docker', name: 'open-dots-computer-01234567-1', state: 'running', network: 'none',
+  id: 1, provider: 'docker', name: 'suparagent-computer-01234567-1', state: 'running', network: 'none',
   image: 'docker.io/library/python:3.12-slim-bookworm@sha256:abc', agent_id: 2, image_pinned: true, image_id: null,
   cpus: 1, memory_mb: 1024, pids_limit: 256, idle_minutes: 30, auto_start: true, live_state: null,
   needs_recreate: false, problem: null, last_error: null, workspace_path: '/w', guest_workspace: '/workspace',
@@ -129,4 +136,43 @@ test('hostedBrowserLine says whether a hosted server lets agents browse', () => 
   assert.equal(hostedBrowserLine({ hosted: false, browser_local: true }), null);
   assert.match(hostedBrowserLine({ hosted: true, browser_local: true }), /Browser: on/);
   assert.match(hostedBrowserLine({ hosted: true, browser_local: false }), /Browser: off/);
+});
+
+test('host motion tools say they run on this computer, with the pinned version', () => {
+  assert.equal(isHostMotionTool('mcp__motion__motion_install'), true);
+  assert.equal(isHostMotionTool('mcp__motion__motion_render'), true);
+  assert.equal(isHostMotionTool('mcp__motion__motion_status'), false);
+  assert.equal(isHostMotionTool('mcp__computer__exec'), false);
+  assert.match(hostMotionRequest('mcp__motion__motion_install'), /HyperFrames 0\.9\.104.*this computer.*not in an isolated machine/);
+  assert.match(hostMotionRequest('mcp__motion__motion_render'), /render a video on this computer/);
+  assert.equal(hostMotionRequest('mcp__computer__exec'), '');
+  assert.equal(toolLabel('mcp__motion__motion_render'), 'render a video on this computer');
+});
+
+test('compute environment helpers map providers and modes', () => {
+  assert.equal(activeEnvironmentOption({ provider: 'docker', kind: 'desktop' }), 'docker-desktop');
+  assert.equal(activeEnvironmentOption({ provider: 'docker', kind: 'shell' }), 'docker-shell');
+  assert.equal(activeEnvironmentOption({ provider: 'boat', kind: 'desktop' }), 'boat');
+  assert.equal(activeEnvironmentOption({ provider: 'boxd', kind: 'desktop' }), 'boxd');
+  assert.equal(activeEnvironmentOption({ provider: 'muapi', kind: 'shell' }), 'muapi');
+
+  assert.equal(environmentDetails('docker-desktop').label, 'Local desktop');
+  assert.equal(environmentDetails('boat').badge, 'Cloud');
+
+  assert.equal(isDesktopComputer({ provider: 'docker', kind: 'desktop' }), true);
+  assert.equal(isDesktopComputer({ provider: 'docker', kind: 'shell' }), false);
+  assert.equal(isDesktopComputer({ provider: 'boat', kind: undefined }), true);
+  assert.equal(isDesktopComputer(null), false);
+
+  assert.equal(isCloudProvider('boat'), true);
+  assert.equal(isCloudProvider('boxd'), true);
+  assert.equal(isCloudProvider('muapi'), true);
+  assert.equal(isCloudProvider('docker'), false);
+
+  assert.equal(initialWorksOnPlace(null, []), 'auto');
+  assert.equal(initialWorksOnPlace(null, ['computers']), 'off');
+  assert.equal(initialWorksOnPlace({ provider: 'boat', state: 'running', live_state: null }, []), 'cloud');
+  assert.equal(initialWorksOnPlace({ provider: 'docker', state: 'stopped', live_state: null }, []), 'private');
+  assert.equal(initialWorksOnPlace(null, [], 'browser'), 'browser');
+  assert.equal(initialWorksOnPlace({ provider: 'docker', state: 'running', live_state: null }, [], 'local'), 'local');
 });

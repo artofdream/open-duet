@@ -13,12 +13,13 @@ UPDATE; the caller learns whether it won from the return value.
 
 Event payloads, so adapters and readers agree:
 
-    turn.started        {"prompt_text", "attachments"?: [{"id", "name", "mime", "bytes", "kind"}]}
+    turn.started        {"prompt_text", "attachments"?: [...], "person"?: {"id", "label"} (the member who sent it)}
+    turn.steered        {"text"}
     assistant.message   {"text", "incomplete"?}
     tool.started        {"call_id", "name", "input"}
     tool.completed      {"call_id", "ok", "output", "truncated"}
     approval.requested  {"approval_id", "tool", "kind", "summary", "input"}
-    approval.resolved   {"approval_id", "status"}
+    approval.resolved   {"approval_id", "status", "person"?: {"id", "label"} (the member who answered)}
     turn.completed / turn.failed / turn.cancelled / turn.interrupted
     session.reset
 
@@ -33,7 +34,7 @@ from sqlalchemy import and_, delete, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Approval, Event, Notification, Thread, Turn
+from app.db.models import Agent, Approval, Event, Notification, Thread, Turn
 from app.db.models.thread import SESSION_STATES
 from app.db.transactions import begin_write
 
@@ -157,7 +158,7 @@ async def set_model(db: AsyncSession, thread_id: int, model: str | None, effort:
     state = dict(thread.provider_state or {})
     if effort is not None:
         state["effort"] = effort
-    elif "effort" in state and model is None:
+    else:
         state.pop("effort", None)
     return await _change_quietly(db, thread_id, model=model, provider_state=state)
 
@@ -166,21 +167,64 @@ async def set_archived(db: AsyncSession, thread_id: int, archived: bool) -> Thre
     """Hide a thread from the default list (or bring it back). Nothing is
     deleted. Raises ThreadNotFound, or ThreadBusy when archiving a thread whose
     turn is running."""
-    await _locked_thread(db, thread_id)
+    thread = await _locked_thread(db, thread_id)
     if archived and await _has_running_turn(db, thread_id):
         await db.rollback()
         raise ThreadBusy(thread_id)
+    if archived and thread.agent_id is not None:
+        await db.execute(
+            update(Agent)
+            .where(Agent.id == thread.agent_id, Agent.main_thread_id == thread_id)
+            .values(main_thread_id=None)
+            .execution_options(synchronize_session=False)
+        )
     return await _change_quietly(db, thread_id, archived_at=utcnow() if archived else None)
+
+
+async def set_thread_flags(
+    db: AsyncSession,
+    thread_id: int,
+    *,
+    pinned: bool | None = None,
+    folder_id_set: bool = False,
+    folder_id: str | None = None,
+    closed: bool | None = None,
+    snoozed_set: bool = False,
+    snoozed_until: datetime | None = None,
+) -> Thread:
+    """Update organization flags without moving the thread's activity timestamp."""
+    await _locked_thread(db, thread_id)
+    values: dict = {}
+    if pinned is not None:
+        values["pinned"] = pinned
+    if folder_id_set:
+        values["folder_id"] = folder_id
+    if closed is not None:
+        values["closed_at"] = utcnow() if closed else None
+    if snoozed_set:
+        values["snoozed_until"] = snoozed_until
+    if not values:
+        thread = await db.get(Thread, thread_id, populate_existing=True)
+        await db.rollback()
+        return thread
+    return await _change_quietly(db, thread_id, **values)
 
 
 async def delete_thread(db: AsyncSession, thread_id: int) -> None:
     """Remove a thread with its turns, events and approvals, in one transaction.
     Raises ThreadNotFound, or ThreadBusy while a turn is running (stop it
     first): the run is still writing to it."""
-    await _locked_thread(db, thread_id)
+    thread = await _locked_thread(db, thread_id)
     if await _has_running_turn(db, thread_id):
         await db.rollback()
         raise ThreadBusy(thread_id)
+    if thread.agent_id is not None:
+        await db.execute(
+            update(Agent)
+            .where(Agent.id == thread.agent_id, Agent.main_thread_id == thread_id)
+            .values(main_thread_id=None)
+            .execution_options(synchronize_session=False)
+        )
     # Children first: events and approvals point at turns, all of them at the thread.
     # Notifications remain in the feed, but no longer have a conversation to open.
     await db.execute(
@@ -197,6 +241,130 @@ async def delete_thread(db: AsyncSession, thread_id: int) -> None:
 
 async def get_turn(db: AsyncSession, turn_id: int) -> Turn | None:
     return await db.get(Turn, turn_id)
+
+
+async def thread_live_status_map(db: AsyncSession, owner_id: str, thread_ids: list[int]) -> dict[int, dict]:
+    """Batch compute working/waiting/approval/teammate/unread flags for threads."""
+    if not thread_ids:
+        return {}
+    from app.db.models import AgentJob, WorkItem
+
+    out: dict[int, dict] = {tid: {} for tid in thread_ids}
+
+    running_rows = (
+        await db.execute(
+            select(Turn.thread_id, Turn.started_at)
+            .where(Turn.thread_id.in_(thread_ids), Turn.status == "running")
+            .order_by(Turn.id.desc())
+        )
+    ).all()
+    for tid, started_at in running_rows:
+        entry = out[tid]
+        if not entry.get("is_working"):
+            entry["is_working"] = True
+            entry["active_turn_started_at"] = started_at
+
+    pending_rows = (
+        await db.execute(
+            select(Approval.thread_id, func.count(Approval.id))
+            .join(Turn, Turn.id == Approval.turn_id)
+            .where(
+                Approval.thread_id.in_(thread_ids),
+                Approval.status == "pending",
+                Turn.status == "running",
+            )
+            .group_by(Approval.thread_id)
+        )
+    ).all()
+    for tid, count in pending_rows:
+        out[tid]["pending_approvals_count"] = int(count)
+        out[tid]["open_asks_count"] = int(count)
+        out[tid]["is_waiting"] = True
+        out[tid]["waiting_kind"] = "approval"
+
+    teammate_rows = (
+        await db.execute(
+            select(AgentJob.requester_thread_id)
+            .where(
+                AgentJob.owner_id == owner_id,
+                AgentJob.requester_thread_id.in_(thread_ids),
+                AgentJob.status.in_(("queued", "running", "waiting", "resume")),
+            )
+            .distinct()
+        )
+    ).scalars().all()
+    for tid in teammate_rows:
+        out[tid]["waiting_for_teammates"] = True
+
+    job_asks = (
+        await db.execute(
+            select(AgentJob.requester_thread_id, AgentJob.assignee_thread_id, AgentJob.reply)
+            .where(
+                AgentJob.owner_id == owner_id,
+                AgentJob.status == "needs_input",
+                AgentJob.question.is_not(None),
+                or_(
+                    AgentJob.requester_thread_id.in_(thread_ids),
+                    AgentJob.assignee_thread_id.in_(thread_ids),
+                ),
+            )
+        )
+    ).all()
+    for req_tid, ass_tid, reply in job_asks:
+        target = req_tid if reply == "wait" else (ass_tid or req_tid)
+        if target in out:
+            out[target]["is_waiting"] = True
+            out[target]["waiting_kind"] = out[target].get("waiting_kind") or "question"
+            out[target]["open_asks_count"] = out[target].get("open_asks_count", 0) + 1
+
+    work_asks = (
+        await db.execute(
+            select(WorkItem.thread_id)
+            .where(
+                WorkItem.owner_id == owner_id,
+                WorkItem.thread_id.in_(thread_ids),
+                WorkItem.archived.is_(False),
+                WorkItem.question_text.is_not(None),
+            )
+        )
+    ).scalars().all()
+    for tid in work_asks:
+        if tid in out:
+            out[tid]["is_waiting"] = True
+            out[tid]["waiting_kind"] = out[tid].get("waiting_kind") or "question"
+            out[tid]["open_asks_count"] = out[tid].get("open_asks_count", 0) + 1
+
+    return out
+
+
+async def mark_thread_seen(db: AsyncSession, owner_id: str, thread_id: int) -> bool:
+    """Record that the person opened this thread: advances last_read_seq to
+    last_seq and marks non-ask thread notifications as read."""
+    await begin_write(db)
+    thread = await db.get(Thread, thread_id)
+    if thread is None or thread.owner_id != owner_id:
+        await db.rollback()
+        return False
+    now = utcnow()
+    if thread.last_read_seq < thread.last_seq:
+        await db.execute(
+            update(Thread)
+            .where(Thread.id == thread_id)
+            .values(last_read_seq=Thread.last_seq, updated_at=Thread.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    await db.execute(
+        update(Notification)
+        .where(
+            Notification.owner_id == owner_id,
+            Notification.thread_id == thread_id,
+            Notification.read_at.is_(None),
+        )
+        .values(read_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    return True
 
 
 async def list_turns(db: AsyncSession, thread_id: int) -> list[Turn]:
@@ -255,6 +423,8 @@ def history_items(events: list[Event]) -> list[dict]:
         data = event.data or {}
         if event.type == "turn.started":
             items.append({"role": "user", "text": data.get("prompt_text", ""), "turn_id": event.turn_id})
+        elif event.type == "turn.steered":
+            items.append({"role": "user", "text": data.get("text", ""), "turn_id": event.turn_id})
         elif event.type == "assistant.message":
             items.append(
                 {
@@ -359,6 +529,8 @@ async def create_thread(
     job_id: int | None = None,
     room_id: int | None = None,
     effort: str | None = None,
+    pinned: bool = False,
+    folder_id: str | None = None,
     commit: bool = True,
 ) -> Thread:
     if not provider.strip():
@@ -384,6 +556,7 @@ async def create_thread(
         provider_state=provider_state,
         workspace_path=workspace_path,
         agent_id=agent_id, kind=kind, job_id=job_id, room_id=room_id,
+        pinned=pinned, folder_id=folder_id,
     )
     db.add(thread)
     await db.flush()
@@ -452,10 +625,25 @@ async def append_event(
     turn_id: int | None = None,
 ) -> Event:
     """Store one event with the thread's next seq and commit."""
-    await begin_write(db)
-    event = await _add_event(db, thread_id, type_, data, turn_id)
+    event = await add_event_in_transaction(db, thread_id, type_, data, turn_id=turn_id)
     await db.commit()
     return event
+
+
+async def add_event_in_transaction(
+    db: AsyncSession,
+    thread_id: int,
+    type_: str,
+    data: dict | None = None,
+    *,
+    turn_id: int | None = None,
+) -> Event:
+    """Add an event to the caller's current transaction without committing it.
+
+    This lets a domain change and its user-visible event become durable together.
+    """
+    await begin_write(db)
+    return await _add_event(db, thread_id, type_, data, turn_id)
 
 
 async def append_turn_event(
@@ -498,6 +686,8 @@ async def start_turn(
     owner_instance: str | None = None,
     attachments: list[dict] | None = None,
     origin: str | None = None,
+    person_id: int | None = None,
+    person_label: str | None = None,
 ) -> Turn:
     """Start the thread's next turn and store its `turn.started` event.
 
@@ -524,6 +714,8 @@ async def start_turn(
         owner_instance=owner_instance,
         engine_phase="preparing",
         origin=origin,
+        person_id=person_id,
+        person_label=person_label,
         heartbeat_at=now,
         started_at=now,
     )
@@ -535,9 +727,15 @@ async def start_turn(
         raise ThreadBusy(thread_id) from exc
     if thread.title is None:
         thread.title = make_title(prompt_text) or None
+    if thread.snoozed_until is not None:
+        thread.snoozed_until = None
+    if thread.closed_at is not None:
+        thread.closed_at = None
     started = {"prompt_text": prompt_text}
     if attachments:
         started["attachments"] = attachments
+    if person_label:
+        started["person"] = {"id": person_id, "label": person_label}
     await _add_event(db, thread_id, "turn.started", started, turn.id)
     await db.commit()
     return turn
@@ -779,20 +977,23 @@ async def create_approval(
 
 
 async def decide_approval(
-    db: AsyncSession, approval_id: str, decision: str, *, by: dict | None = None
+    db: AsyncSession, approval_id: str, decision: str, *, by: dict | None = None,
+    person_id: int | None = None, person_label: str | None = None,
 ) -> bool:
     """The person's decision. One statement: it wins only if the approval is
     still pending AND its turn is still running. False means nothing changed
     (decided already, cancelled, or the turn is no longer running) and the
     caller must answer 409 and authorize nothing. `by` is added to the
     `approval.resolved` event when something other than a person decided
-    (for example {"by": "saved_rule", "rule_id": 3}), so the chat can say so."""
+    (for example {"by": "saved_rule", "rule_id": 3}), so the chat can say so. A member who answered is
+    recorded on the approval and in the event (`person`), by the name they had then."""
     _check(decision, DECISIONS, "decision")
     await begin_write(db)
     updated = await db.execute(
         update(Approval)
         .where(Approval.id == approval_id, Approval.status == "pending", _turn_is_running())
-        .values(status=decision, decided_at=utcnow())
+        .values(status=decision, decided_at=utcnow(),
+                decided_by_person_id=person_id, decided_by_label=person_label)
         .returning(Approval.thread_id, Approval.turn_id)
         .execution_options(synchronize_session=False)
     )
@@ -802,7 +1003,10 @@ async def decide_approval(
         return False
     thread_id, turn_id = row
     await _add_event(
-        db, thread_id, "approval.resolved", {**(by or {}), "approval_id": approval_id, "status": decision}, turn_id
+        db, thread_id, "approval.resolved",
+        {**(by or {}), "approval_id": approval_id, "status": decision,
+         **({"person": {"id": person_id, "label": person_label}} if person_label else {})},
+        turn_id,
     )
     await db.commit()
     return True

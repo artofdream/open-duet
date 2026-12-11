@@ -108,6 +108,16 @@ def test_the_final_result_is_read():
     assert not parser.final.is_error and not parser.final.permission_denied
 
 
+def test_a_task_notification_result_is_not_the_end_of_the_turn():
+    notice = json.dumps({"type": "result", "is_error": False, "result": "", "num_turns": 0,
+                         "origin": {"kind": "task-notification"}})
+    answer = json.dumps({"type": "result", "is_error": False, "result": "done", "origin": {"kind": "human"}})
+    parser, _ = feed_all([notice])
+    assert parser.final is None and parser.usage is None
+    parser, _ = feed_all([notice, answer])
+    assert parser.final.text == "done"
+
+
 def test_an_error_result_and_denials_are_flagged():
     parser, _ = feed_all([json.dumps({"type": "result", "is_error": True, "result": "bad"})])
     assert parser.final.is_error
@@ -151,3 +161,23 @@ def test_multibyte_text_and_bytes_input_work():
 def test_bytes_with_a_carriage_return_are_accepted():
     parser, _ = feed_all([start().encode() + b"\r", delta("x").encode() + b"\r"])
     assert parser.text == "x"
+
+
+def _assistant_with_usage(message, usage, **extra):
+    return json.dumps({
+        "type": "assistant",
+        "message": {"id": message, "content": [{"type": "text", "text": "x"}], "usage": usage},
+        **extra,
+    })
+
+
+def test_the_turn_usage_carries_the_last_calls_context_size_not_the_sum():
+    parser = StreamNormalizer(max_text_bytes=10_000)
+    parser.feed(_assistant_with_usage("a", {"input_tokens": 1, "cache_read_input_tokens": 20_000, "cache_creation_input_tokens": 500}))
+    parser.feed(_assistant_with_usage("b", {"input_tokens": 1, "cache_read_input_tokens": 24_000, "cache_creation_input_tokens": 300}))
+    # A sub-agent's own conversation does not count toward this window.
+    parser.feed(_assistant_with_usage("c", {"input_tokens": 1, "cache_read_input_tokens": 90_000}, parent_tool_use_id="t1"))
+    parser.feed(json.dumps({"type": "result", "result": "ok", "usage": {
+        "input_tokens": 3, "output_tokens": 50, "cache_read_input_tokens": 134_000, "cache_creation_input_tokens": 800}}))
+    assert parser.usage["context_tokens"] == 24_301
+    assert parser.usage["cache_read_input_tokens"] == 134_000

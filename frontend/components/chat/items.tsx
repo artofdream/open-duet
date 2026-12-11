@@ -1,9 +1,14 @@
 "use client";
 
-import { Check, ChevronRight, Copy, Loader2, Square, X } from "lucide-react";
+import { Check, ChevronRight, Copy, CornerUpLeft, Ellipsis, GitBranch, Loader2, Pencil, Pin, PinOff, Quote, Reply, SmilePlus, Square, ThumbsDown, ThumbsUp, Volume2, X } from "lucide-react";
+import type { ReactionKind } from "@/lib/reactions";
+import { buildAnnotatedMessage, citationAttachment, createCitationTextSelector, splitMessageAnnotations, type CitationAttachment } from "@/lib/citations";
+import { Menu, MenuItem } from "@/components/ui/Menu";
+import { CitationBadge } from "./CitationUI";
 import { useState } from "react";
 import { canAlwaysAllow, isScreenInput } from "@/lib/approvals";
-import { isComputerTool, toolLabel } from "@/lib/computers";
+import { can } from "@/lib/permissions";
+import { hostMotionRequest, isComputerTool, isHostMotionTool, toolLabel } from "@/lib/computers";
 import { cn } from "@/lib/cn";
 import { failureNextStep, interruptedText, turnUsageText } from "@/lib/everyday";
 import { compactedLabel, recalledLabel } from "@/lib/memory";
@@ -11,9 +16,14 @@ import type { TranscriptItem } from "@/lib/transcript";
 import { useT } from "@/lib/use-i18n";
 import { toolRunSummary } from "@/lib/transcript-view";
 import { Button } from "@/components/ui/Button";
+import { useSession } from "../AuthGate";
 import { Markdown } from "./Markdown";
+import { useSpeechPlayback } from "./SpeakButton";
 import { copyToClipboard } from "@/lib/clipboard";
 import { MessageAttachments } from "./Attachments";
+import { canBranchFrom, canForkFrom } from "@/lib/branch-link";
+import { formatDateDivider, formatMessageTime } from "@/lib/relative-time";
+export { formatDateDivider, formatMessageTime };
 
 type Item<K extends TranscriptItem["kind"]> = Extract<TranscriptItem, { kind: K }>;
 
@@ -43,12 +53,20 @@ function LongText({ value }: { value: string }) {
   );
 }
 
-// Copies a message's text. Revealed on hover or keyboard focus, and always visible on touch screens.
-export function formatMessageTime(ts?: string | null): string | null {
-  if (!ts) return null;
-  const date = new Date(ts);
-  if (Number.isNaN(date.getTime())) return null;
-  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+export function DateDivider({ ts }: { ts: string }) {
+  const t = useT();
+  const label = formatDateDivider(ts, t);
+  if (!label) return null;
+  return (
+    <div className="relative my-3 flex items-center justify-center select-none" role="separator" aria-label={label}>
+      <div className="absolute inset-0 flex items-center" aria-hidden="true">
+        <div className="w-full border-t border-line/60" />
+      </div>
+      <span className="relative rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11px] font-medium text-muted shadow-2xs">
+        {label}
+      </span>
+    </div>
+  );
 }
 
 function CopyButton({ text, className }: { text: string; className?: string }) {
@@ -72,7 +90,7 @@ function CopyButton({ text, className }: { text: string; className?: string }) {
       aria-label={label}
       title={label}
       className={cn(
-        "inline-flex size-7 cursor-pointer items-center justify-center rounded-field text-faint opacity-0 transition-opacity duration-(--dur-fast) hover:bg-hover hover:text-ink focus-visible:opacity-100 group-hover/msg:opacity-100 touch:size-10 touch:opacity-100",
+        "inline-flex size-7 cursor-pointer items-center justify-center rounded-field text-muted transition-colors hover:bg-hover hover:text-ink touch:size-10",
         copied && "opacity-100 text-success",
         className,
       )}
@@ -82,25 +100,184 @@ function CopyButton({ text, className }: { text: string; className?: string }) {
   );
 }
 
-export function UserMessage({ item, threadId = null }: { item: Item<"user">; threadId?: number | null }) {
-  const timeStr = formatMessageTime(item.ts);
-  return (
-    <div className="group/msg flex flex-col items-end gap-1">
-      <MessageAttachments threadId={threadId} items={item.attachments ?? []} />
-      <div className="flex max-w-[88%] items-end gap-1.5 sm:max-w-[80%]">
-        {item.text && <CopyButton text={item.text} />}
-        <p className="min-w-0 whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-bubble px-4 py-2.5 text-[15px] leading-relaxed text-ink">
-          {item.text}
-        </p>
+export function UserMessage({
+  item,
+  threadId = null,
+  pinned = false,
+  onBranch,
+  onFork,
+  onReply,
+  onCite,
+  onTogglePin,
+  onNavigateSource,
+}: {
+  item: Item<"user">;
+  threadId?: number | null;
+  pinned?: boolean;
+  // Edit this message and resend it in a new branch; resolves false on failure.
+  onBranch?: (turnId: number, text: string) => Promise<boolean>;
+  onFork?: () => void;
+  onReply?: () => void;
+  onCite?: (citation: CitationAttachment) => void;
+  onTogglePin?: () => void;
+  onNavigateSource?: (itemKey: string, citation?: CitationAttachment) => boolean;
+}) {
+  const t = useT();
+  const timeStr = formatMessageTime(item.ts, t);
+  const parsed = splitMessageAnnotations(item.text);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(parsed.display || item.text);
+  const [busy, setBusy] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const canBranch = onBranch !== undefined && canBranchFrom(item);
+  const canFork = onFork !== undefined && canForkFrom(item);
+  if (editing && canBranch) {
+    const submit = async () => {
+      if (!draft.trim() || busy) return;
+      setBusy(true);
+      const nextText = buildAnnotatedMessage(draft, { replyTo: parsed.reply, citations: parsed.citations });
+      const ok = await onBranch(item.turnId as number, nextText);
+      setBusy(false);
+      if (ok) setEditing(false);
+    };
+    return (
+      <div className="flex flex-col items-end gap-2">
+        <textarea
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          rows={Math.min(8, Math.max(2, draft.split("\n").length))}
+          aria-label={t("branch.edit")}
+          className="w-full max-w-[88%] rounded-2xl border border-line bg-surface px-4 py-2.5 text-sm leading-relaxed text-ink sm:max-w-[80%]"
+        />
+        <div className="flex gap-2">
+          <Button variant="ghost" onClick={() => { setEditing(false); setDraft(parsed.display || item.text); }} disabled={busy}>
+            {t("branch.cancel")}
+          </Button>
+          <Button onClick={submit} disabled={busy || !draft.trim()}>
+            {t("branch.send")}
+          </Button>
+        </div>
       </div>
-      {timeStr && (
-        <time
-          dateTime={item.ts ?? undefined}
-          title={item.ts ? new Date(item.ts).toLocaleString() : undefined}
-          className="select-none px-1 text-[11px] text-muted/70 font-normal"
+    );
+  }
+  const citeSnippet = () => {
+    if (!onCite) return;
+    const raw = (parsed.display || item.text).trim();
+    if (!raw) return;
+    const sel = createCitationTextSelector(raw, 0, Math.min(raw.length, 400));
+    if (sel) onCite(citationAttachment({ threadId: String(threadId ?? 0), itemKey: item.key }, sel));
+  };
+  return (
+    <div data-message-key={item.key} className="group/msg flex flex-col items-end gap-1">
+      <MessageAttachments threadId={threadId} items={item.attachments ?? []} />
+      {parsed.reply && (
+        <button
+          type="button"
+          onClick={() => onNavigateSource?.(parsed.reply!.itemKey)}
+          className="flex max-w-[88%] cursor-pointer items-center gap-1.5 rounded-full border border-line/70 bg-surface px-2.5 py-0.5 text-[11px] text-muted hover:border-accent/50 hover:text-ink sm:max-w-[80%]"
+          title={parsed.reply.excerpt}
         >
-          {timeStr}
-        </time>
+          <CornerUpLeft size={11} className="shrink-0" aria-hidden="true" />
+          <span className="truncate">{parsed.reply.excerpt}</span>
+        </button>
+      )}
+      <div className="flex max-w-[88%] items-end gap-1 sm:max-w-[80%]">
+        <div
+          className={cn(
+            "mb-0.5 flex items-center gap-0.5 transition-opacity",
+            menuOpen ? "opacity-100" : "opacity-0 focus-within:opacity-100 group-hover/msg:opacity-100 touch:opacity-100",
+          )}
+        >
+          {onReply && (
+            <button
+              type="button"
+              onClick={onReply}
+              aria-label="Reply to message"
+              title="Reply"
+              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-field text-muted hover:bg-hover hover:text-ink touch:size-9"
+            >
+              <Reply size={14} aria-hidden="true" />
+            </button>
+          )}
+          {(parsed.display || item.text) && <CopyButton text={parsed.display || item.text} />}
+          {(canBranch || canFork || onCite || onTogglePin) && (
+            <Menu
+              align="end"
+              open={menuOpen}
+              onOpenChange={setMenuOpen}
+              trigger={
+                <button
+                  type="button"
+                  aria-label="More message actions"
+                  title="More"
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-field text-muted hover:bg-hover hover:text-ink touch:size-9"
+                >
+                  <Ellipsis size={14} aria-hidden="true" />
+                </button>
+              }
+            >
+              {onTogglePin && (
+                <MenuItem onSelect={onTogglePin} icon={pinned ? <PinOff size={14} /> : <Pin size={14} />}>
+                  {pinned ? "Unpin message" : "Pin message"}
+                </MenuItem>
+              )}
+              {canFork && (
+                <MenuItem onSelect={onFork} icon={<GitBranch size={14} />}>
+                  Branch side by side
+                </MenuItem>
+              )}
+              {onCite && (
+                <MenuItem onSelect={citeSnippet} icon={<Quote size={14} />}>
+                  Cite quote
+                </MenuItem>
+              )}
+              {canBranch && (
+                <MenuItem onSelect={() => { setDraft(parsed.display || item.text); setEditing(true); }} icon={<Pencil size={14} />}>
+                  {t("branch.edit")}
+                </MenuItem>
+              )}
+            </Menu>
+          )}
+        </div>
+        {parsed.display && (
+          <p
+            data-citation-source={item.key}
+            data-citation-thread={String(threadId ?? 0)}
+            className="min-w-0 whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-bubble px-4 py-2.5 text-sm leading-relaxed text-ink"
+          >
+            {parsed.display}
+          </p>
+        )}
+      </div>
+      {parsed.citations.length > 0 && (
+        <div className="flex max-w-[88%] flex-wrap justify-end gap-1.5 sm:max-w-[80%]">
+          {parsed.citations.map((citation) => (
+            <CitationBadge
+              key={citation.id}
+              citation={citation}
+              onNavigate={() => onNavigateSource?.(citation.source.itemKey, citation) ?? false}
+            />
+          ))}
+        </div>
+      )}
+      {(timeStr || item.person || pinned) && (
+        <div className="flex items-center gap-1.5 px-1">
+          {pinned && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-inset px-2 py-0.5 text-[11px] font-medium text-muted">
+              <Pin size={10} className="text-accent" aria-hidden="true" />
+              Pinned
+            </span>
+          )}
+          {(timeStr || item.person) && (
+            <time
+              dateTime={item.ts ?? undefined}
+              title={item.ts ? new Date(item.ts).toLocaleString() : undefined}
+              className="select-none text-[11px] text-muted/70 font-normal"
+            >
+              {[item.person, timeStr].filter(Boolean).join(" · ")}
+            </time>
+          )}
+        </div>
       )}
       {item.skills && item.skills.length > 0 && (
         <p className="max-w-[88%] break-words text-xs text-muted sm:max-w-[80%]">
@@ -112,33 +289,203 @@ export function UserMessage({ item, threadId = null }: { item: Item<"user">; thr
 }
 
 export function AssistantMessage({
+  itemKey = undefined,
   text,
   incomplete = false,
   live = false,
   ts = null,
+  pinned = false,
+  reaction = null,
+  onReact,
+  onReply,
+  onFork,
+  onCite,
+  onTogglePin,
+  disabled = false,
+  threadId = null,
+  workspacePath = null,
 }: {
+  itemKey?: string;
   text: string;
   incomplete?: boolean;
   live?: boolean;
   ts?: string | null;
+  pinned?: boolean;
+  reaction?: ReactionKind | null;
+  onReact?: (reaction: ReactionKind) => void;
+  onReply?: () => void;
+  onFork?: () => void;
+  onCite?: (citation: CitationAttachment) => void;
+  onTogglePin?: () => void;
+  disabled?: boolean;
+  threadId?: number | null;
+  workspacePath?: string | null;
 }) {
-  const timeStr = formatMessageTime(ts);
+  const t = useT();
+  const timeStr = formatMessageTime(ts, t);
+  const [reactOpen, setReactOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const speech = useSpeechPlayback(text);
+  const citeWhole = () => {
+    if (!onCite || !itemKey) return;
+    const raw = text.trim();
+    if (!raw) return;
+    const sel = createCitationTextSelector(raw, 0, Math.min(raw.length, 400));
+    if (sel) onCite(citationAttachment({ threadId: String(threadId ?? 0), itemKey }, sel));
+  };
   return (
-    <div className="group/msg max-w-full text-[15px] leading-relaxed">
-      <Markdown text={text} />
-      {live && <span aria-hidden="true" className="animate-pulse text-muted motion-reduce:animate-none">▍</span>}
+    <div data-message-key={itemKey} className="group/msg max-w-full text-sm leading-relaxed">
+      <div
+        data-citation-source={!live ? itemKey : undefined}
+        data-citation-thread={!live ? String(threadId ?? 0) : undefined}
+        className="w-fit max-w-full rounded-2xl rounded-bl-md border border-line/70 bg-raised px-4 py-2.5 text-ink shadow-card"
+      >
+        <Markdown text={text} threadId={live ? null : threadId} workspacePath={live ? null : workspacePath} />
+        {live && <span aria-hidden="true" className="ml-0.5 inline-block animate-pulse text-muted motion-reduce:animate-none">▍</span>}
+      </div>
       {!live && text && (
-        <div className="-ml-1 mt-1 flex items-center gap-2">
-          <CopyButton text={text} />
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {pinned && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-inset px-2 py-0.5 text-[11px] font-medium text-muted">
+              <Pin size={10} className="text-accent" aria-hidden="true" />
+              Pinned
+            </span>
+          )}
           {timeStr && (
             <time
               dateTime={ts ?? undefined}
               title={ts ? new Date(ts).toLocaleString() : undefined}
-              className="select-none text-[11px] text-muted/70 font-normal"
+              className="select-none px-0.5 text-[11px] text-muted/70 font-normal"
             >
               {timeStr}
             </time>
           )}
+          <div className={cn(
+            "flex items-center gap-0.5 transition-opacity",
+            reaction || reactOpen || menuOpen || speech.busy
+              ? "opacity-100"
+              : "opacity-0 focus-within:opacity-100 group-hover/msg:opacity-100 touch:opacity-100",
+          )}>
+            {onReply && (
+              <button
+                type="button"
+                onClick={onReply}
+                aria-label="Reply to message"
+                title="Reply"
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-field text-muted transition-colors hover:bg-hover hover:text-ink touch:size-9"
+              >
+                <Reply size={14} aria-hidden="true" />
+              </button>
+            )}
+            {onReact && (
+              <div className="relative flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setReactOpen((v) => !v)}
+                  disabled={disabled}
+                  aria-label="React to message"
+                  aria-expanded={reactOpen}
+                  title="React"
+                  className={cn(
+                    "inline-flex size-7 cursor-pointer items-center justify-center rounded-field text-xs transition-colors touch:size-9",
+                    reaction === "thumbs_up"
+                      ? "bg-success/20 text-success font-medium"
+                      : reaction === "thumbs_down"
+                        ? "bg-danger/20 text-danger font-medium"
+                        : "text-muted hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50",
+                  )}
+                >
+                  {reaction === "thumbs_up" ? (
+                    <ThumbsUp size={14} aria-hidden="true" className="fill-current" />
+                  ) : reaction === "thumbs_down" ? (
+                    <ThumbsDown size={14} aria-hidden="true" className="fill-current" />
+                  ) : (
+                    <SmilePlus size={14} aria-hidden="true" />
+                  )}
+                </button>
+                {reactOpen && (
+                  <div className="flex items-center gap-0.5 rounded-full border border-line bg-raised px-1 py-0.5 shadow-sm">
+                    <button
+                      type="button"
+                      onClick={() => { setReactOpen(false); onReact("thumbs_up"); }}
+                      disabled={disabled}
+                      aria-label={t("chat.reaction.replyThumbsUp")}
+                      aria-pressed={reaction === "thumbs_up"}
+                      title={t("chat.reaction.replyThumbsUp")}
+                      className={cn(
+                        "inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-xs transition-colors",
+                        reaction === "thumbs_up" ? "bg-success/20 text-success" : "text-muted hover:bg-hover hover:text-ink",
+                      )}
+                    >
+                      <ThumbsUp size={13} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setReactOpen(false); onReact("thumbs_down"); }}
+                      disabled={disabled}
+                      aria-label={t("chat.reaction.replyThumbsDown")}
+                      aria-pressed={reaction === "thumbs_down"}
+                      title={t("chat.reaction.replyThumbsDown")}
+                      className={cn(
+                        "inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-xs transition-colors",
+                        reaction === "thumbs_down" ? "bg-danger/20 text-danger" : "text-muted hover:bg-hover hover:text-ink",
+                      )}
+                    >
+                      <ThumbsDown size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            <CopyButton text={text} />
+            <Menu
+              align="start"
+              open={menuOpen}
+              onOpenChange={setMenuOpen}
+              trigger={
+                <button
+                  type="button"
+                  aria-label="More message actions"
+                  title="More"
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-field text-muted transition-colors hover:bg-hover hover:text-ink touch:size-9"
+                >
+                  <Ellipsis size={14} aria-hidden="true" />
+                </button>
+              }
+            >
+              <MenuItem
+                onSelect={speech.toggle}
+                icon={
+                  speech.phase === "loading" ? (
+                    <Loader2 size={14} className="animate-spin motion-reduce:animate-none" />
+                  ) : speech.phase === "playing" ? (
+                    <Square size={13} className="fill-current text-accent" />
+                  ) : (
+                    <Volume2 size={14} />
+                  )
+                }
+              >
+                {speech.label}
+              </MenuItem>
+              {onTogglePin && (
+                <MenuItem onSelect={onTogglePin} icon={pinned ? <PinOff size={14} /> : <Pin size={14} />}>
+                  {pinned ? "Unpin message" : "Pin message"}
+                </MenuItem>
+              )}
+              {onFork && (
+                <MenuItem onSelect={onFork} icon={<GitBranch size={14} />}>
+                  Branch side by side
+                </MenuItem>
+              )}
+              {onCite && itemKey && (
+                <MenuItem onSelect={citeWhole} icon={<Quote size={14} />}>
+                  Cite quote
+                </MenuItem>
+              )}
+            </Menu>
+          </div>
+          {speech.note && <span role="status" className="text-[11px] font-normal text-muted/80">{speech.note}</span>}
+          {speech.error && <span role="alert" className="text-[11px] font-normal text-danger">{speech.error}</span>}
         </div>
       )}
       {incomplete && <p className="mt-1 text-xs text-muted">This message stopped before it was finished.</p>}
@@ -163,7 +510,7 @@ export function ToolStep({ item }: { item: Item<"tool"> }) {
         <span className={cn("inline-flex w-4 shrink-0 justify-center", step.color)} role="img" aria-label={step.label}>
           {step.icon}
         </span>
-        {isComputerTool(item.name) && <ComputerBadge />}
+        {isComputerTool(item.name) && !isHostMotionTool(item.name) && <ComputerBadge />}
         <span className="font-mono text-ink">{item.name}</span>
         <span className="min-w-0 flex-1 truncate text-muted">{item.summary}</span>
         <ChevronRight size={14} aria-hidden="true" className="shrink-0 text-faint transition-transform group-open:rotate-90" />
@@ -210,11 +557,11 @@ export function ToolRun({ tools }: { tools: Item<"tool">[] }) {
 }
 
 const APPROVAL_LABEL: Record<Item<"approval">["status"], string> = {
-  pending: "Waiting for you",
-  allowed: "Allowed",
-  denied: "Denied",
-  expired: "Expired: nobody answered in time, so it did not run",
-  cancelled: "Cancelled: the run ended before it was answered",
+  pending: "approval.waiting",
+  allowed: "approval.allowed",
+  denied: "approval.denied",
+  expired: "approval.expired",
+  cancelled: "approval.cancelled",
 };
 
 // What became of "Always allow this command" on this card: the saved rule
@@ -241,6 +588,10 @@ export function ApprovalCard({
   onUndo?: (ruleId: number) => void;
 }) {
   const t = useT();
+  const { session } = useSession();
+  // A member may be limited to some answers; a device or the desktop app is not.
+  const mayAnswer = can(session?.permissions, "approve");
+  const mayRemember = can(session?.permissions, "rules");
   const pending = item.status === "pending";
   // A decided card is one line; the input it was asked about is behind the arrow.
   const [open, setOpen] = useState(false);
@@ -258,12 +609,11 @@ export function ApprovalCard({
     >
       {pending ? (
         <p className="text-xs font-medium text-ink">
-        {isComputerTool(item.tool) && <ComputerBadge />}
+        {isComputerTool(item.tool) && !isHostMotionTool(item.tool) && <ComputerBadge />}
         {pending ? (
           isComputerTool(item.tool) ? (
             <>
-              {screenInput ? "Let your agent use this computer’s screen, keyboard and browser for this turn." : <>Your agent wants to {toolLabel(item.tool)}, an isolated machine, not this one.</>} It will not run
-              until you allow it.
+              {screenInput ? t("approval.computerRequest") : isHostMotionTool(item.tool) ? hostMotionRequest(item.tool) : t("approval.isolatedRequest")} {t("approval.waitUntilAllowed")}
             </>
           ) : (
             <>
@@ -275,14 +625,14 @@ export function ApprovalCard({
           <>
             <span className="font-mono">{item.tool}</span>:{" "}
             {byRule && item.status === "allowed"
-              ? "Allowed by a saved rule, without asking"
+              ? t("approval.allowSaved")
               : item.resolvedBy === "computer_read"
-                ? "Allowed without asking: reading inside the agent's computer"
+                ? t("approval.allowComputerRead")
                 : item.resolvedBy === "accept_edits"
-                  ? "Allowed without asking: edits are accepted"
+                  ? t("approval.acceptedEdits")
                   : item.resolvedBy === "plan_mode"
-                    ? "Refused: plan only changes nothing"
-                    : APPROVAL_LABEL[item.status]}
+                    ? t("approval.planRefused")
+                    : t(APPROVAL_LABEL[item.status])}
             {!pending && item.summary && <span className="font-mono text-faint"> · {item.summary}</span>}
           </>
         )}
@@ -299,31 +649,31 @@ export function ApprovalCard({
             {item.status === "allowed" ? <Check size={13} /> : <X size={13} />}
           </span>
           <span className="min-w-0 flex-1 truncate">
-        {isComputerTool(item.tool) && <ComputerBadge />}
+        {isComputerTool(item.tool) && !isHostMotionTool(item.tool) && <ComputerBadge />}
             {pending ? (
               isComputerTool(item.tool) ? (
                 <>
-                  {screenInput ? "Let your agent use this computer’s screen, keyboard and browser for this turn." : <>Your agent wants to {toolLabel(item.tool)}, an isolated machine, not this one.</>} It will not run
+                  {screenInput ? "Let your agent use this computer’s screen, keyboard and browser for this turn." : isHostMotionTool(item.tool) ? hostMotionRequest(item.tool) : <>Your agent wants to {toolLabel(item.tool)}, an isolated machine, not this one.</>} It will not run
                   until you allow it.
                 </>
               ) : (
                 <>
-                  Your agent wants to use <span className="font-mono">{item.tool}</span>. It will not run
-                  until you allow it.
+                  {t("approval.toolRequest", { tool: item.tool })} {t("approval.waitUntilAllowed")}
                 </>
               )
             ) : (
               <>
                 <span className="font-mono">{item.tool}</span>:{" "}
                 {byRule && item.status === "allowed"
-                  ? "Allowed by a saved rule, without asking"
+                  ? t("approval.allowSaved")
                   : item.resolvedBy === "computer_read"
-                    ? "Allowed without asking: reading inside the agent's computer"
+                    ? t("approval.allowComputerRead")
                     : item.resolvedBy === "accept_edits"
-                      ? "Allowed without asking: edits are accepted"
+                      ? t("approval.acceptedEdits")
                       : item.resolvedBy === "plan_mode"
-                        ? "Refused: plan only changes nothing"
-                        : APPROVAL_LABEL[item.status]}
+                        ? t("approval.planRefused")
+                        : t(APPROVAL_LABEL[item.status])}
+                {item.resolvedPerson && <span className="text-faint"> · by {item.resolvedPerson}</span>}
                 {!pending && item.summary && <span className="font-mono text-faint"> · {item.summary}</span>}
               </>
             )}
@@ -343,32 +693,37 @@ export function ApprovalCard({
           ))}
         </dl>
       )}
-      {pending && (
+      {pending && !mayAnswer && (
+        <p className="text-xs text-muted">Waiting for someone who may answer commands. Ask an admin if that should be you.</p>
+      )}
+      {pending && mayAnswer && (
         <div className="flex flex-wrap gap-2">
-          <Button variant="primary" onClick={() => onAnswer("allow")} disabled={answering}>
-            {screenInput ? "Allow this turn" : "Allow"}
+          <Button variant="primary" onClick={() => onAnswer("allow")} disabled={answering} title="Allow with thumbs up">
+            <ThumbsUp size={13} className="mr-1.5 inline" aria-hidden="true" />
+            {screenInput ? t("approval.allowThisTurn") : t("approval.allow")}
           </Button>
-          {rememberable && (
+          {rememberable && mayRemember && (
             <Button
               onClick={() => onAnswer("allow", true)}
               disabled={answering}
-              title="Allow it now, and run exactly this command in this folder without asking from now on"
+              title={t("approval.alwaysAllowHint")}
             >
-              Always allow this command
+              {t("approval.alwaysAllow")}
             </Button>
           )}
-          <Button onClick={() => onAnswer("deny")} disabled={answering}>
-            Deny
+          <Button onClick={() => onAnswer("deny")} disabled={answering} title="Deny with thumbs down">
+            <ThumbsDown size={13} className="mr-1.5 inline" aria-hidden="true" />
+            {t("approval.deny")}
           </Button>
         </div>
       )}
-      {!pending && remembered?.error && <p className="text-xs text-muted">Allowed this once only: {remembered.error}.</p>}
-      {!pending && undone && <p className="text-xs text-muted">No longer always allowed. Next time it asks again.</p>}
+      {!pending && remembered?.error && <p className="text-xs text-muted">{t("approval.allowedOnce", { error: remembered.error })}</p>}
+      {!pending && undone && <p className="text-xs text-muted">{t("approval.noLongerAlwaysAllowed")}</p>}
       {!pending && savedRuleId != null && !undone && onUndo && (
         <p className="flex flex-wrap items-center gap-2 text-xs text-muted">
-          {remembered?.ruleId != null ? "Always allowed in this folder from now on." : "A saved rule allows this command."}
+          {remembered?.ruleId != null ? t("approval.alwaysAllowedHere") : t("approval.savedRuleAllows")}
           <button onClick={() => onUndo(savedRuleId)} className="cursor-pointer underline hover:text-ink">
-            {remembered?.ruleId != null ? "Undo" : "Stop always allowing"}
+            {remembered?.ruleId != null ? t("common.undo") : t("approval.stopAlwaysAllowing")}
           </button>
         </p>
       )}
@@ -384,7 +739,22 @@ const END_TEXT: Record<Item<"turn_end">["status"], (item: Item<"turn_end">) => s
   interrupted: (i) => interruptedText(i.reason, i.replay),
 };
 
-export function TurnEnd({ item }: { item: Item<"turn_end"> }) {
+export function TurnEnd({
+  item,
+  onContinue,
+  continueDisabled = false,
+}: {
+  item: Item<"turn_end">;
+  // Offered only on the latest stopped turn; resolves false when the message could not be sent.
+  onContinue?: () => Promise<boolean>;
+  continueDisabled?: boolean;
+}) {
+  const [continuing, setContinuing] = useState<"idle" | "sending" | "sent" | "error">("idle");
+  const proceed = async () => {
+    if (!onContinue || continuing === "sending" || continuing === "sent") return;
+    setContinuing("sending");
+    setContinuing((await onContinue()) ? "sent" : "error");
+  };
   const message = END_TEXT[item.status](item);
   const usage = item.status === "completed" || item.usage ? turnUsageText(item.usage) : null;
   const next = item.status === "failed" ? failureNextStep(item.errorCode) : null;
@@ -398,6 +768,15 @@ export function TurnEnd({ item }: { item: Item<"turn_end"> }) {
         >
           <p className={cn("whitespace-pre-wrap break-words", bad && "text-danger")}>{message}</p>
           {next && <p className="mt-1 text-xs text-muted">{next}</p>}
+          {onContinue && continuing !== "sent" && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button size="sm" loading={continuing === "sending"} disabled={continueDisabled} onClick={() => void proceed()}>
+                Continue
+              </Button>
+              {continuing === "error" && <span role="alert" className="text-xs text-danger">Could not send that now. Press Continue to try again.</span>}
+            </div>
+          )}
+          {continuing === "sent" && <p className="mt-1 text-xs text-muted">Asked to continue.</p>}
         </div>
       )}
       {usage && (

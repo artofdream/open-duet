@@ -2,8 +2,8 @@
 
 A provider knows how to make, wake, sleep and remove one isolated machine for
 an agent, how to report what it finds, and how the agent's tools reach it (an
-MCP server launch). Docker provides local computers and Boat provides cloud
-computers in the Desktop app. A remote server over SSH remains a future
+MCP server launch). Docker provides local computers; Boat, Muapi and boxd
+provide cloud computers in the Desktop app. A remote server over SSH remains a future
 provider (docs/COMPUTERS.md).
 
 Every method is synchronous and may block on the docker CLI: callers run them
@@ -19,6 +19,12 @@ from typing import Protocol
 
 from app.computers import docker_cli
 from app.computers.docker_cli import Spec
+
+
+# Providers that run a computer in a remote cloud and are driven through the
+# local provider-tool bridge (as opposed to local Docker). Their tool calls go
+# through the local backend (`/computers/{id}/provider-tool`), which holds the key.
+CLOUD_PROVIDERS = frozenset({"boat", "muapi", "boxd"})
 
 
 class ComputerError(Exception):
@@ -39,6 +45,8 @@ class Health:
     hosted: bool = False
     # True when agents here can use a browser on this machine (settings.LOCAL_BROWSER_ENABLED).
     browser_local: bool = False
+    # True inside a dedicated always-on single-owner cloud-home container.
+    cloud_home: bool = False
 
 
 @dataclass
@@ -274,7 +282,7 @@ class DockerProvider:
         if current.state == "missing":
             return
         if current.state == "foreign":
-            raise ComputerError(current.problem or "That container was not made by open-dots.", "computer_foreign")
+            raise ComputerError(current.problem or "That container was not made by suparagent.", "computer_foreign")
         self._must(["rm", "-f", spec.name], "remove the computer")
 
     def update_limits(self, spec: Spec) -> None:
@@ -332,7 +340,7 @@ def _status_of(detail: dict, spec: Spec) -> Status:
     ):
         return Status(
             "foreign",
-            problem=f"A container named {spec.name} exists but was not made by open-dots for this agent. "
+            problem=f"A container named {spec.name} exists but was not made by suparagent for this agent. "
             "Remove or rename it in Docker.",
             **common,
         )

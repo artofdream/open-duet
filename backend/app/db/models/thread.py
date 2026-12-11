@@ -1,7 +1,8 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Identity, Index, String, text, func
+from sqlalchemy import BigInteger, Boolean, Identity, Index, String, text, func
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.sql import expression
 
 from app.db.base import Base
 from app.db.types import BigIntPK, JSONValue, UTCDateTime
@@ -22,6 +23,7 @@ class Thread(Base):
     __tablename__ = "thread"
     __table_args__ = (
         Index("ix_thread_owner_listing", "owner_id", "archived_at", "updated_at"),
+        Index("ix_thread_agent_listing", "agent_id", "archived_at", "updated_at"),
         # Two threads can never share one provider session.
         Index(
             "uq_thread_provider_session",
@@ -59,6 +61,16 @@ class Thread(Base):
     last_seq: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default="0"
     )
+    # Last event sequence number the person opened or read in this thread.
+    last_read_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    pinned: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=expression.false()
+    )
+    folder_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    snoozed_until: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     archived_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime, server_default=func.now(), nullable=False
@@ -70,3 +82,9 @@ class Thread(Base):
     @property
     def effort(self) -> str | None:
         return (self.provider_state or {}).get('effort') if isinstance(self.provider_state, dict) else None
+
+    @property
+    def branched_from_thread_id(self) -> int | None:
+        origin = (self.provider_state or {}).get("branched_from") if isinstance(self.provider_state, dict) else None
+        value = origin.get("thread_id") if isinstance(origin, dict) else None
+        return value if isinstance(value, int) else None

@@ -124,6 +124,9 @@ class StreamNormalizer:
     # What the CLI reported about itself and the run, for the stored turn.
     model: str | None = None
     usage: dict | None = None
+    # The prompt size of the latest model call in the main conversation: what the context window actually holds.
+    # The turn's `result` usage adds up every call of the turn, so it cannot tell that.
+    last_context_tokens: int | None = None
     # A usage or rate limit refusing this account, as the CLI reported it
     # (`rate_limit_event` with status "rejected"): when it resets (epoch
     # seconds) and which window, when said.
@@ -185,6 +188,7 @@ class StreamNormalizer:
         if kind == "assistant" and self._api_error(event):
             return []
         if kind == "assistant":
+            self._note_context(event)
             self._tool_uses(event)
             chunks = self._assistant(event)
             self._complete_message(event)
@@ -406,8 +410,30 @@ class StreamNormalizer:
         self._snapshot_seen[key] = snapshot if snapshot.startswith(previous) else previous + snapshot
         return self._append(new_text) if new_text else []
 
+    def _note_context(self, event: dict) -> None:
+        if event.get("parent_tool_use_id"):
+            return  # a sub-agent's own conversation
+        message = event.get("message")
+        raw = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(raw, dict):
+            return
+        total = 0
+        for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+            value = raw.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                total += value
+        if total > 0:
+            self.last_context_tokens = total
+
     def _result(self, event: dict) -> None:
+        origin = event.get("origin")
+        if isinstance(origin, dict) and origin.get("kind") == "task-notification":
+            # A resumed session whose background task finished prints an empty result for that notice before it
+            # starts our prompt. It is not the answer to this turn, so it must not end it.
+            return
         self.usage = _usage_of(event)
+        if self.last_context_tokens and self.usage is not None:
+            self.usage["context_tokens"] = self.last_context_tokens
         text = event.get("result")
         denials = event.get("permission_denials")
         self.final = FinalResult(

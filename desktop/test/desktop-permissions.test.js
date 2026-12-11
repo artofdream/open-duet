@@ -2,14 +2,14 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { registerDesktopPermissions } = require("../src/desktop-permissions");
 
-function setup(platform = "darwin") {
+function setup(platform = "darwin", requestScreenAccess) {
   let handler;
   const panes = [];
   const mainFrame = { url: "http://127.0.0.1:1234/onboarding/" };
   const webContents = { mainFrame };
   const event = { sender: webContents, senderFrame: mainFrame };
   const prefs = { isTrustedAccessibilityClient: prompt => { assert.equal(prompt, false); return false; }, getMediaAccessStatus: () => "denied" };
-  registerDesktopPermissions({ ipcMain: { handle: (_, fn) => { handler = fn; } }, systemPreferences: prefs, openExternal: async url => panes.push(url), getWindow: () => ({ webContents }), getOrigin: () => "http://127.0.0.1:1234", platform });
+  registerDesktopPermissions({ ipcMain: { handle: (_, fn) => { handler = fn; } }, systemPreferences: prefs, openExternal: async url => panes.push(url), getWindow: () => ({ webContents }), getOrigin: () => "http://127.0.0.1:1234", requestScreenAccess, platform });
   return { handler, event, panes, prefs };
 }
 
@@ -44,4 +44,21 @@ test("non-Mac builds report unavailable without invoking OS permission APIs", as
   const { handler, event, panes } = setup("win32");
   assert.equal((await handler(event, "accessibility")).supported, false);
   assert.deepEqual(panes, []);
+});
+
+test("opening Screen Recording first makes one capture attempt so the app is listed; reads and Accessibility do not", async () => {
+  let attempts = 0;
+  const { handler, event, panes } = setup("darwin", async () => { attempts += 1; });
+  await handler(event);
+  await handler(event, "accessibility");
+  assert.equal(attempts, 0);
+  await handler(event, "screen_recording");
+  assert.equal(attempts, 1);
+  assert.ok(panes[panes.length - 1].endsWith("Privacy_ScreenCapture"));
+});
+
+test("a failed capture attempt still opens the Screen Recording pane", async () => {
+  const { handler, event, panes } = setup("darwin", async () => { throw new Error("denied"); });
+  await handler(event, "screen_recording");
+  assert.ok(panes[0].endsWith("Privacy_ScreenCapture"));
 });

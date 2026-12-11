@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, type ApplicationSetting, type ApprovalMode, type DesktopSettings, type Engine } from "@/lib/api";
-import { APPROVAL_MODES, modelLabel } from "@/lib/agents";
+import { approvalModesForProvider, modelLabel } from "@/lib/agents";
 import { EngineSettings } from "./EngineSettings";
 import { EngineModelFields } from "./chat/EngineModelFields";
 import { firstReadyEngine } from "@/lib/engines";
@@ -11,8 +11,9 @@ import { Button } from "./ui/Button";
 import { Checkbox } from "./ui/Checkbox";
 import { Field, Input, Select } from "./ui/Input";
 import { Stepper } from "./ui/Stepper";
+import { ChooseTeam } from "./chat/ChooseTeam";
 
-const STEPS = ["Engine", "Workspace", "Approvals", "Ready"];
+const STEPS = ["Engine", "Workspace", "Approvals", "Team", "Ready"];
 
 export function DesktopSetup({ settings, onSaved, onFinished }: {
   settings: DesktopSettings;
@@ -32,6 +33,7 @@ export function DesktopSetup({ settings, onSaved, onFinished }: {
   const [leadsTeam, setLeadsTeam] = useState(true);
   const [existing, setExisting] = useState<{ id: number; name: string; provider: string }[]>([]);
   const [leadPick, setLeadPick] = useState("");
+  const [hiredCount, setHiredCount] = useState(0);
   const [createdAgentId, setCreatedAgentId] = useState<number | undefined>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -54,8 +56,8 @@ export function DesktopSetup({ settings, onSaved, onFinished }: {
   const browse = async () => {
     setError(null); setBusy(true);
     try {
-      if (!window.openDots) throw new Error("Folder selection is available in the desktop app.");
-      const selected = await window.openDots.choosePath("folder");
+      if (!window.suparagent) throw new Error("Folder selection is available in the desktop app.");
+      const selected = await window.suparagent.choosePath("folder");
       if (selected !== null) setWorkspace(selected);
     } catch (err) { setError(err instanceof Error ? err.message : "Could not choose a folder."); }
     finally { setBusy(false); }
@@ -100,7 +102,7 @@ export function DesktopSetup({ settings, onSaved, onFinished }: {
   return (
     <section aria-label="First-run setup" className="space-y-5 rounded-card border border-line bg-raised p-5">
       <div>
-        <h2 className="text-heading font-semibold">Welcome to Open Duet</h2>
+        <h2 className="text-heading font-semibold">Welcome to Suparagent</h2>
         <p className="mt-2 text-sm text-muted">Choose how your agents work on this computer. You can change these choices in Settings and Agents.</p>
       </div>
       <Stepper steps={STEPS} current={step} />
@@ -113,7 +115,7 @@ export function DesktopSetup({ settings, onSaved, onFinished }: {
             <details>
               <summary className="cursor-pointer text-sm underline">Advanced: engine and model</summary>
               <div className="mt-3">
-                <EngineModelFields engines={engines} provider={provider} model={model} disabled={busy} onChange={(nextProvider, nextModel) => { setProvider(nextProvider); setModel(nextModel); }} />
+                <EngineModelFields engines={engines} provider={provider} model={model} disabled={busy} showEffort={false} onChange={(nextProvider, nextModel) => { setProvider(nextProvider); setModel(nextModel); if (!approvalModesForProvider(nextProvider).some((option) => option.value === mode)) setMode("ask"); }} />
               </div>
             </details>
           )}
@@ -157,7 +159,7 @@ export function DesktopSetup({ settings, onSaved, onFinished }: {
           )}
           <fieldset className="space-y-2" disabled={busy || !createAgent}>
             <legend className="mb-2 text-sm font-medium">Starter agent approval mode</legend>
-            {APPROVAL_MODES.map((option) => (
+            {approvalModesForProvider(provider).map((option) => (
               <label key={option.value} className="flex items-start gap-2 text-sm">
                 <input type="radio" name="setup-approval" value={option.value} checked={mode === option.value} onChange={() => setMode(option.value)} className="mt-0.5 accent-(--accent)" />
                 <span>{option.label}<span className="mt-1 block text-xs text-muted">{option.description}</span></span>
@@ -168,6 +170,20 @@ export function DesktopSetup({ settings, onSaved, onFinished }: {
         </div>
       )}
 
+      {step === 3 && (
+        <div className="space-y-3 text-sm">
+          <h3 className="text-title font-semibold">Choose your team</h3>
+          <ChooseTeam
+            provider={provider || undefined}
+            model={model}
+            skipLabel="Skip this step"
+            onSkip={() => go(1)}
+            onHired={(receipt) => setHiredCount(receipt.workers.length)}
+            onUndone={() => setHiredCount(0)}
+          />
+        </div>
+      )}
+
       {step === last && (
         <div className="space-y-3 text-sm">
           <h3 className="text-title font-semibold">Ready to start</h3>
@@ -175,7 +191,8 @@ export function DesktopSetup({ settings, onSaved, onFinished }: {
             <SummaryRow label="Engine" value={`${engine?.label ?? provider} · ${modelLabel(model)}`} />
             <SummaryRow label="Workspace root" value={workspace.trim() || "App default"} />
             <SummaryRow label="Local tools" value={tools ? "on" : "off"} />
-            <SummaryRow label="Agent" value={createAgent ? `Create ${agentName.trim()} with ${APPROVAL_MODES.find((item) => item.value === mode)?.label}.` : "Use your existing agents, or start a plain chat."} />
+            <SummaryRow label="Ready-made workers" value={hiredCount > 0 ? `${hiredCount} added, routines paused` : "None added"} />
+            <SummaryRow label="Agent" value={createAgent ? `Create ${agentName.trim()} with ${approvalModesForProvider(provider).find((item) => item.value === mode)?.label}.` : "Use your existing agents, or start a plain chat."} />
           </dl>
         </div>
       )}

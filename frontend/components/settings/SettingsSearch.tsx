@@ -1,5 +1,6 @@
 "use client";
 
+import { Search, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { SETTINGS_PAGES } from "@/lib/settings-nav";
@@ -60,25 +61,38 @@ export function SettingsSearch() {
   };
 
   return (
-    <div className="relative z-10">
+    <div className="relative z-20">
       <label htmlFor={`${listId}-input`} className="sr-only">Search settings</label>
-      <input
-        id={`${listId}-input`}
-        role="combobox"
-        aria-expanded={queryActive}
-        aria-controls={queryActive ? listId : undefined}
-        aria-activedescendant={activeDescendant}
-        aria-autocomplete="list"
-        autoComplete="off"
-        value={query}
-        onChange={(event) => { setQuery(event.target.value); setActive(0); }}
-        onKeyDown={onKeyDown}
-        placeholder="Search settings"
-        className="w-full rounded-field border border-line bg-inset px-3 py-2.5 text-sm text-ink placeholder:text-faint focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent touch:text-base"
-      />
+      <div className="relative flex items-center">
+        <Search size={14} aria-hidden="true" className="pointer-events-none absolute left-2.5 text-faint" />
+        <input
+          id={`${listId}-input`}
+          role="combobox"
+          aria-expanded={queryActive}
+          aria-controls={queryActive ? listId : undefined}
+          aria-activedescendant={activeDescendant}
+          aria-autocomplete="list"
+          autoComplete="off"
+          value={query}
+          onChange={(event) => { setQuery(event.target.value); setActive(0); }}
+          onKeyDown={onKeyDown}
+          placeholder="Search settings"
+          className="h-9 w-full rounded-field border border-line bg-inset pl-8 pr-8 text-sm text-ink placeholder:text-faint focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent touch:text-base"
+        />
+        {queryActive && (
+          <button
+            type="button"
+            aria-label="Clear search"
+            onClick={() => { setQuery(""); setActive(0); }}
+            className="absolute right-2 rounded p-0.5 text-faint hover:bg-hover hover:text-ink"
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        )}
+      </div>
       <p className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</p>
       {queryActive && (
-        <div className="absolute left-0 right-0 top-full mt-1 overflow-hidden rounded-card border border-line bg-raised shadow-card">
+        <div className="absolute left-0 top-full mt-1.5 w-full overflow-hidden rounded-card border border-line bg-raised shadow-pop md:w-88">
           <ul ref={listRef} id={listId} role="listbox" aria-label="Settings results" className="max-h-[min(60vh,24rem)] overflow-y-auto p-1">
             {results.length === 0 ? (
               <li role="presentation"><p className="px-3 py-5 text-center text-sm text-muted">No settings match</p></li>

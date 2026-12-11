@@ -18,6 +18,7 @@ import { Banner } from "@/components/ui/Banner";
 import { SkeletonList } from "@/components/ui/Skeleton";
 import { useToast } from "@/components/ui/Toast";
 import { EmptyState } from "@/components/ui/EmptyState";
+import { SavedAppsSection } from "@/components/SavedAppsSection";
 
 const CHIP = "cursor-pointer rounded-full border border-line px-3 py-1 text-sm hover:bg-hover";
 const CHIP_ON = "cursor-pointer rounded-full border border-ink bg-ink px-3 py-1 text-sm text-surface";
@@ -42,12 +43,13 @@ const STATE_BADGE: Record<CardState, { tone: "neutral" | "success" | "warning" |
 // Composio key. Agent access is granted separately in each eligible agent's settings.
 export function AppsApp() {
   return <div className="min-h-dvh">
-    <header className="flex h-12 items-center gap-4 border-b border-line px-4"><Link href="/chat/" className="text-sm text-muted hover:underline">← Chat</Link><h1 className="text-sm font-semibold">Apps</h1><Link href="/marketplace/" className="ml-auto text-sm underline">MCP Marketplace</Link></header>
+    <header className="sticky top-0 z-20 flex h-12 items-center gap-4 border-b border-line bg-app/95 px-5 backdrop-blur-md"><Link href="/chat/" className="text-sm text-muted transition-colors hover:text-ink hover:underline">← Chat</Link><h1 className="text-sm font-semibold">Apps</h1><Link href="/marketplace/" className="ml-auto text-sm font-medium text-accent hover:underline">MCP Marketplace</Link></header>
     <main className="mx-auto max-w-3xl space-y-6 px-5 py-8">
       <div>
         <h2 className="text-xl font-semibold">Apps</h2>
         <p className="mt-2 text-sm text-muted">Connect an app once, then choose which agents may use it under Agents → choose an agent → Connected apps. Connecting an app does not give any agent access. Agents can use an allowed app only in conversations you start.</p>
       </div>
+      <SavedAppsSection />
       <AppsBrowser />
     </main>
   </div>;
@@ -189,7 +191,7 @@ function AppsBrowser() {
   const connect = async (app: CatalogApp) => {
     setBusy(`connect:${app.app}`); setError(null); setNotice(null);
     // Opened now, during the click, so a browser does not block it.
-    const page = reservePage(window.openDots, (url, target) => window.open(url, target) as TabWindow | null);
+    const page = reservePage(window.suparagent, (url, target) => window.open(url, target) as TabWindow | null);
     try {
       const link = await api.connectComposioApp(app.app, names[app.app]?.trim() || undefined);
       await page.navigate(link.redirect_url);
@@ -263,7 +265,7 @@ function AppsBrowser() {
     const offered = canConnect(app);
     const note = connectionNote(app);
     const counts = app.agent_actions === "curated" ? toolCounts(app) : null;
-    return <li key={app.app} className="space-y-3 rounded-lg border border-line p-4">
+    return <li key={app.app} className="space-y-3 rounded-card border border-line bg-raised p-4 shadow-card">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 flex-1 items-start gap-3">
           <Icon app={app} />
@@ -301,7 +303,7 @@ function AppsBrowser() {
     {notice && <Banner>{notice}</Banner>}
     {!status && !error && <SkeletonList rows={3} />}
 
-    {showKeyForm && <section aria-labelledby="composio-key-title" className="rounded-lg border border-line p-5">
+    {showKeyForm && <section aria-labelledby="composio-key-title" className="rounded-card border border-line bg-raised p-5 shadow-card">
       <form onSubmit={saveKey} className="space-y-2">
         <h3 id="composio-key-title" className="font-semibold">{configured ? "New Composio project key" : "Connect your Composio account"}</h3>
         {!configured && <p className="text-sm text-muted">Add your own Composio project key to browse all of Composio&apos;s apps and connect them. It is stored encrypted on this computer and never shown again.</p>}

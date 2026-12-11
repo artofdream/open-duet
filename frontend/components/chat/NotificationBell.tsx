@@ -4,10 +4,12 @@ import { Bell } from "lucide-react";
 import { EmptyPanel, LoadingState } from "./PanelState";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type AppNotification } from "@/lib/api";
+import { api, type AppNotification, type NotificationPreferences } from "@/lib/api";
 import { badgeText, formatWhen } from "@/lib/routines";
 import { useT } from "@/lib/use-i18n";
 import { IconButton } from "@/components/ui/IconButton";
+import { dispatchNotification, getNewUnreadNotifications } from "@/lib/desktop-notifications";
+import { openInbox, useInboxCounts } from "@/lib/inbox-store";
 
 const POLL_MS = 15_000;
 
@@ -26,11 +28,51 @@ export function NotificationBell({
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<AppNotification[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const [preferences, setPreferences] = useState<NotificationPreferences | null>(null);
   const opener = useRef<HTMLButtonElement>(null);
+  const seenNotificationIds = useRef<Set<number> | null>(null);
+  const inboxCounts = useInboxCounts();
+
+  useEffect(() => {
+    let alive = true;
+    api.getNotificationPreferences().then((prefs) => {
+      if (alive) setPreferences(prefs);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    const bridge = (window as unknown as { suparagent?: { onNotificationClicked?: (cb: (data: { thread_id?: number; routine_id?: number }) => void) => () => void } }).suparagent;
+    if (!bridge?.onNotificationClicked) return;
+    return bridge.onNotificationClicked((data) => {
+      if (data?.thread_id != null) {
+        router.push(`/chat?thread=${data.thread_id}`);
+      } else if (data?.routine_id != null) {
+        router.push(`/automations?routine=${data.routine_id}`);
+      }
+    });
+  }, [router]);
 
   const refresh = useCallback(() => {
-    api.unreadNotifications().then((r) => { setUnread(r.unread); setFailed(false); }).catch(() => setFailed(true));
-  }, []);
+    api.unreadNotifications()
+      .then((r) => {
+        setUnread(r.unread);
+        setFailed(false);
+        // Compare IDs so a read item being replaced by a new one cannot hide the alert.
+        // The first successful list establishes a baseline without alerting old unread items.
+        void api.listNotifications(200).then((latest) => {
+          const seenIds = seenNotificationIds.current;
+          seenNotificationIds.current = new Set(latest.map((item) => item.id));
+          if (!seenIds || !preferences?.desktop_enabled) return;
+          for (const item of getNewUnreadNotifications(latest, seenIds)) {
+            dispatchNotification(item, preferences, (threadId) => {
+              router.push(`/chat?thread=${threadId}`);
+            });
+          }
+        }).catch(() => {});
+      })
+      .catch(() => setFailed(true));
+  }, [preferences, router]);
 
   useEffect(() => {
     refresh();
@@ -60,6 +102,7 @@ export function NotificationBell({
     setOpen(false);
     refresh();
     if (item.thread_id !== null) router.push(`/chat?thread=${item.thread_id}`);
+    else if (item.routine_id !== null) router.push(`/automations?routine=${item.routine_id}`);
   };
 
   const readAll = async () => {
@@ -68,14 +111,15 @@ export function NotificationBell({
     refresh();
   };
 
-  if (failed && unread === 0 && !open) return null; // an older backend without the feed
-  const badge = badgeText(unread);
+  if (failed && unread === 0 && inboxCounts.for_you === 0 && !open) return null; // an older backend without the feed
+  const totalAttention = Math.max(unread, inboxCounts.for_you);
+  const badge = badgeText(totalAttention);
 
   return (
     <div className={`relative ${elevated ? "z-50" : ""}`}>
       <IconButton
         ref={opener}
-        label={badge ? t("notifications.unread", { count: unread }) : t("notifications.title")}
+        label={badge ? t("notifications.unread", { count: totalAttention }) : t("notifications.title")}
         aria-expanded={open}
         onClick={() => {
           if (!open) onOpen?.();
@@ -92,7 +136,18 @@ export function NotificationBell({
         <div role="dialog" aria-label={t("notifications.title")} className="absolute right-0 top-11 z-40 w-[min(20rem,calc(100vw-1.5rem))] animate-pop-in rounded-card border border-line bg-raised shadow-xl">
           <div className="flex items-center gap-2 border-b border-line px-3 py-2">
             <p className="flex-1 text-xs font-semibold">{t("notifications.title")}</p>
-            <button onClick={() => void readAll()} className="cursor-pointer text-xs text-accent underline">{t("notifications.markAll")}</button>
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                openInbox();
+                router.push("/chat?panel=inbox");
+              }}
+              className="cursor-pointer text-xs font-medium text-accent hover:underline"
+            >
+              Open Inbox
+            </button>
+            <button onClick={() => void readAll()} className="cursor-pointer text-xs text-muted underline">{t("notifications.markAll")}</button>
           </div>
           <ul className="max-h-96 overflow-y-auto">
             {items === null ? (

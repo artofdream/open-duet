@@ -19,7 +19,7 @@ export function DesktopAccountSection() {
     return () => { live = false; };
   }, []);
   if (!account && !error) return null;
-  return <section className="space-y-3 rounded-lg border border-line p-5"><h3 className="font-semibold">App account</h3>
+  return <section className="space-y-3 rounded-card border border-line bg-raised p-5 shadow-card"><h3 className="text-title font-semibold">App account</h3>
     {account && <p className="text-sm">{account.signed_in ? `Signed in as ${account.email}` : "Signed out"}</p>}
     <p className="text-xs text-muted">Signing out locks this local profile. Your agents, conversations and engine credentials stay on this computer and remain bound to this account.</p>
     {error && <Banner tone="danger">{error}</Banner>}

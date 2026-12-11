@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { api, ApiError } from "@/lib/api";
 import { applyEvent, emptyTranscript, type Transcript } from "@/lib/transcript";
+import { isWorkspaceOffline } from "@/lib/workspace-offline";
 
 export type Connection = "idle" | "connecting" | "live" | "reconnecting" | "failed";
 
@@ -10,6 +11,8 @@ export type ThreadStream = {
   threadId: number | null;
   transcript: Transcript;
   connection: Connection;
+  // True while reconnecting because the hosted workspace is not answering (not just a dropped connection).
+  offline: boolean;
   // Set only when the connection failed for good (the thread does not exist, access refused).
   error: string | null;
 };
@@ -19,6 +22,7 @@ function initial(threadId: number | null): ThreadStream {
     threadId,
     transcript: emptyTranscript(),
     connection: threadId === null ? "idle" : "connecting",
+    offline: false,
     error: null,
   };
 }
@@ -58,6 +62,7 @@ export function useThreadStream(threadId: number | null): ThreadStream {
 
     (async () => {
       let delay = 500;
+      let offline = false;
       while (!controller.signal.aborted) {
         try {
           await api.streamThread(
@@ -72,11 +77,13 @@ export function useThreadStream(threadId: number | null): ThreadStream {
             controller.signal,
             () => {
               delay = 500;
-              publish({ connection: "live", error: null });
+              offline = false;
+              publish({ connection: "live", error: null, offline: false });
             }
           );
         } catch (err) {
           if (controller.signal.aborted) return;
+          offline = isWorkspaceOffline(err);
           // Not worth retrying: the thread is not there, or access is refused.
           if (err instanceof ApiError && [400, 403, 404].includes(err.status)) {
             publish({
@@ -87,7 +94,7 @@ export function useThreadStream(threadId: number | null): ThreadStream {
           }
         }
         if (controller.signal.aborted) return;
-        publish({ connection: "reconnecting" });
+        publish({ connection: "reconnecting", offline });
         await sleep(delay, controller.signal);
         delay = Math.min(delay * 2, 8000);
       }

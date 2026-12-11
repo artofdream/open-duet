@@ -21,11 +21,16 @@ from app.schemas.thread import (
     ApprovalResponse,
     EventsPageResponse,
     StopResponse,
+    ThreadBranchRequest,
+    ThreadBulkDeleteRequest,
+    ThreadBulkDeleteResponse,
     ThreadCreateRequest,
     ThreadDetailResponse,
     ThreadResponse,
     ThreadUpdateRequest,
     TurnCreateRequest,
+    TurnSteerRequest,
+    TurnSteerResponse,
     TurnResponse,
 )
 from app.services import approval_allowlist, attachments
@@ -40,9 +45,11 @@ from app.services.thread_runtime import (
     SessionNotResettable,
     ThreadRuntime,
     TurnNotHere,
+    TurnNotSteerable,
+    SteerRejected,
+    SteerIndeterminate,
     UnknownProvider,
     AgentArchived,
-    AgentProviderMismatch,
     EngineModelInvalid,
     ImagesUnsupported,
     UnknownAgent,
@@ -57,21 +64,44 @@ router = APIRouter(
 )
 
 
+def _setup_allowed(principal) -> bool:
+    """Manage-agent members may use the safe team setup tools, but not broader configuration tools."""
+    if principal is None or principal.is_admin:
+        return True
+    return "manage" in principal.scopes and (principal.permissions is None or "agents" in principal.permissions)
+
+
 def get_runtime() -> ThreadRuntime:
     return default_runtime
 
 
 async def _with_computers(rt: ThreadRuntime, threads: list) -> list[ThreadResponse]:
-    """Threads as responses, each with the computer its agent has (if any)."""
+    """Threads as responses, each with its agent computer (if any) and live run/wait state."""
     from app.routers.computers import summary
 
     computers = await rt.computers.for_agents(sorted({t.agent_id for t in threads if t.agent_id is not None}))
+    thread_ids = [t.id for t in threads]
+    async with rt.session() as db:
+        live_map = await store.thread_live_status_map(db, rt.owner_id, thread_ids)
     out = []
     for thread in threads:
         response = ThreadResponse.model_validate(thread)
+        live = live_map.get(thread.id, {})
+        last_read_seq = getattr(thread, "last_read_seq", 0) or 0
+        patch: dict = {
+            "is_working": bool(live.get("is_working", False)),
+            "is_waiting": bool(live.get("is_waiting", False)),
+            "waiting_kind": live.get("waiting_kind"),
+            "pending_approvals_count": int(live.get("pending_approvals_count", 0)),
+            "waiting_for_teammates": bool(live.get("waiting_for_teammates", False)),
+            "open_asks_count": int(live.get("open_asks_count", 0)),
+            "has_unread": (thread.last_seq or 0) > last_read_seq and not bool(live.get("is_working", False)),
+            "active_turn_started_at": live.get("active_turn_started_at"),
+        }
         computer = computers.get(thread.agent_id) if thread.agent_id is not None else None
         if computer is not None:
-            response = response.model_copy(update={"computer": summary(rt.computers, computer)})
+            patch["computer"] = summary(rt.computers, computer)
+        response = response.model_copy(update=patch)
         out.append(response)
     return out
 
@@ -91,8 +121,28 @@ async def _thread_or_404(rt: ThreadRuntime, thread_id: int) -> store.Thread:
 # --- threads -----------------------------------------------------------------------------
 
 
+async def _validate_folder_id(rt: ThreadRuntime, agent_id: int | None, folder_id: str | None) -> str | None:
+    if folder_id is None:
+        return None
+    fid = folder_id.strip()
+    if not fid:
+        return None
+    if agent_id is None:
+        raise _error(422, "unknown_folder", "Only an agent's conversations can be placed in an agent folder.")
+    from app.services import agent_store
+    async with rt.session() as db:
+        agent = await agent_store.get_agent(db, agent_id)
+    folder_ids = {
+        f.get("id") for f in (getattr(agent, "folders", None) or []) if isinstance(f, dict)
+    }
+    if agent is None or agent.owner_id != rt.owner_id or fid not in folder_ids:
+        raise _error(422, "unknown_folder", "That folder does not exist on this agent.")
+    return fid
+
+
 @router.post("", response_model=ThreadResponse, status_code=201)
 async def create_thread(payload: ThreadCreateRequest, rt: ThreadRuntime = Depends(get_runtime)):
+    folder_id = await _validate_folder_id(rt, payload.agent_id, payload.folder_id)
     try:
         thread = await rt.create_thread(
             # Omitted means the agent's provider, or Claude without an agent.
@@ -101,6 +151,8 @@ async def create_thread(payload: ThreadCreateRequest, rt: ThreadRuntime = Depend
             effort=payload.effort,
             title=payload.title,
             agent_id=payload.agent_id,
+            pinned=payload.pinned,
+            folder_id=folder_id,
         )
     except UnknownProvider:
         raise _error(422, "unknown_provider", f"Unknown engine: {payload.provider}") from None
@@ -110,10 +162,6 @@ async def create_thread(payload: ThreadCreateRequest, rt: ThreadRuntime = Depend
         raise _error(422, "agent_not_found", "No such agent.") from None
     except AgentArchived:
         raise _error(409, "agent_archived", "This agent is archived; unarchive it first.") from None
-    except AgentProviderMismatch:
-        raise _error(
-            422, "agent_provider_mismatch", "The provider must match the agent's, or be omitted."
-        ) from None
     except (OSError, ValueError) as exc:
         raise _error(409, "workspace_unavailable", str(exc)) from None
     return (await _with_computers(rt, [thread]))[0]
@@ -148,15 +196,29 @@ async def get_thread(thread_id: int, rt: ThreadRuntime = Depends(get_runtime)):
     )
 
 
+@router.post("/{thread_id}/seen", status_code=204)
+async def mark_thread_seen(thread_id: int, rt: ThreadRuntime = Depends(get_runtime)):
+    """Mark this thread and its non-ask inbox notifications as read."""
+    from app.services import inbox_events
+
+    async with rt.session() as db:
+        found = await store.mark_thread_seen(db, rt.owner_id, thread_id)
+    if not found:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    inbox_events.publish(rt.owner_id, "inbox.changed", {"thread_id": thread_id})
+
+
 @router.patch("/{thread_id}", response_model=ThreadResponse)
 async def update_thread(
     thread_id: int, payload: ThreadUpdateRequest, rt: ThreadRuntime = Depends(get_runtime)
 ):
-    """Rename, archive and/or change the model. Archiving hides a conversation
+    """Rename, archive, pin, organize, snooze and/or change the model. Archiving hides a conversation
     from the default list and deletes nothing; it is refused while a turn is
     running. A new model is checked against the conversation's engine (422
     `unknown_model`) and applies from the next message."""
     current = await _thread_or_404(rt, thread_id)
+    folder_set = "folder_id" in payload.model_fields_set
+    folder_id = await _validate_folder_id(rt, current.agent_id, payload.folder_id) if folder_set else None
     if "model" in payload.model_fields_set:
         try:
             rt.check_engine_model(current.provider, payload.model)
@@ -173,6 +235,19 @@ async def update_thread(
         if payload.title is not None:
             async with rt.session() as db:
                 thread = await store.rename_thread(db, thread_id, payload.title)
+        snoozed_set = "snoozed_until" in payload.model_fields_set
+        if payload.pinned is not None or folder_set or payload.closed is not None or snoozed_set:
+            async with rt.session() as db:
+                thread = await store.set_thread_flags(
+                    db,
+                    thread_id,
+                    pinned=payload.pinned,
+                    folder_id_set=folder_set,
+                    folder_id=folder_id,
+                    closed=payload.closed,
+                    snoozed_set=snoozed_set,
+                    snoozed_until=payload.snoozed_until,
+                )
         if "model" in payload.model_fields_set or "effort" in payload.model_fields_set:
             effort = payload.effort if "effort" in payload.model_fields_set else (current.provider_state or {}).get("effort")
             model = payload.model if "model" in payload.model_fields_set else current.model
@@ -183,7 +258,46 @@ async def update_thread(
     except store.ThreadBusy:
         raise _error(409, "turn_running", "Stop the running answer before archiving this conversation.")
     rt.hub.notify(thread_id)
-    return thread
+    return (await _with_computers(rt, [thread]))[0]
+
+
+@router.post("/bulk-delete", response_model=ThreadBulkDeleteResponse)
+async def bulk_delete_threads(payload: ThreadBulkDeleteRequest, rt: ThreadRuntime = Depends(get_runtime)):
+    """Delete multiple owned threads, skipping running turns (and non-closed or pinned threads under scope='closed')."""
+    deleted_ids: list[int] = []
+    busy_ids: list[int] = []
+    missing_ids: list[int] = []
+    not_closed_ids: list[int] = []
+    seen: set[int] = set()
+    for tid in payload.thread_ids:
+        if tid in seen:
+            continue
+        seen.add(tid)
+        async with rt.session() as db:
+            thread = await store.get_thread(db, tid)
+            if thread is None or thread.owner_id != rt.owner_id:
+                missing_ids.append(tid)
+                continue
+            if payload.scope == "closed" and (thread.closed_at is None or thread.pinned):
+                not_closed_ids.append(tid)
+                continue
+            try:
+                await store.delete_thread(db, tid)
+                deleted_ids.append(tid)
+            except store.ThreadNotFound:
+                missing_ids.append(tid)
+                continue
+            except store.ThreadBusy:
+                busy_ids.append(tid)
+                continue
+        rt.hub.close(tid)
+        attachments.remove_thread(tid)
+    return ThreadBulkDeleteResponse(
+        deleted_ids=deleted_ids,
+        busy_ids=busy_ids,
+        missing_ids=missing_ids,
+        not_closed_ids=not_closed_ids,
+    )
 
 
 @router.delete("/{thread_id}", status_code=204)
@@ -223,6 +337,10 @@ async def send_turn(
         return await rt.send_turn(
             thread_id, payload.prompt_text, attachment_ids=payload.attachment_ids, skills=payload.skills,
             configuration_allowed=principal is None or principal.is_admin,
+            setup_allowed=_setup_allowed(principal),
+            person_id=principal.person_id if principal else None,
+            person_label=principal.label if principal and principal.person_id is not None else None,
+            person_is_owner=principal is None or principal.person_id is None or principal.role == "owner",
         )
     except SkillError as error:
         raise _error(error.status, error.code, error.message)
@@ -250,6 +368,52 @@ async def send_turn(
         raise _error(409, "unknown_provider", f"No provider is registered for {exc}.")
 
 
+@router.post("/{thread_id}/branch", response_model=ThreadResponse, status_code=201)
+async def branch_thread(
+    thread_id: int, payload: ThreadBranchRequest, request: Request, rt: ThreadRuntime = Depends(get_runtime)
+):
+    """Edit a past message and resend it in a new conversation that keeps the
+    history before it. The original is not changed. Workspace files are not
+    copied; the branch works in the same folder."""
+    from app.services import thread_branch
+
+    await _thread_or_404(rt, thread_id)
+    try:
+        branch = await thread_branch.branch_thread(rt, thread_id, payload.turn_id, inclusive=payload.inclusive)
+    except thread_branch.BranchError as error:
+        raise _error(error.status, error.code, error.message)
+    except store.ThreadNotFound:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    if payload.prompt_text is not None:
+        try:
+            from app.auth.middleware import principal_of
+            principal = principal_of(request.scope)
+            await rt.send_turn(
+                branch.id, payload.prompt_text,
+                configuration_allowed=principal is None or principal.is_admin,
+                setup_allowed=_setup_allowed(principal),
+                person_id=principal.person_id if principal else None,
+                person_label=principal.label if principal and principal.person_id is not None else None,
+                person_is_owner=principal is None or principal.person_id is None or principal.role == "owner",
+            )
+        except Exception as exc:
+            # Never leave an empty branch behind when the resend could not start.
+            try:
+                async with rt.session() as db:
+                    await store.delete_thread(db, branch.id)
+                rt.hub.close(branch.id)
+            except Exception:
+                pass
+            if isinstance(exc, ProviderUnavailable):
+                raise _error(503, "provider_unavailable", str(exc))
+            if isinstance(exc, (store.ThreadBusy, SessionBroken)):
+                raise _error(409, "branch_failed", "Could not start the branch. Try again.")
+            raise
+    async with rt.session() as db:
+        branch = await store.get_thread(db, branch.id)
+    return (await _with_computers(rt, [branch]))[0]
+
+
 @router.post("/{thread_id}/stop", response_model=StopResponse, status_code=202)
 async def stop_turn(thread_id: int, rt: ThreadRuntime = Depends(get_runtime)):
     """Stop the running answer. Claude is stopped, what it had written is kept
@@ -268,6 +432,28 @@ async def stop_turn(thread_id: int, rt: ThreadRuntime = Depends(get_runtime)):
             "This answer is running in another process, so it cannot be stopped from here. "
             "It ends by itself, or is marked stopped within a minute if that process is gone.",
         )
+
+
+@router.post("/{thread_id}/steer", response_model=TurnSteerResponse, status_code=202)
+async def steer_turn(
+    thread_id: int, payload: TurnSteerRequest, rt: ThreadRuntime = Depends(get_runtime)
+):
+    """Send a text message into a running turn when its provider supports it."""
+    thread = await _thread_or_404(rt, thread_id)
+    if thread.kind in ("room", "room_member"):
+        raise _error(409, thread.kind + "_thread", "Talk to this agent in the room.")
+    try:
+        return TurnSteerResponse(turn_id=await rt.steer_turn(thread_id, payload.text))
+    except NoRunningTurn:
+        raise _error(409, "no_running_turn", "Nothing is running in this conversation.")
+    except TurnNotHere:
+        raise _error(409, "turn_not_steerable", "This turn is running in another process and cannot be steered here.")
+    except TurnNotSteerable:
+        raise _error(409, "steer_unsupported", "This engine cannot accept messages during a running turn. Queue it for the next turn instead.")
+    except SteerRejected:
+        raise _error(409, "steer_rejected", "The engine rejected the message. It was not added to the running turn.")
+    except SteerIndeterminate:
+        raise _error(504, "steer_uncertain", "The engine did not confirm whether it received the message. Check the conversation before retrying.")
 
 
 @router.post("/{thread_id}/session/reset", response_model=ThreadResponse)
@@ -362,19 +548,38 @@ async def answer_approval(
     thread_id: int,
     approval_id: str,
     payload: ApprovalAnswerRequest,
+    request: Request,
     rt: ThreadRuntime = Depends(get_runtime),
 ):
     """Allow or deny one tool call. The first answer wins. An approval already
     answered, cancelled or expired, or whose turn is no longer running, answers
     409 and authorizes nothing."""
+    from app.auth.middleware import principal_of
+    from app.auth.policy import has_permission
+
+    principal = principal_of(request.scope)
+    if not has_permission(principal, "approve"):
+        raise _error(403, "permission_denied", "You do not have permission to answer commands. Ask an admin.")
     await _thread_or_404(rt, thread_id)
     async with rt.session() as db:
         approval = await store.get_approval(db, approval_id)
     if approval is None or approval.thread_id != thread_id:
         raise HTTPException(status_code=404, detail="Approval not found")
-    if not await rt.answer_approval(approval_id, payload.decision, remember=payload.remember):
+    # A standing "always allow" rule applies to the whole workspace, so it needs its own permission.
+    # Without it the answer still counts, just once.
+    may_remember = has_permission(principal, "rules")
+    named = principal is not None and principal.person_id is not None
+    if not await rt.answer_approval(
+        approval_id, payload.decision, remember=payload.remember and may_remember,
+        person_id=principal.person_id if named else None, person_label=principal.label if named else None,
+    ):
         raise _error(
             409, "approval_not_waiting", "That request is no longer waiting for an answer."
+        )
+    if payload.remember and payload.decision == "allow" and not may_remember:
+        return ApprovalAnswerResponse(
+            decision=payload.decision,
+            remember_error="Allowed this once. Saving a standing rule needs the owner's permission.",
         )
     if not (payload.remember and payload.decision == "allow"):
         return ApprovalAnswerResponse(decision=payload.decision)

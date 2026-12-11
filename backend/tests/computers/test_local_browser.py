@@ -109,6 +109,8 @@ def test_refused_when_host_execution_is_disabled(local, monkeypatch):
 def test_missing_chrome_or_broker_and_bad_agent(local, monkeypatch, tmp_path):
     monkeypatch.delenv(local_browser.CHROME_ENV)
     monkeypatch.setattr(local_browser.shutil, "which", lambda name: None)
+    # A real Chrome install (e.g. /Applications on macOS) must not make this depend on the machine.
+    monkeypatch.setattr(local_browser.os.path, "isfile", lambda path: False)
     with pytest.raises(LocalBrowserError, match="No Chrome"):
         local().start()
     monkeypatch.setenv(local_browser.CHROME_ENV, "/bin/true")
@@ -147,7 +149,7 @@ def test_only_browser_tools_are_listed_and_callable(server):
     assert names == set(browser.DEFINITIONS)
     for other in ("exec", "read_file", "write_file", "click", "screenshot"):
         assert server.call(other, {})["isError"]
-    assert server.handle({"id": 2, "method": "initialize", "params": {}})["result"]["serverInfo"]["name"] == "open-dots-browser"
+    assert server.handle({"id": 2, "method": "initialize", "params": {}})["result"]["serverInfo"]["name"] == "suparagent-browser"
     assert server.handle({"id": 3, "method": "nope"})["error"]["code"] == -32601
 
 
@@ -359,3 +361,135 @@ def test_broker_recognises_bot_checks_without_copying_page_text():
     assert not broker.challenge_frame("https://www.google.com/recaptcha/api2/anchor?k=1&size=invisible")
     assert not broker.challenge_frame("https://example.com/")
     assert "<" not in broker.CHALLENGE_NOTICE and "Do not try to solve or bypass" in broker.CHALLENGE_NOTICE
+
+
+# --- the Chromium the app starts for the live view ---------------------------------------------------------
+
+import socket
+import subprocess
+import urllib.request
+
+
+_REAL_POPEN = subprocess.Popen
+
+
+def _sleeper(marker=None):
+    argv = [sys.executable, "-c", "import time; time.sleep(60)"] + ([marker] if marker else [])
+    return _REAL_POPEN(argv, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _reap(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    proc.wait()
+
+
+def test_terminate_refuses_a_pid_that_is_not_ours():
+    # A reused pid must never be signalled: the marker is not in its command line.
+    stranger = _sleeper()
+    try:
+        assert local_browser._terminate_pid(stranger.pid, "--user-data-dir=/not/this") is False
+        assert stranger.poll() is None
+    finally:
+        _reap(stranger)
+
+
+def test_terminate_ends_the_whole_group_of_our_process():
+    marker = "--user-data-dir=/some/profile"
+    ours = _sleeper(marker)
+    try:
+        # The command line is readable only once the child has exec'd; wait for that instead of racing it.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and marker not in (local_browser._cmdline(ours.pid) or ""):
+            time.sleep(0.05)
+        line = local_browser._cmdline(ours.pid)
+        assert local_browser._terminate_pid(ours.pid, marker) is True, f"cmdline={line!r} pgid={os.getpgid(ours.pid)} pid={ours.pid}"
+        ours.wait(timeout=5)
+        assert ours.poll() is not None
+    finally:
+        _reap(ours)
+
+
+@pytest.fixture
+def ui_browser(tmp_path, monkeypatch):
+    """_ensure_locked with a fake Chromium: records its argv and env, answers the DevTools probe."""
+    monkeypatch.setattr(host_exec, "disabled", lambda: False)
+    monkeypatch.setattr(engine_processes, "records_dir", lambda: tmp_path / "records")
+    monkeypatch.setattr(local_browser, "find_chrome", lambda: "/fake/chrome")
+    monkeypatch.setattr(local_browser, "sandbox_usable", lambda: True)
+    monkeypatch.setenv("SUPER_SECRET_API_KEY", "must-not-reach-chromium")
+    launched = {}
+    procs = []
+
+    def fake_popen(args, **kwargs):
+        if args[0] != "/fake/chrome":  # `ps` and friends run for real
+            return _REAL_POPEN(args, **kwargs)
+        launched["args"], launched["env"] = args, kwargs.get("env")
+        proc = _sleeper([a for a in args if a.startswith("--user-data-dir=")][0])
+        procs.append(proc)
+        return proc
+
+    class Reply:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(local_browser.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=1: Reply())
+    yield launched, procs
+    for proc in procs:
+        _reap(proc)
+    local_browser._SPAWNED_PIDS.clear()
+
+
+def test_ui_chromium_goes_through_the_egress_gate_with_a_minimal_env(ui_browser, tmp_path):
+    launched, procs = ui_browser
+    port = local_browser._ensure_locked(tmp_path, 7)
+    args, env = launched["args"], launched["env"]
+    proxy = [a for a in args if a.startswith("--proxy-server=")]
+    assert len(proxy) == 1 and proxy[0].startswith("--proxy-server=http://127.0.0.1:")
+    assert "--proxy-bypass-list=<-loopback>" in args  # otherwise Chrome skips the proxy for loopback and metadata
+    assert "SUPER_SECRET_API_KEY" not in env and "PATH" in env
+    assert isinstance(port, int)
+    folder = tmp_path / "browser-7"
+    # The UI browser has its own record, so the agent-tool broker's cdp.json is never overwritten.
+    record = json.loads((folder / local_browser.UI_CDP_FILE).read_text())
+    assert record["pid"] == procs[0].pid and record["profile_dir"].endswith("profile")
+    assert not (folder / local_browser.CDP_FILE).exists()
+    assert oct((folder / local_browser.UI_CDP_FILE).stat().st_mode & 0o777) == "0o600"
+
+
+def test_the_ui_gate_refuses_loopback_and_metadata_targets():
+    address = local_browser._UI_GATE.address()
+    host, _, port = address.rpartition(":")
+    for target in ("127.0.0.1:8000", "169.254.169.254:80", "10.0.0.5:80", "localhost:8000"):
+        with socket.create_connection((host, int(port)), timeout=5) as s:
+            s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+            assert s.recv(200).startswith(b"HTTP/1.1 403"), target
+
+
+def test_stopping_the_ui_browser_ends_it_and_a_stale_record_kills_nothing(ui_browser, tmp_path):
+    launched, procs = ui_browser
+    local_browser._ensure_locked(tmp_path, 8)
+    assert local_browser._stop_locked(tmp_path, 8) is True
+    procs[0].wait(timeout=5)
+    assert not (tmp_path / "browser-8" / local_browser.UI_CDP_FILE).exists()
+    # A leftover record whose pid now belongs to a stranger: the record goes, the stranger lives.
+    stranger = _sleeper()
+    try:
+        folder = tmp_path / "browser-8"
+        (folder / local_browser.UI_CDP_FILE).write_text(json.dumps({"port": 9222, "pid": stranger.pid, "profile_dir": "/p"}))
+        (folder / local_browser.CDP_FILE).write_text(json.dumps({"port": 9223, "pid": stranger.pid}))
+        assert local_browser._stop_locked(tmp_path, 8) is False
+        assert stranger.poll() is None
+        assert not (folder / local_browser.UI_CDP_FILE).exists() and not (folder / local_browser.CDP_FILE).exists()
+    finally:
+        _reap(stranger)
+
+
+def test_ui_browser_refuses_to_start_when_host_execution_is_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(host_exec, "disabled", lambda: True)
+    with pytest.raises(host_exec.HostExecutionDisabled):
+        local_browser._ensure_locked(tmp_path, 9)

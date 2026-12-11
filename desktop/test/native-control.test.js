@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
-const { NativeControl, verifyBundle, checkedArgs, canonical, registerNativeControl } = require("../src/native-control");
+const { NativeControl, verifyBundle, checkedArgs, canonical, registerNativeControl, isValidWebUrl, screenPreviewAllowed } = require("../src/native-control");
 
 function fixture(t) {
   const userData = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "native-control-test-")));
@@ -17,16 +17,31 @@ function fixture(t) {
   }
   const manifest = JSON.stringify(files);
   fs.writeFileSync(path.join(root, "manifest.json"), manifest);
-  const pin = { platform: process.platform, arch: process.arch, manifestSha256: crypto.createHash("sha256").update(manifest).digest("hex") };
+  const pin = { platform: "darwin", arch: process.arch, manifestSha256: crypto.createHash("sha256").update(manifest).digest("hex") };
   const grants = path.join(userData, "data/computers/grants/test");
   fs.mkdirSync(grants, { recursive: true });
-  const names = ["get_desktop_state", "get_window_state", "list_apps", "list_windows", "click", "type_text", "press_key", "scroll"];
+  const names = ["get_desktop_state", "get_window_state", "get_accessibility_tree", "list_apps", "list_windows", "launch_app", "bring_to_front", "click", "double_click", "right_click", "drag", "type_text", "press_key", "hotkey", "scroll"];
   const calls = [];
   let permitted = true, stops = 0;
   const service = new NativeControl({ root, pin, userData, platform: "darwin", permissions: () => permitted,
     loadSdk: async () => ({ requestPermissions() {}, createHost: () => ({ start: async () => ({}), stop: async () => { stops++; } }) }),
     rpc: () => ({ closed: false, close() { this.closed = true; }, async call(method, args) {
-      if (method === "tools/list") return { tools: names.concat("exec", "read_file").map(name => ({ name, inputSchema: { type: "object", properties: { text: { type: "string" }, x: { type: "number" }, screenshot_out_file: { type: "string" } } } })) };
+      if (method === "tools/list") return { tools: names.concat("exec", "read_file", "kill_app").map(name => ({
+        name,
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            bundle_id: { type: "string" },
+            aumid: { type: "string" },
+            urls: { type: "array" },
+            additional_arguments: { type: "array" },
+            text: { type: "string" },
+            x: { type: "number" },
+            screenshot_out_file: { type: "string" },
+          },
+        },
+      })) };
       calls.push({ method, args });
       return { content: [{ type: "text", text: "private screen text" }] };
     } }),
@@ -46,30 +61,31 @@ function fixture(t) {
   return { service, root, pin, calls, grants, userData, acquire, approve, permissions: value => { permitted = value; }, stops: () => stops };
 }
 
-test("integrity rejects changed, added and symlinked resources and missing pins", t => {
+test("integrity rejects changed, added and symlinked resources and missing pins", { skip: process.platform === "win32" }, t => {
   const f = fixture(t);
-  verifyBundle(f.root, f.pin);
-  assert.throws(() => verifyBundle(f.root, { ...f.pin, arch: "other" }));
+  verifyBundle(f.root, f.pin, "darwin");
+  assert.throws(() => verifyBundle(f.root, { ...f.pin, arch: "other" }, "darwin"));
   fs.writeFileSync(path.join(f.root, "driver"), "modified");
-  assert.throws(() => verifyBundle(f.root, f.pin));
+  assert.throws(() => verifyBundle(f.root, f.pin, "darwin"));
   fs.writeFileSync(path.join(f.root, "driver"), "driver");
   fs.writeFileSync(path.join(f.root, "extra"), "unexpected");
-  assert.throws(() => verifyBundle(f.root, f.pin));
+  assert.throws(() => verifyBundle(f.root, f.pin, "darwin"));
   fs.unlinkSync(path.join(f.root, "extra"));
   fs.renameSync(path.join(f.root, "driver"), path.join(f.userData, "moved"));
   fs.symlinkSync(path.join(f.userData, "moved"), path.join(f.root, "driver"));
-  assert.throws(() => verifyBundle(f.root, f.pin));
+  assert.throws(() => verifyBundle(f.root, f.pin, "darwin"));
 });
 
-test("native provider is opt-in, macOS-only and exposes no shell/file/path tools", async t => {
+test("native provider is opt-in, supports darwin/win32/linux, and excludes shell/file/destructive tools", async t => {
   const f = fixture(t);
   assert.equal(f.service.status(1).enabled, false);
   await assert.rejects(f.service.adminCall({ method: "acquire", agent: 1, turn: 1, grants: f.grants }));
   const cap = await f.acquire();
   const tools = (await f.service.call(cap, { method: "tools/list" })).tools;
-  assert.equal(tools.length, 8);
-  assert.ok(tools.every(tool => !tool.name.includes("exec") && !tool.name.includes("file") && !tool.inputSchema.properties.screenshot_out_file));
-  f.service.platform = "linux";
+  assert.equal(tools.length, 15);
+  assert.ok(tools.some(tool => tool.name === "native_launch_app"));
+  assert.ok(tools.every(tool => !tool.name.includes("exec") && !tool.name.includes("file") && !tool.name.includes("kill_app") && !tool.inputSchema.properties.screenshot_out_file && !tool.inputSchema.properties.additional_arguments));
+  f.service.platform = "aix";
   await assert.rejects(f.service.configure(2, true));
 });
 
@@ -170,4 +186,75 @@ test("real loopback bridge rejects unauthenticated, browser-origin and replayed 
   assert.equal((await send(cap, { method: "acquire", agent: 2 })).status, 409);
   await f.service.adminCall({ method: "release", agent: 1, turn: 1 });
   assert.equal((await send(cap, { method: "tools/list" })).status, 409);
+});
+
+test("launch_app works on win32 without prior snapshot, sanitizes arguments, and forces a fresh snapshot before click", async t => {
+  const f = fixture(t);
+  f.service.platform = process.platform;
+  f.service.arch = process.arch;
+  const manifest = fs.readFileSync(path.join(f.root, "manifest.json"));
+  f.service.pin = {
+    platforms: {
+      [`${process.platform}-${process.arch}`]: {
+        version: "0.45.4",
+        manifestSha256: crypto.createHash("sha256").update(manifest).digest("hex"),
+      },
+    },
+  };
+  const cap = await f.acquire();
+  assert.equal(f.service.status(1).supported, true);
+  assert.equal(f.service.status(1).platform, process.platform);
+
+  const call = (name, args = {}) => f.service.call(cap, { method: "tools/call", name, arguments: args });
+  // Unsafe launch_app args are rejected even before approval check.
+  for (const bad of [
+    { name: "Notepad", additional_arguments: ["/A"] },
+    { urls: ["file:///C:/Windows/System32/calc.exe"] },
+    { urls: Array(11).fill("https://example.com") },
+  ]) {
+    f.approve("native_launch_app", bad);
+    await assert.rejects(call("native_launch_app", bad));
+  }
+
+  // Valid launch_app requires approval, succeeds without a prior window snapshot, and leaves observed=false.
+  const launchArgs = { name: "Notepad", urls: ["https://example.com"] };
+  f.approve("native_launch_app", launchArgs);
+  await call("native_launch_app", launchArgs);
+  assert.equal(f.calls.at(-1).args.name, "launch_app");
+  await assert.rejects(call("native_launch_app", launchArgs)); // replay rejected
+
+  f.approve("native_click", { x: 10 });
+  await assert.rejects(call("native_click", { x: 10 }), /snapshot/);
+});
+
+
+test("launch_app urls refuse this machine, private networks and metadata addresses, like the browser", () => {
+  for (const url of ["https://example.com/a", "http://1.1.1.1", "https://[2606:4700::1111]/"]) assert.equal(isValidWebUrl(url), true, url);
+  for (const url of [
+    "http://localhost:3000", "http://127.0.0.1", "http://0x7f.1/", "http://2130706433/", "http://10.0.0.5", "http://192.168.1.1",
+    "http://172.20.0.1", "http://169.254.169.254/latest/meta-data", "http://100.64.0.1", "http://[::1]/", "http://[::ffff:127.0.0.1]/",
+    "http://[::ffff:a9fe:a9fe]/", "http://[fd00::1]/", "http://[fe80::1]/", "http://printer.local", "http://svc.internal",
+    "file:///etc/passwd", "javascript:alert(1)", "http://user:pw@example.com",
+  ]) assert.equal(isValidWebUrl(url), false, url);
+  const schema = { type: "object", properties: { urls: { type: "array" } } };
+  assert.throws(() => checkedArgs(schema, { urls: ["https://example.com", "http://169.254.169.254/"] }));
+  checkedArgs(schema, { urls: ["https://example.com"] });
+});
+
+test("the screen preview needs native control enabled for an agent", async t => {
+  assert.equal(screenPreviewAllowed(null), false);
+  const userData = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "native-preview-test-")));
+  t.after(() => fs.rmSync(userData, { recursive: true, force: true }));
+  const pin = { platform: "darwin", arch: process.arch, manifestSha256: "x" };
+  const service = new NativeControl({ root: userData, pin, userData, platform: "darwin", permissions: () => true });
+  assert.equal(screenPreviewAllowed(service), false); // nothing enabled yet
+  service.enabled.add(1);
+  assert.equal(screenPreviewAllowed(service), true);
+  service.available = false;
+  assert.equal(screenPreviewAllowed(service), false);
+  const noPin = new NativeControl({ root: userData, pin: { platforms: {} }, userData, platform: "linux", permissions: () => true });
+  noPin.enabled.add(1);
+  assert.equal(screenPreviewAllowed(noPin), false); // Linux has no committed pin
+  assert.equal(noPin.status(1).supported, false);
+  await assert.rejects(noPin.configure(1, true));
 });

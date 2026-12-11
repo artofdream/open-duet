@@ -20,7 +20,7 @@ from tests.services.test_app_settings import configured, put  # noqa: F401
 async def execution(configured, monkeypatch, tmp_path):
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({"steps": [{"type": "chat"}]}))
-    def args(executable, session_id, tools=False, resume=False):
+    def args(executable, session_id, tools=False, resume=False, **_options):
         return [str(executable), str(FAKE_CLI), str(plan), "resume" if resume else "new", session_id, "1" if tools else "0"]
     monkeypatch.setattr(local_claude_runner, "build_args", args)
     await put(configured, "LOCAL_CLAUDE_CLI_PATH", sys.executable)

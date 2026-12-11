@@ -3,12 +3,12 @@ from datetime import UTC, datetime
 
 from sqlalchemy import func, select
 
-from app.db.models import Routine, RoutineRun, WorkItem, WorkItemRun
+from app.db.models import Approval, Routine, RoutineRun, Turn, WorkColumn, WorkItem, WorkItemRun
 from app.db.models.routine import ACTIVE_RUN_STATES
 from app.db.transactions import begin_write
 from app.schemas.work_item import WorkRunResponse, WorkResponse
 from app.services import routine_service as routines
-from app.services import work_events
+from app.services import work_board_rules, work_events
 from app.services.work_planner import error
 
 
@@ -57,9 +57,12 @@ async def list_runs(db, owner, item_id):
 
 
 async def with_status(db, owner, items):
-    """Batch the latest receipt into board/calendar cards without full history."""
+    """Batch the latest receipt, blocking titles, and pending approvals into cards without N+1."""
+    if not items:
+        return []
+    item_ids = [item.id for item in items]
     latest_ids = select(func.max(WorkItemRun.id)).where(
-        WorkItemRun.owner_id == owner, WorkItemRun.work_item_id.in_([item.id for item in items])
+        WorkItemRun.owner_id == owner, WorkItemRun.work_item_id.in_(item_ids)
     ).group_by(WorkItemRun.work_item_id)
     rows = (await db.execute(select(WorkItemRun, RoutineRun).outerjoin(
         RoutineRun, RoutineRun.routine_id == WorkItemRun.routine_id).where(WorkItemRun.id.in_(latest_ids)))).all()
@@ -68,7 +71,49 @@ async def with_status(db, owner, items):
         state = execution_state(receipt, run)
         statuses[receipt.work_item_id] = dict(execution_state=state, execution_attempt=receipt.attempt,
                                              execution_thread_id=run.thread_id if run else None)
-    return [WorkResponse.model_validate(item).model_copy(update=statuses.get(item.id, {})) for item in items]
+
+    need_ids = {nid for item in items for nid in (getattr(item, "needs_ids", None) or [])}
+    col_key_by_id: dict[int, str] = {}
+    titles_by_id: dict[int, str] = {}
+    if need_ids:
+        need_rows = (
+            await db.execute(
+                select(WorkItem.id, WorkItem.title, WorkColumn.key)
+                .join(WorkColumn, WorkColumn.id == WorkItem.column_id)
+                .where(WorkItem.owner_id == owner, WorkItem.id.in_(need_ids))
+            )
+        ).all()
+        for tid, title, col_key in need_rows:
+            col_key_by_id[tid] = col_key
+            titles_by_id[tid] = title
+
+    thread_ids = {item.thread_id for item in items if item.thread_id is not None}
+    for st in statuses.values():
+        if st.get("execution_thread_id") is not None:
+            thread_ids.add(st["execution_thread_id"])
+    pending_counts: dict[int, int] = {}
+    if thread_ids:
+        app_rows = (
+            await db.execute(
+                select(Approval.thread_id, func.count(Approval.id))
+                .join(Turn, Turn.id == Approval.turn_id)
+                .where(Approval.thread_id.in_(thread_ids), Approval.status == "pending", Turn.status == "running")
+                .group_by(Approval.thread_id)
+            )
+        ).all()
+        pending_counts = {tid: int(cnt) for tid, cnt in app_rows}
+
+    out = []
+    for item in items:
+        st = dict(statuses.get(item.id, {}))
+        needs = getattr(item, "needs_ids", None) or []
+        if needs:
+            st["blocked_by_titles"] = work_board_rules.blocked_titles(needs, col_key_by_id, titles_by_id)
+        tid = st.get("execution_thread_id") or item.thread_id
+        if tid is not None and tid in pending_counts:
+            st["pending_approvals_count"] = pending_counts[tid]
+        out.append(WorkResponse.model_validate(item).model_copy(update=st))
+    return out
 
 
 async def start(db, owner, item_id, payload):

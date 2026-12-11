@@ -65,11 +65,14 @@ jobs:
     env:
       DATABASE_BACKEND: sqlite
       TOKEN_ENCRYPTION_KEYS: 3n3b2YkQd0xVv8m1c1m0nq1l4Z3xk9q0n7xv7y5q8wE=
-      OPEN_DUET_BROWSER_IMAGE: open-duet-browser:qa
+      SUPARAGENT_BROWSER_IMAGE: suparagent-browser:qa
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: astral-sh/setup-uv@v5.4.2
-      - run: docker build -t open-duet-browser:qa desktop-image
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - run: docker build -t suparagent-browser:qa desktop-image
       - run: uv sync --frozen
         working-directory: backend
       - run: uv run pytest tests/computers/test_browser.py tests/computers/test_browser_real.py -q
@@ -77,6 +80,11 @@ jobs:
 
   backend-sqlite:
     name: Backend tests (SQLite)
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     needs: changes
     if: needs.changes.outputs.backend == 'true'
     # Pinned: on ubuntu-latest (Ubuntu 26 from 2026-10-19) test_a_hanging_and_a_crashing_engine_block_nothing
@@ -93,13 +101,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: astral-sh/setup-uv@v5.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - name: Install audio validation runtime
+        # Bounded: a slow apt mirror used to hold this step for 13+ minutes. Each attempt is capped,
+        # a stalled attempt is retried on a fresh connection, and the whole step fails at 6 minutes.
+        timeout-minutes: 6
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes ffmpeg
+          if ! command -v ffprobe >/dev/null; then
+            APT="-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=60"
+            ok=0
+            for attempt in 1 2 3; do
+              if sudo timeout 100 apt-get $APT update && \
+                 sudo timeout 150 apt-get $APT install --yes --no-install-recommends ffmpeg; then
+                ok=1; break
+              fi
+              echo "apt attempt $attempt did not finish; retrying" >&2
+            done
+            [ "$ok" = 1 ] || { echo "could not install ffmpeg" >&2; exit 1; }
+          fi
           ffprobe -version
       - run: uv sync --frozen
-      - run: uv run pytest -q
+      - name: Run this shard of the backend tests
+        # The test files are split four ways by position in the sorted file list, one runner each, so the
+        # suite takes about a quarter of the time. Every file is in exactly one shard; none are skipped.
+        run: |
+          files=$(find tests -name 'test_*.py' | LC_ALL=C sort | awk -v n=${{ matrix.shard }} '(NR % 4) == (n % 4)')
+          test -n "$files"
+          uv run pytest -q $files
 
   sandbox-linux:
     name: Linux sandbox enforcement
@@ -118,10 +148,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: astral-sh/setup-uv@v5.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - name: Install namespace runtime
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes bubblewrap
+          # Skip apt when the runner already has it; otherwise fail fast on a mirror/DNS outage instead of hanging.
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install --yes bubblewrap
+          fi
           bwrap --version
           uname -srmo
       - run: uv sync --frozen
@@ -172,6 +208,11 @@ jobs:
 
   backend-postgres:
     name: Backend tests (PostgreSQL)
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     needs: changes
     if: needs.changes.outputs.backend == 'true'
     # Pinned: on ubuntu-latest (Ubuntu 26 from 2026-10-19) test_a_hanging_and_a_crashing_engine_block_nothing
@@ -202,14 +243,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: astral-sh/setup-uv@v5.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - name: Install audio validation runtime
+        # Bounded: a slow apt mirror used to hold this step for 13+ minutes. Each attempt is capped,
+        # a stalled attempt is retried on a fresh connection, and the whole step fails at 6 minutes.
+        timeout-minutes: 6
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes ffmpeg
+          if ! command -v ffprobe >/dev/null; then
+            APT="-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=60"
+            ok=0
+            for attempt in 1 2 3; do
+              if sudo timeout 100 apt-get $APT update && \
+                 sudo timeout 150 apt-get $APT install --yes --no-install-recommends ffmpeg; then
+                ok=1; break
+              fi
+              echo "apt attempt $attempt did not finish; retrying" >&2
+            done
+            [ "$ok" = 1 ] || { echo "could not install ffmpeg" >&2; exit 1; }
+          fi
           ffprobe -version
       - run: uv sync --frozen
       - run: uv run alembic upgrade head
-      - run: uv run pytest -q
+      - name: Run this shard of the backend tests
+        # The test files are split four ways by position in the sorted file list, one runner each, so the
+        # suite takes about a quarter of the time. Every file is in exactly one shard; none are skipped.
+        run: |
+          files=$(find tests -name 'test_*.py' | LC_ALL=C sort | awk -v n=${{ matrix.shard }} '(NR % 4) == (n % 4)')
+          test -n "$files"
+          uv run pytest -q $files
 
   # The real backend process end to end: scratch SQLite, a fake claude CLI,
   # sign-in, an agent turn, an approval, a routine, a refused second backend,
@@ -226,6 +289,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: astral-sh/setup-uv@v5.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - run: uv sync --frozen
       - run: uv run python ../scripts/smoke-backend.py
 
@@ -247,6 +313,9 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - uses: astral-sh/setup-uv@v5.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
       - run: npm ci
         working-directory: frontend
       - run: node --test scripts/build-ui.test.js

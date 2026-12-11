@@ -19,11 +19,11 @@ function findItem(items, predicate) {
 
 test("macOS menu puts Settings in the application menu with the Command accelerator", () => {
   const onOpenSettings = () => {};
-  const template = createApplicationMenuTemplate({ platform: "darwin", appName: "Open Dots", onOpenSettings });
+  const template = createApplicationMenuTemplate({ platform: "darwin", appName: "Suparagent", onOpenSettings });
   const settings = findItem(template, (item) => item.label === "Settings...");
   const appMenu = template[0];
 
-  assert.equal(appMenu.label, "Open Dots");
+  assert.equal(appMenu.label, "Suparagent");
   assert.deepEqual(appMenu.submenu.map((item) => item.role ?? item.label ?? item.type), [
     "about", "separator", "Settings...", "separator", "services", "separator",
     "hide", "hideOthers", "unhide", "separator", "quit",
@@ -87,4 +87,23 @@ test("the menu accelerator does not navigate during IME composition", () => {
   assert.deepEqual(sent, []);
   settings.click(null, null, { isComposing: false, keyCode: 0 });
   assert.deepEqual(sent, [[SETTINGS_NAVIGATION_CHANNEL, SETTINGS_ROUTE]]);
+});
+
+test("the Help menu includes Documentation and opens the documentation URL", () => {
+  const opened = [];
+  const Menu = {
+    buildFromTemplate: (given) => given,
+    setApplicationMenu: () => {},
+  };
+  const template = registerApplicationMenu({
+    Menu,
+    platform: "win32",
+    getWindow: () => null,
+    getOrigin: () => null,
+    openExternal: (url) => opened.push(url),
+  });
+  const docItem = findItem(template, (item) => item.label === "Documentation");
+  assert.ok(docItem, "Documentation menu item must be present");
+  docItem.click();
+  assert.deepEqual(opened, ["https://github.com/Anil-matcha/suparagent/tree/main/docs"]);
 });

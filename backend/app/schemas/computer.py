@@ -4,7 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 Network = Literal["none", "default"]
-ComputerProviderKey = Literal["docker", "boat"]
+ComputerProviderKey = Literal["docker", "boat", "boxd", "vps"]
 
 
 class ComputerSettings(BaseModel):
@@ -50,6 +50,7 @@ class ComputerHealthResponse(BaseModel):
     error: str | None = None
     hosted: bool = False
     browser_local: bool = False
+    cloud_home: bool = False
 
 
 class LastCommandResponse(BaseModel):

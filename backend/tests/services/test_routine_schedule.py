@@ -180,3 +180,52 @@ def test_next_after_dense_gap_expiry_boundaries(zone, expiry, side):
     expected = end if side < 0 else end + timedelta(minutes=1)
     spec = s.normalize("cron", {"expression": "* * * * *"}, zone, now=after)
     assert s.next_after("cron", spec, zone, after) == expected
+
+
+def _walk_every_step(spec, tz_name, after):
+    """The slow, obviously correct answer: test each step from the anchor, one by one."""
+    tz = ZoneInfo(tz_name)
+    anchor = datetime.fromisoformat(spec["anchor"]).astimezone(UTC)
+    step = timedelta(minutes=spec["every_minutes"])
+    candidate = anchor if anchor > after else anchor + ((after - anchor) // step + 1) * step
+    ends_at = datetime.fromisoformat(spec["ends_at"]).astimezone(UTC) if spec.get("ends_at") else None
+    for _ in range(200_000):
+        if ends_at is not None and candidate > ends_at:
+            return None
+        if s._in_interval_constraints(candidate, spec, tz):
+            return candidate
+        candidate += step
+    return None
+
+
+@pytest.mark.parametrize("tz_name", ["UTC", "Europe/Berlin", "America/New_York"])
+@pytest.mark.parametrize("every, window, weekdays", [
+    (15, {"start": "09:00", "end": "17:00"}, None),
+    (45, {"start": "22:00", "end": "06:00"}, None),                  # window across midnight
+    (60, {"start": "09:00", "end": "17:00"}, [1, 2, 3, 4, 5]),       # weekdays only
+    (7, None, [0, 6]),                                               # weekends, odd step
+    (1440, {"start": "08:30", "end": "08:30"}, None),
+])
+def test_interval_jumps_land_on_the_same_occurrence_as_walking_every_step(tz_name, every, window, weekdays):
+    spec = {"every_minutes": every, "anchor": "2026-03-01T00:10:00Z"}
+    if window:
+        spec["window"] = window
+    if weekdays:
+        spec["weekdays"] = weekdays
+    # Dates around both DST changes.
+    for after in (datetime(2026, 3, 7, 12, 3, tzinfo=UTC), datetime(2026, 3, 28, 23, 59, tzinfo=UTC), datetime(2026, 10, 24, 5, 0, tzinfo=UTC)):
+        assert s.next_after("interval", spec, tz_name, after) == _walk_every_step(spec, tz_name, after)
+
+
+def test_a_narrow_window_costs_a_few_jumps_not_thousands_of_steps(monkeypatch):
+    spec = {"every_minutes": 1, "anchor": "2026-03-01T00:00:00Z", "window": {"start": "03:00", "end": "03:05"}}
+    calls = {"n": 0}
+    real = s._in_interval_constraints
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(s, "_in_interval_constraints", counting)
+    assert s.next_after("interval", spec, "UTC", datetime(2026, 3, 7, 3, 6, tzinfo=UTC)) == datetime(2026, 3, 8, 3, 0, tzinfo=UTC)
+    assert calls["n"] < 10          # one step at a time this would be about 1,440 checks

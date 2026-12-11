@@ -47,11 +47,27 @@ step(
   [require("node:path").join(paths.desktop, "node_modules", "electron", "install.js")],
   paths.desktop,
 );
+// Native control is optional for a source checkout, so a failure here is reported loudly but does not stop setup.
+// A dev checkout may regenerate the pin (--update-pin, announced); packaging never does.
+console.log("\n==> Desktop shell: Native desktop driver");
+const native = spawnSync(
+  process.execPath,
+  [require("node:path").join(paths.desktop, "scripts", "prepare-native.js"), "--update-pin"],
+  { cwd: paths.desktop, stdio: "inherit" },
+);
+const nativeFailed = Boolean(native.error) || native.status !== 0;
+if (nativeFailed) {
+  console.error(
+    `\nWARNING: native desktop driver staging FAILED (${native.error?.message || `exit ${native.status}`}). ` +
+      "The desktop app works, but native host control is unavailable until `npm run prepare:native -- --update-pin` succeeds.",
+  );
+}
 
 console.log(
-  "\nSetup is done. Next:\n" +
+  (nativeFailed ? "\nSetup finished WITHOUT native desktop control (see the warning above)." : "") +
+    "\nSetup is done. Next:\n" +
     "  npm run build    build the page the app shows (again after the page's code changes)\n" +
-    "  npm run start    open Open Duet\n" +
+    "  npm run start    open Suparagent\n" +
     "Chat needs a ready engine. For Claude Code or Codex CLI, install it and sign in on this computer.\n" +
     "You can also configure an ACP or API engine in Settings → Engines. See docs/ENGINES.md for setup and capabilities.",
 );

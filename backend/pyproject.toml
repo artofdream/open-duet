@@ -21,6 +21,20 @@ dependencies = [
     "apscheduler>=3.11,<4",
     "tzdata>=2026.4",
     "aiosqlite>=0.20",
+    "pypdf>=6.21.4",
+    "python-docx>=1.2.0",
+    "openpyxl>=3.1.5",
+    "faster-whisper>=1.2.1",
+    "av>=14,<19",
+    "duckdb>=2.0.1",
+    "vl-convert-python>=1.7",
+]
+
+[project.optional-dependencies]
+# Cloud computers on boxd (app/computers/boxd_provider.py). Imported only when
+# a boxd computer is used, so the app starts without it.
+boxd = [
+    "boxd>=0.3.0",
 ]
 
 [tool.fastapi]

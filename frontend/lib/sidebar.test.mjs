@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentTarget, recentVisible, rowStatus, showsUnreadDot, sidebarAgents } from "./sidebar.ts";
+import {
+  agentTarget,
+  isSnoozedThread,
+  orderSections,
+  partitionAgentThreads,
+  partitionAgents,
+  recentConversations,
+  recentVisible,
+  rowStatus,
+  showsUnreadDot,
+  sidebarAgents,
+} from "./sidebar.ts";
 
 const thread = (id, agent_id, updated_at, archived_at = null) => ({ id, agent_id, updated_at, archived_at });
 
@@ -62,4 +73,65 @@ test("the short list keeps anything needing attention beyond the limit", () => {
   assert.deepEqual(recentVisible(threads, 2, (x) => x.id === 5, false).map((x) => x.id), [1, 2, 5]);
   assert.equal(recentVisible(threads, 2, () => false, true).length, 6);
   assert.equal(recentVisible(threads, 10, () => false, false).length, 6);
+});
+
+test("agentTarget prefers explicit main thread when active", () => {
+  const threads = [
+    thread(1, 7, "2026-10-01T10:00:00Z"),
+    thread(2, 7, "2026-10-05T10:00:00Z"),
+  ];
+  assert.deepEqual(agentTarget(threads, 7, 1), { kind: "thread", id: 1 });
+  assert.deepEqual(agentTarget(threads, 7, 999), { kind: "thread", id: 2 });
+});
+
+test("partitionAgents groups pinned, sectioned and unsectioned agents and respects custom section order", () => {
+  const agents = [
+    { id: 1, name: "Writer", pinned: true, section: null, archived_at: null },
+    { id: 2, name: "DevOps", pinned: false, section: "Engineering", archived_at: null },
+    { id: 3, name: "General", pinned: false, section: null, archived_at: null },
+    { id: 4, name: "Researcher", pinned: true, section: "Work", archived_at: null },
+  ];
+  const parts = partitionAgents(agents, false);
+  assert.deepEqual(parts.pinnedAgents.map((a) => a.id), [1]);
+  assert.deepEqual(parts.unsectionedAgents.map((a) => a.id), [3]);
+  assert.deepEqual(orderSections(parts.sections, ["Work"]), ["Work", "Engineering"]);
+});
+
+test("recentConversations filters agent, closed, snoozed, archived and job threads", () => {
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  const list = [
+    { id: 1, agent_id: null, title: "Open", archived_at: null, updated_at: "2026-12-01T10:00:00Z" },
+    { id: 2, agent_id: null, title: "Closed", archived_at: null, closed_at: "2026-12-01T11:00:00Z", updated_at: "2026-12-01T11:30:00Z" },
+    { id: 3, agent_id: null, title: "Snoozed", archived_at: null, snoozed_until: "2026-12-02T09:00:00Z", updated_at: "2026-12-01T11:45:00Z" },
+    { id: 4, agent_id: null, title: "Job", kind: "job", archived_at: null, updated_at: "2026-12-01T11:50:00Z" },
+    { id: 5, agent_id: 1, title: "Agent chat", archived_at: null, updated_at: "2026-12-01T11:55:00Z" },
+  ];
+  assert.equal(isSnoozedThread(list[2], now), true);
+  assert.deepEqual(recentConversations(list, 6, now).map((t) => t.id), [1]);
+});
+
+test("partitionAgentThreads places main, folders, ungrouped, helpers and handles search", () => {
+  const folders = [{ id: "bugs", name: "Bugs", emoji: "🐞" }];
+  const list = [
+    { id: 1, agent_id: 1, title: "Main hub", archived_at: null, updated_at: "2026-12-01T08:00:00Z" },
+    { id: 2, agent_id: 1, title: "Fix login", folder_id: "bugs", archived_at: null, updated_at: "2026-12-01T09:00:00Z" },
+    { id: 3, agent_id: 1, title: "Random", archived_at: null, updated_at: "2026-12-01T10:00:00Z" },
+    { id: 4, agent_id: 1, title: "Nightly", kind: "job", archived_at: null, updated_at: "2026-12-01T11:00:00Z" },
+  ];
+  const res = partitionAgentThreads(list, folders, { mainThreadId: 1 });
+  assert.equal(res.mainThread?.id, 1);
+  assert.deepEqual(res.folderThreads.get("bugs")?.map((t) => t.id), [2]);
+  assert.deepEqual(res.ungroupedThreads.map((t) => t.id), [3]);
+  assert.deepEqual(res.helperThreads.map((t) => t.id), [4]);
+
+  const liveRes = partitionAgentThreads(
+    [
+      ...list.slice(0, 3),
+      { id: 4, agent_id: 1, title: "Nightly", kind: "job", archived_at: null, updated_at: "2026-12-01T11:00:00Z", is_waiting: true },
+    ],
+    folders,
+    { mainThreadId: 1 },
+  );
+  assert.equal(liveRes.helperThreads.length, 0);
+  assert.equal(liveRes.visibleOwnThreads.some((t) => t.id === 4), true);
 });

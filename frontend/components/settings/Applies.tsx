@@ -7,6 +7,12 @@ export function Applies({ when }: { when: string }) {
       : normalized === "restart" || normalized === "after restart"
         ? "after restart"
         : when;
+  const dotClass = label === "now" ? "bg-success/80" : "bg-warning/80";
 
-  return <span className="rounded bg-inset px-2 py-1 text-xs text-muted">Applies: {label}</span>;
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs text-faint">
+      <span aria-hidden="true" className={`size-1.5 rounded-full ${dotClass}`} />
+      <span>Applies: {label}</span>
+    </span>
+  );
 }

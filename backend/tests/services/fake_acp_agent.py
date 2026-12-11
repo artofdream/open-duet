@@ -148,7 +148,7 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": plan["auth_error"]}})
         else:
             send({"jsonrpc": "2.0", "id": rid, "result": {}})
-    elif method in ("session/set_model", "session/set_config_option"):
+    elif method in ("session/set_model", "session/set_config_option", "session/set_mode"):
         if plan.get("model_error"):
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": plan["model_error"], "message": "Model refused"}})
         else:

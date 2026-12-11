@@ -3,6 +3,9 @@ import { afterEach, test } from 'node:test';
 import { api, searchQuery } from './api.ts';
 import {
   attachmentProblem,
+  canContinueTurn,
+  CONTINUE_TEXT,
+  continuableTurnEndKey,
   engineLimitText,
   interruptedText,
   conversationUsage,
@@ -78,8 +81,14 @@ test('conversation totals count only reported turns', () => {
 test('attachments are checked like the server does', () => {
   assert.equal(attachmentProblem({ name: 'a.png', type: 'image/png', size: 10 }), null);
   assert.equal(attachmentProblem({ name: 'notes.MD', type: '', size: 10 }), null);
+  assert.equal(attachmentProblem({ name: 'document.pdf', type: 'application/pdf', size: 100 }), null);
+  assert.equal(attachmentProblem({ name: 'report.docx', type: '', size: 100 }), null);
+  assert.equal(attachmentProblem({ name: 'data.xlsx', type: '', size: 100 }), null);
+  assert.equal(attachmentProblem({ name: 'clip.mp4', type: 'video/mp4', size: 1000 }), null);
   assert.match(attachmentProblem({ name: 'big.png', type: 'image/png', size: 11 * 1024 * 1024 }), /10 MB/);
   assert.match(attachmentProblem({ name: 'big.txt', type: 'text/plain', size: 2 * 1024 * 1024 }), /1 MB/);
+  assert.match(attachmentProblem({ name: 'big.pdf', type: 'application/pdf', size: 26 * 1024 * 1024 }), /25 MB/);
+  assert.match(attachmentProblem({ name: 'big.mp4', type: 'video/mp4', size: 55 * 1024 * 1024 }), /50 MB/);
   assert.match(attachmentProblem({ name: 'setup.exe', type: 'application/x-msdownload', size: 10 }), /can't be attached/);
   assert.match(attachmentProblem({ name: 'empty.txt', type: 'text/plain', size: 0 }), /empty/);
 });
@@ -168,4 +177,35 @@ test('audio transcript segments survive event replay for source review', () => {
   const transcript = { text: 'Uncertain name.', segments: [{ id: 1, start: 0, end: 1, text: 'Uncertain name.' }] };
   const state = applyEvent(emptyTranscript(), { thread_id: 1, seq: 1, type: 'turn.started', turn_id: 1, data: { prompt_text: 'Summarize.', attachments: [{ id: 'a'.repeat(32), name: 'recording.wav', mime: 'audio/wav', bytes: 100, kind: 'audio', transcript }] } });
   assert.deepEqual(state.items[0].attachments[0].transcript, transcript);
+});
+
+test('Continue is offered only for a turn that stopped quiet, out of time or at its length limit', () => {
+  for (const code of ['engine_stalled', 'timeout', 'length']) assert.equal(canContinueTurn('failed', code), true, code);
+  // Setup and sign-in problems need a fix first; a usage limit needs a reset; a stop was the person's choice.
+  for (const code of ['engine_signed_out', 'cli_unavailable', 'engine_limited', 'no_model', '']) assert.equal(canContinueTurn('failed', code), false, code);
+  assert.equal(canContinueTurn('cancelled', 'timeout'), false);
+  assert.equal(canContinueTurn('completed', ''), false);
+  // An interrupted turn tells the person to check what it did first, so it gets no one-click continue.
+  assert.equal(canContinueTurn('interrupted', 'engine_stalled'), false);
+  assert.equal(CONTINUE_TEXT, 'Continue where you left off.');
+});
+
+test('Continue shows only on the last line of a conversation that is not running', () => {
+  const stalled = { kind: 'turn_end', key: 'end-2', status: 'failed', errorCode: 'engine_stalled' };
+  const older = { kind: 'turn_end', key: 'end-1', status: 'failed', errorCode: 'timeout' };
+  const user = { kind: 'user', key: 'u-3' };
+  assert.equal(continuableTurnEndKey([older, user, stalled], false), 'end-2');
+  assert.equal(continuableTurnEndKey([older, user, stalled], true), null);
+  assert.equal(continuableTurnEndKey([stalled, user], false), null);
+  assert.equal(continuableTurnEndKey([stalled, older], false), 'end-1');
+  assert.equal(continuableTurnEndKey([{ ...stalled, errorCode: 'engine_signed_out' }], false), null);
+  assert.equal(continuableTurnEndKey([], false), null);
+});
+
+test('a note about continuing by itself does not hide the Continue button it points to', () => {
+  const stalled = { kind: 'turn_end', key: 'end-4', status: 'failed', errorCode: 'timeout' };
+  const note = { kind: 'auto_continue', key: 'ac-1', status: 'stopped' };
+  assert.equal(continuableTurnEndKey([stalled, note], false), 'end-4');
+  assert.equal(continuableTurnEndKey([stalled, note], true), null);
+  assert.equal(continuableTurnEndKey([note], false), null);
 });

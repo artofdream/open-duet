@@ -15,7 +15,26 @@ class Team(Base):
     owner_id: Mapped[str] = mapped_column(String, nullable=False)
     name: Mapped[str] = mapped_column(String, nullable=False)
     lead_agent_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    coordination: Mapped[dict | None] = mapped_column(JSONValue, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, server_default=func.now())
+
+
+class DepartmentMeta(Base):
+    """Per-department brief, defaults, and stable memory key scoped to an owner."""
+
+    __tablename__ = "department_meta"
+    __table_args__ = (
+        Index("uq_department_meta_owner_name", "owner_id", "name", unique=True),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, Identity(always=True), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String, nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    memory_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    brief: Mapped[str | None] = mapped_column(Text, nullable=True)
+    defaults: Mapped[dict | None] = mapped_column(JSONValue, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, server_default=func.now())
 
 
@@ -117,8 +136,22 @@ class Room(Base):
     archived_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     deleting_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     created_by: Mapped[str] = mapped_column(String, nullable=False, default='person', server_default='person')
+    # SHA-256 hex of the room's webhook secret; null means posting by webhook is off.
+    webhook_secret_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, server_default=func.now())
+
+
+class RoomWebhookReceipt(Base):
+    """A bounded retry window for a webhook post, committed with its message."""
+
+    __tablename__ = "room_webhook_receipt"
+    __table_args__ = (Index("ix_room_webhook_receipt_expires_at", "expires_at"),)
+    room_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("room.id", ondelete="CASCADE"), primary_key=True)
+    key_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
 
 
 class RoomMember(Base):
@@ -161,9 +194,12 @@ class RoomDispatch(Base):
 
 
 class TeamSetupRequest(Base):
-    """One applied or decided change to the team's agents (a setup plan or a
-    deletion). The row is the receipt: a repeated request id replays its result,
-    and undo reads what it needs from `undo`."""
+    """One setup plan or deletion request for the team's agents.
+
+    A setup plan can remain pending with its current version in `result`; the
+    same row later becomes the applied/declined receipt. Undo reads its snapshot
+    from `undo`.
+    """
 
     __tablename__ = "team_setup_request"
     __table_args__ = (

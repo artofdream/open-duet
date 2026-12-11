@@ -28,7 +28,16 @@ class Notification(Base):
     routine_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     run_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    agent_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    job_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    work_item_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    group_kind: Mapped[str] = mapped_column(
+        String, nullable=False, default="for_you", server_default="for_you"
+    )
+    reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    dedup_key: Mapped[str | None] = mapped_column(String, nullable=True)
     read_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    done_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime, server_default=func.now(), nullable=False
     )

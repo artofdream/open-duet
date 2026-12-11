@@ -172,7 +172,10 @@ def test_upgrading_keeps_every_row_index_and_foreign_key(existing, tmp_path):
     connection = connect(existing)
     try:
         assert all_rows(connection, columns_before) == rows_before
-        assert index_sql(connection) == indexes_before
+        # Later migrations may add new indexes (e.g. ix_thread_agent_listing); every pre-existing one must remain intact.
+        current_indexes = index_sql(connection)
+        for name, ddl in indexes_before.items():
+            assert current_indexes.get(name) == ddl
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not [n for (n,) in connection.execute(

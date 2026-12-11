@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+html {
+  scroll-behavior: smooth;
+}
+
 /* Colours are semantic tokens, declared once per theme. <html data-theme="light|dark"> is
    always set before first paint (lib/theme.ts), so there is no media-query fallback to
    keep in step. scripts/check-contrast.mjs reads these blocks and fails CI when a text
@@ -25,6 +29,7 @@
   --focus: #3151c8;
   --bubble-user: #ebe7dd;
   --code-bg: #f0ede6;
+  --scrollbar: #c9c0ae;
   --scrim: rgb(20 18 14 / 0.45);
   color-scheme: light;
 }
@@ -47,6 +52,7 @@
   --focus: #93a8ff;
   --bubble-user: #2a2a30;
   --code-bg: #19191c;
+  --scrollbar: #3d3d3d;
   --scrim: rgb(0 0 0 / 0.6);
   color-scheme: dark;
 }
@@ -107,16 +113,18 @@
   --text-title--line-height: 1.5rem;
   --text-heading: 1.375rem;
   --text-heading--line-height: 1.75rem;
-  --text-chat: 0.9375rem;
-  --text-chat--line-height: 1.75rem;
+  --text-chat: 0.875rem;
+  --text-chat--line-height: 1.45rem;
   --ease-ui: cubic-bezier(0.22, 1, 0.36, 1);
-  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-geist-mono), ui-monospace, monospace;
   --animate-pop-in: pop-in var(--dur-base) var(--ease-ui);
   --animate-fade-in: fade-in var(--dur-base) var(--ease-ui);
   --animate-sheet-in: sheet-in var(--dur-base) var(--ease-ui);
   --animate-drawer-in: drawer-in var(--dur-base) var(--ease-ui);
   --animate-inspector-in: inspector-in var(--dur-base) var(--ease-ui);
+  --animate-inline-panel-in: inline-panel-in 0.22s var(--ease-ui);
+  --animate-accordion-in: accordion-in 0.18s var(--ease-ui);
 }
 
 /* Existing `dark:` classes follow the chosen theme, not only the operating system. */
@@ -152,6 +160,14 @@
   from { opacity: 0; transform: translateY(24px); }
   to { opacity: 1; transform: none; }
 }
+@keyframes inline-panel-in {
+  from { opacity: 0; margin-right: -260px; transform: translateX(18px); }
+  to { opacity: 1; margin-right: 0; transform: none; }
+}
+@keyframes accordion-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: none; }
+}
 
 body {
   background: var(--bg-app);
@@ -181,9 +197,48 @@ body {
     scroll-behavior: auto !important;
   }
 }
-/* Leave a little breathing room when settings search or deep links jump to a row. */
+@keyframes settings-highlight {
+  0% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+/* Leave breathing room below sticky headers when settings search or deep links jump to a row. */
 [data-setting-id],
 [data-setting-container] {
-  scroll-margin-top: 1.5rem;
+  scroll-margin-top: 4.5rem;
+}
+[data-settings-highlight="true"] {
+  border-radius: var(--radius-card);
+  animation: settings-highlight 1.2s var(--ease-ui);
+}
+
+/* Slim floating pill scrollbars across sidebar, panels and scrollable lists. */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+  background-color: var(--scrollbar);
+}
+::-webkit-scrollbar-thumb:vertical { min-height: 40px; }
+::-webkit-scrollbar-thumb:horizontal { min-width: 40px; }
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  border-width: 1px;
+  background-color: color-mix(in srgb, var(--scrollbar) 55%, var(--ink));
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+@supports (-moz-appearance: none) {
+  :is(.overflow-y-auto, .overflow-auto, .overflow-x-auto, .overflow-y-scroll, .overflow-x-scroll, .overflow-scroll) {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar) transparent;
+  }
 }
 

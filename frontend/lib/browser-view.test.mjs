@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buttonName, canDrive, framePoint, keyMessage, modifiers, mouseMessage, navMessage, parseServerText, retryDelayMs, textMessage, viewNote, viewState, wheelMessage } from './browser-view.ts';
+import { buttonName, canDrive, formatAddressDisplay, framePoint, historyMessage, keyMessage, letterbox, mapToPage, modifiers, mouseMessage, navMessage, nextZoom, parseServerText, reloadMessage, retryDelayMs, shouldStream, tabActionMessage, tabLabel, textMessage, viewNote, viewState, wheelMessage } from './browser-view.ts';
+import { passkeyWallAt, resolveAddressBarInput } from './browser-address.ts';
 
 const rect = { left: 10, top: 20, width: 640, height: 400 };
 const size = { w: 1280, h: 800 };
@@ -38,8 +39,27 @@ test('keys: named and printable are relayed with modifier bits, others are not',
 test('server text messages', () => {
   assert.deepEqual(parseServerText('{"t":"size","w":1000,"h":600}'), { kind: 'size', size: { w: 1000, h: 600 } });
   assert.deepEqual(parseServerText('{"t":"refused","text":"No."}'), { kind: 'refused', text: 'No.' });
+  assert.deepEqual(parseServerText('{"t":"nav","url":"https://example.com","title":"Ex","loading":true,"canGoBack":true,"canGoForward":false}'), {
+    kind: 'nav',
+    nav: { url: 'https://example.com', title: 'Ex', loading: true, canGoBack: true, canGoForward: false },
+  });
+  assert.deepEqual(parseServerText('{"t":"tabs","tabs":[{"id":"1","title":"One","url":"https://example.com","active":true},{"id":"","title":"bad"}]}'), {
+    kind: 'tabs',
+    tabs: [{ id: '1', title: 'One', url: 'https://example.com', active: true }],
+  });
   assert.equal(parseServerText('{"t":"size","w":0,"h":600}'), null);
   assert.equal(parseServerText('nonsense'), null);
+});
+
+test('reload, history, tab messages and display helpers', () => {
+  assert.deepEqual(reloadMessage(), { t: 'reload' });
+  assert.deepEqual(historyMessage(-1), { t: 'history', delta: -1 });
+  assert.deepEqual(tabActionMessage('activate', 'abc'), { t: 'tab', action: 'activate', id: 'abc' });
+  assert.deepEqual(tabActionMessage('new'), { t: 'tab', action: 'new' });
+  assert.equal(formatAddressDisplay('https://example.com/'), 'example.com');
+  assert.equal(formatAddressDisplay('about:blank'), '');
+  assert.equal(tabLabel({ title: '', url: 'https://docs.example.com/path' }), 'docs.example.com');
+  assert.equal(tabLabel({ title: 'Docs', url: 'https://docs.example.com/path' }), 'Docs');
 });
 
 test('watching starts view-only and only taking control makes the session drive', () => {
@@ -79,4 +99,48 @@ test('the plain notes name the state and only the held session warns about the 2
   assert.match(viewNote('watching'), /keeps working/);
   assert.match(viewNote('lost'), /20 seconds/);
   for (const state of ['waiting', 'starting', 'watching', 'taking', 'driving']) assert.doesNotMatch(viewNote(state), /Connection lost|20 seconds/);
+});
+
+test('watching pauses when the panel or page is hidden; a held session never pauses', () => {
+  assert.equal(shouldStream(true, true, 'watching'), true);
+  assert.equal(shouldStream(false, true, 'watching'), false);
+  assert.equal(shouldStream(true, false, 'starting'), false);
+  assert.equal(shouldStream(false, false, 'waiting'), false);
+  assert.equal(shouldStream(false, false, 'driving'), true);
+  assert.equal(shouldStream(false, true, 'taking'), true);
+});
+
+test('letterbox and mapToPage handle aspect-ratio padding and drag clamping', () => {
+  const box = { left: 0, top: 0, width: 800, height: 600 };
+  const pad = letterbox(box, { width: 1280, height: 800 });
+  assert.equal(pad.width, 800);
+  assert.equal(pad.height, 500);
+  assert.equal(pad.top, 50);
+  assert.deepEqual(mapToPage(box, { w: 1280, h: 800 }, 400, 300), { x: 640, y: 400 });
+  assert.equal(mapToPage(box, { w: 1280, h: 800 }, 400, 10, false), null);
+  assert.deepEqual(mapToPage(box, { w: 1280, h: 800 }, 400, 10, true), { x: 640, y: 0 });
+});
+
+test('omnibox resolution, zoom stepping, and extended server events', () => {
+  assert.equal(resolveAddressBarInput('example.com'), 'https://example.com/');
+  assert.equal(resolveAddressBarInput('localhost:3000'), 'http://localhost:3000/');
+  assert.equal(resolveAddressBarInput('weather in delhi'), 'https://duckduckgo.com/?q=weather%20in%20delhi');
+  assert.equal(passkeyWallAt('https://accounts.google.com/signin'), 'google');
+  assert.equal(passkeyWallAt('https://example.com'), null);
+  assert.equal(nextZoom(1, 1), 1.1);
+  assert.equal(nextZoom(1, -1), 0.9);
+  assert.deepEqual(parseServerText('{"t":"viewport","setting":{"mode":"preset","preset":"phone"},"zoom":1.25}'), {
+    kind: 'viewport',
+    setting: { mode: 'preset', preset: 'phone' },
+    zoom: 1.25,
+  });
+  assert.deepEqual(parseServerText('{"t":"dialog","dialogType":"confirm","message":"Continue?","defaultPrompt":""}'), {
+    kind: 'dialog',
+    dialog: { dialogType: 'confirm', message: 'Continue?', defaultPrompt: '' },
+  });
+  assert.deepEqual(parseServerText('{"t":"download","guid":"g1","fileName":"report.pdf"}'), {
+    kind: 'download',
+    guid: 'g1',
+    fileName: 'report.pdf',
+  });
 });

@@ -3,7 +3,7 @@
 One encrypted row in the credential table (`user_credential`, provider
 `integration:composio`, like `engine:<id>`; no migration):
 
-    {"api_key": "ak_...", "user_id": "opendots_<hex>", "session_id": "..." | null}
+    {"api_key": "ak_...", "user_id": "suparagent_<hex>", "session_id": "..." | null}
 
 `user_id` is this installation's one Composio user. Connections belong to that
 user, not to a session, so a lost session is replaced without losing them.
@@ -23,6 +23,7 @@ from app import composio_catalog, composio_generic, composio_tools
 from app.db.models.user_credential import UserCredential
 from app.db.transactions import begin_write
 from app.services import user_credential_service
+from app.core import tool_timeout
 from app.services.composio_client import Account, ComposioClient, ComposioError, Link
 
 PROVIDER = "integration:composio"
@@ -88,7 +89,7 @@ async def set_key(db: AsyncSession, owner_id: str, key: str, make_client) -> Non
         raise UserError(422, "invalid_composio_key", "A Composio project key starts with ak_ and has no spaces.")
     async with lock:
         previous = await load(db, owner_id)
-        user_id = previous["user_id"] if previous else "opendots_" + uuid.uuid4().hex
+        user_id = previous["user_id"] if previous else "suparagent_" + uuid.uuid4().hex
         try:
             await make_client(key).accounts(user_id)
         except ComposioError as exc:
@@ -220,7 +221,7 @@ def _agent_error(exc: ComposioError) -> dict:
 
 def _choose(active: list[Account], alias: str | None, app: str) -> tuple[Account | None, dict | None]:
     if not active:
-        return None, {"error": f"No {app} account is connected. The person can connect one in Settings.", "code": "not_connected"}
+        return None, {"error": f"No {app} account is connected. Call request_app_connection for {app} to show the person a card, then end your turn; do not retry.", "code": "not_connected"}
     names = sorted(a.alias or a.id for a in active)
     if alias is not None:
         match = [a for a in active if (a.alias or "").lower() == alias.lower()]
@@ -277,18 +278,126 @@ DONE_UNREADABLE = {
 }
 
 
+async def _execute(client, session_id, slug, arguments, account_id):
+    """client.execute under the single tool timeout; a timeout reads as 'unavailable',
+    so a change is reported as unknown and never retried."""
+    try:
+        async with asyncio.timeout(tool_timeout.seconds()):
+            return await client.execute(session_id, slug, arguments, account_id)
+    except TimeoutError:
+        raise ComposioError("unavailable", "The app did not answer in time.") from None
+
+
+async def _edited_commit(client, session_id, account_id, arguments: dict) -> dict:
+    """Turn an insert_after edit into a whole-file commit: read the file on the branch, add the line(s),
+    and send the new text with the blob id that was read. Only a read happens here."""
+    import base64
+    from app import composio_tools
+
+    read = composio_tools.BY_NAME["github_get_file"]
+    done = await _execute(client, session_id, read.slug, {"owner": arguments["owner"], "repo": arguments["repo"],
+                                                          "path": arguments["path"], "ref": arguments["branch"]}, account_id)
+    if done.result_type != "completed":
+        raise composio_tools.BadArguments("The file could not be read, so nothing was changed.")
+    text, sha = composio_tools.edit_source(done.data)
+    new = composio_tools.insert_after_line(text, arguments["insert_after"], arguments["insert_text"])
+    if len(new) > 1_000_000:
+        raise composio_tools.BadArguments("The edited file would be too large.")
+    sent = {k: v for k, v in arguments.items() if k not in ("insert_after", "insert_text")}
+    sent["content"], sent["sha"] = base64.b64encode(new.encode("utf-8")).decode("ascii"), sha
+    return sent
+
+
+MAX_SHARE_PAGES = 5  # pages of 30 scanned per search call while a share of the mailbox is set
+
+
+async def _shared_result(client, session_id: str, tool, arguments: dict, account_id: str, done, rule, want: int) -> dict:
+    """What the agent may see of a Gmail answer under a share of the mailbox (app/gmail_share.py).
+
+    Rows outside the share are dropped from the raw answer before it is cut down, so `count`,
+    `truncated` and the profile totals never say how much was hidden."""
+    from app import composio_tools, gmail_share
+
+    if tool.name == "gmail_fetch_emails":
+        collected: list = []
+        data, pages = done.data, 0
+        while True:
+            kept, _, token = gmail_share.split_rows(tool, data, rule)
+            collected.extend(kept)
+            pages += 1
+            if len(collected) >= want or not token or pages >= MAX_SHARE_PAGES:
+                break
+            try:
+                more = await _execute(client, session_id, tool.slug, {**arguments, "page_token": token}, account_id)
+            except ComposioError:
+                token = None  # what was found is shown; the agent can search again
+                break
+            if more.result_type != "completed":
+                token = None
+                break
+            data = more.data
+        trimmed = len(collected) > want
+        if trimmed:  # rows past `want` were read, so a token for the next page would skip them: do not give one
+            collected, token = collected[:want], None
+        shaped = {tool.list_key: collected}
+        if token:
+            shaped[tool.cursor_key] = token
+        result = composio_tools.project(tool, shaped)
+        if trimmed:
+            result["truncated"] = True
+        return result
+    result = composio_tools.project(tool, done.data)
+    if tool.name == "gmail_fetch_message" and not gmail_share.message_in_share(result, rule):
+        return dict(gmail_share.OUTSIDE)  # the content is dropped here and never returned
+    if tool.name == "gmail_get_profile":
+        return gmail_share.strip_profile(result, rule)
+    return result
+
+
+async def _run_label_tool(db, owner_id: str, client, record: dict, session_id: str, tool, arguments: dict,
+                          account_id: str, context: dict | None) -> dict:
+    """The two Gmail label tools (services/worker_label_ops.py), after the account, share and routine rules.
+    A Composio problem before anything changed a thread is reported like any other; a forgotten session is replaced."""
+    from app.services import worker_label_ops
+
+    for attempt in range(2):
+        try:
+            if tool.special == "label_list":
+                return await worker_label_ops.list_labels(db, owner_id, client, session_id, account_id, _execute)
+            return await worker_label_ops.apply(db, owner_id, client, session_id, account_id, arguments, context, _execute)
+        except ComposioError as exc:
+            if exc.kind != "not_found":
+                return _agent_error(exc)
+            # Composio forgot the session (the connection belongs to the user, so it is replaced).
+            try:
+                session_id, record = await _session(db, owner_id, client, record, replace=session_id)
+            except ComposioError as again:
+                return _agent_error(again)
+            if tool.special == "label_apply" or attempt:
+                return dict(SESSION_EXPIRED)
+    return dict(SESSION_EXPIRED)
+
+
 async def run_tool(db: AsyncSession, owner_id: str, make_client, tool, arguments: dict, alias: str | None, *,
                    account_id: str | None = None, allowed_account_ids: list[str] | None = None,
-                   before_execute=None) -> dict:
+                   before_execute=None, shares: dict | None = None, mark_context: dict | None = None) -> dict:
     """Run one allowed tool as one connected account and return what the agent may see.
     Never raises for a Composio problem: the agent gets a short error instead.
 
     A read may be retried once on a forgotten session. A change never is: it is sent
     once, and a failure that leaves it unknown is reported as unknown, so the agent is
-    told not to repeat it. A change that went through is never reported as a failure."""
-    from app import composio_tools
+    told not to repeat it. A change that went through is never reported as a failure.
 
-    write = tool.kind == "write"
+    `shares` is the agent's `connector_shares` (app/gmail_share.py): the share of a Gmail
+    mailbox it may see. Every caller that acts for an agent must pass it; None means no rule
+    (tests/services/test_run_tool_callers.py checks that no caller forgets).
+
+    `mark_context` ({"agent_id", "turn_id", "run_id"}) is only for gmail_triage_mark, which records in this
+    app's database and never reaches Composio (services/shadow_marks.py), and for the label tools, which
+    record each label they add (services/worker_label_ops.py)."""
+    from app import composio_tools, gmail_share
+
+    write = tool.kind != "read"  # a label is a change too: sent once, never repeated after an unknown outcome
     record = await load(db, owner_id)
     if record is None:
         return {"error": "Connected apps are not set up. The person can add their Composio key in Settings.", "code": "not_configured"}
@@ -310,15 +419,49 @@ async def run_tool(db: AsyncSession, owner_id: str, make_client, tool, arguments
             account, problem = _choose(active, alias, tool.app)
         if problem:
             return problem
+        rule, want = None, 0
+        if tool.app == gmail_share.APP and shares:
+            # The rule of the account actually used. A damaged rule denies; it never grants.
+            try:
+                rule = gmail_share.rule_for(shares, tool.app, account.id)
+            except gmail_share.ShareInvalid:
+                return dict(gmail_share.INVALID)
+            refusal = gmail_share.precheck(tool.name, arguments, rule)
+            if refusal is not None:
+                return refusal
+            if rule is not None and tool.name == "gmail_fetch_emails":
+                want = int(arguments.get("max_results") or 10)
+                arguments = {**arguments, "max_results": 30}  # scan whole pages so a small share still finds rows
         if before_execute is not None:
             refusal = await before_execute(account.id)
             if refusal is not None:
                 return refusal
+        if tool.special == "lesson_propose":
+            # Like the triage mark: this app's own files only, never a Composio call.
+            from app.services import history_learning
+            return history_learning.record_from_tool((mark_context or {}).get("agent_id"), arguments)
+        if tool.special == "triage_mark":
+            # After the account rules, the share rule and the routine's receipt: no session and no Composio call.
+            from app.services import shadow_marks
+            return await shadow_marks.record(db, owner_id, arguments, account.id, rule, mark_context)
         session_id, record = await _session(db, owner_id, client, record)
+        if tool.special == "sent_replies":
+            # The owner opted in separately, so the share of the mailbox is not applied; the opt-in's own bounds are.
+            from app.services import history_reader
+            return await history_reader.read(db, owner_id, client, session_id, account.id, mark_context)
+        if tool.special in ("label_apply", "label_list"):
+            return await _run_label_tool(db, owner_id, client, record, session_id, tool, arguments, account.id, mark_context)
     except ComposioError as exc:  # nothing was sent for the tool yet
         return _agent_error(exc)
+    if tool.name == "github_commit_file" and "insert_after" in arguments:
+        try:
+            arguments = await _edited_commit(client, session_id, account.id, arguments)
+        except composio_tools.BadArguments as exc:
+            return {"error": str(exc), "code": "bad_arguments"}
+        except ComposioError as exc:  # nothing was written: only the file was read
+            return _agent_error(exc)
     try:
-        done = await client.execute(session_id, tool.slug, arguments, account.id)
+        done = await _execute(client, session_id, tool.slug, arguments, account.id)
     except ComposioError as exc:
         if write and exc.kind in ("unavailable", "bad_response"):
             return dict(OUTCOME_UNKNOWN)
@@ -329,11 +472,13 @@ async def run_tool(db: AsyncSession, owner_id: str, make_client, tool, arguments
             session_id, record = await _session(db, owner_id, client, record, replace=session_id)
             if write:
                 return dict(SESSION_EXPIRED)
-            done = await client.execute(session_id, tool.slug, arguments, account.id)
+            done = await _execute(client, session_id, tool.slug, arguments, account.id)
         except ComposioError as again:
             return _agent_error(again)
     if done.result_type == "completed":
         try:
+            if rule is not None:
+                return await _shared_result(client, session_id, tool, arguments, account.id, done, rule, want)
             return composio_tools.project(tool, done.data)
         except composio_tools.BadArguments as exc:
             return dict(DONE_UNREADABLE) if write else {"error": str(exc), "code": "unreadable_answer"}

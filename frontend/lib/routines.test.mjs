@@ -4,12 +4,14 @@ import { api } from './api.ts';
 import {
   badgeText,
   curlExample,
+  hmacCurlExample,
   canSaveSchedulePreview,
   emptySchedule,
   formatSchedulePreviewWhen,
   isActiveRun,
   localInputValue,
   nextRunText,
+  routineStatus,
   runStateLabel,
   runStateTone,
   scheduleDraftOf,
@@ -102,8 +104,16 @@ test('run states and triggers read as words', () => {
 test('next run text covers paused, manual and none', () => {
   assert.equal(nextRunText({ paused: true, next_run_at: null, schedule_kind: 'cron', timezone: 'UTC' }), 'Paused');
   assert.match(nextRunText({ paused: false, next_run_at: null, schedule_kind: 'manual', timezone: 'UTC' }), /by hand/);
-  assert.equal(nextRunText({ paused: false, next_run_at: null, schedule_kind: 'once', timezone: 'UTC' }), 'No upcoming run');
+  assert.equal(nextRunText({ paused: false, next_run_at: null, schedule_kind: 'once', timezone: 'UTC' }), 'Done');
+  assert.equal(nextRunText({ paused: false, next_run_at: null, schedule_kind: 'once', timezone: 'UTC', status: 'done' }), 'Done');
   assert.match(nextRunText({ paused: false, next_run_at: '2026-10-19T07:00:00Z', schedule_kind: 'cron', timezone: 'UTC' }), /^Next: /);
+});
+
+test('routine status covers on, off and done switch semantics', () => {
+  assert.equal(routineStatus({ paused: false, next_run_at: '2026-10-19T07:00:00Z', schedule_kind: 'cron' }), 'on');
+  assert.equal(routineStatus({ paused: true, next_run_at: null, schedule_kind: 'cron' }), 'off');
+  assert.equal(routineStatus({ paused: false, next_run_at: null, schedule_kind: 'once' }), 'done');
+  assert.equal(routineStatus({ paused: true, next_run_at: null, schedule_kind: 'once', status: 'done' }), 'done');
 });
 
 test('webhook url, curl and badge', () => {
@@ -137,4 +147,42 @@ test('routine calls use the routine routes', async () => {
     ['POST', '/api/v1/notifications/read-all'],
   ]);
   assert.deepEqual(JSON.parse(calls[1].options.body), { schedule_kind: 'cron', schedule_spec: { expression: '* * * * *' }, timezone: 'UTC' });
+});
+
+import { waitingQuestionsFor } from './routines.ts';
+
+test('waiting routine questions skip the open thread and empty runs, oldest first', () => {
+  const a = { thread_id: 1, waiting_since: '2026-11-09T10:00:00Z', approvals: [{}] };
+  const b = { thread_id: 2, waiting_since: '2026-11-09T09:00:00Z', approvals: [{}] };
+  const c = { thread_id: 3, waiting_since: '2026-11-09T08:00:00Z', approvals: [] };
+  const d = { thread_id: 4, waiting_since: null, approvals: [{}] };
+  assert.deepEqual(waitingQuestionsFor([a, b, c, d], 1), [d, b]);
+  assert.deepEqual(waitingQuestionsFor([a, b], null), [b, a]);
+  assert.deepEqual(waitingQuestionsFor([], 5), []);
+});
+
+test('full control endpoints serialize payloads and support limit resets and HMAC', async () => {
+  const calls = respondJson(200, []);
+  await api.runRoutineNow(7, { payload: '{"k":"v"}', override_prompt: 'Override text' });
+  await api.testRoutineWebhook(7, { payload: { action: 'opened' }, event_name: 'pull_request' });
+  await api.enableRoutineWebhookHmac(7);
+  await api.disableRoutineWebhookHmac(7);
+  await api.getRoutineLimitResets();
+  await api.moveRoutineAfterReset({ routine_id: 7, engine: 'claude' });
+  assert.deepEqual(calls.map((c) => [c.options?.method ?? 'GET', new URL(c.url).pathname]), [
+    ['POST', '/api/v1/routines/7/run'],
+    ['POST', '/api/v1/routines/7/webhook/test'],
+    ['POST', '/api/v1/routines/7/webhook/hmac'],
+    ['DELETE', '/api/v1/routines/7/webhook/hmac'],
+    ['GET', '/api/v1/routines/limit-resets'],
+    ['POST', '/api/v1/routines/limit-resets/after-reset'],
+  ]);
+  assert.deepEqual(JSON.parse(calls[0].options.body), { payload: '{"k":"v"}', override_prompt: 'Override text' });
+  assert.deepEqual(JSON.parse(calls[1].options.body), {
+    payload: '{"action":"opened"}',
+    content_type: 'application/json',
+    event_name: 'pull_request',
+  });
+  assert.equal(triggerLabel('limit_reset'), 'Limit reset');
+  assert.match(hmacCurlExample('http://x/hooks/7', 'sec'), /X-Hub-Signature-256/);
 });
