@@ -12,6 +12,7 @@ that Uvicorn rejected.
 """
 
 import ipaddress
+import re
 from urllib.parse import urlsplit
 
 from starlette.types import Scope
@@ -118,8 +119,34 @@ def _normalize_origin(origin: str) -> str | None:
     return f"{parts.scheme}://{parts.netloc.lower()}"
 
 
+_EXT_ID_RE = re.compile(r"^[a-p]{32}$")
+
+
+def _chrome_extension_id(origin: str) -> str | None:
+    stripped = origin.strip()
+    if not stripped.lower().startswith("chrome-extension://"):
+        return None
+    try:
+        parts = urlsplit(stripped)
+    except ValueError:
+        return None
+    if parts.scheme != "chrome-extension" or parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    ext_id = parts.netloc.lower()
+    return ext_id if _EXT_ID_RE.match(ext_id) else None
+
+
 def origin_is_trusted(scope: Scope, origin: str) -> bool:
-    """The frontend's configured origins, or this server's own origin."""
+    """The frontend's configured origins, this server's own origin, or an allowlisted Chrome extension on chrome/chat routes."""
+    ext_id = _chrome_extension_id(origin)
+    if ext_id is not None:
+        if ext_id not in settings.CHROME_EXTENSION_ID_LIST:
+            return False
+        from app.auth.policy import is_chrome_origin_allowed
+
+        method = scope.get("method", "GET").upper()
+        path = scope.get("path", "")
+        return is_chrome_origin_allowed(method, path)
     normalized = _normalize_origin(origin)
     if normalized is None:
         return False

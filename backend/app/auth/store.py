@@ -43,13 +43,19 @@ def parse_scopes(value: str) -> tuple[str, ...]:
 
 def scopes_for(scope: str) -> str:
     """'admin' includes everything; 'chat' is chat only; 'files' is chat plus reading workspace files;
-    'manage' is chat and files plus creating and editing agents."""
+    'manage' is chat and files plus creating and editing agents; MCP scopes stay within /api/v1/mcp;
+    'chrome' reaches /api/v1/chrome/* and chat routes. An unrecognised scope grants nothing."""
     if scope == "admin":
         return "admin chat files"
     return {
+        "chat": "chat",
         "files": "chat files",
         "manage": "chat files manage",
-    }.get(scope, "chat")
+        "mcp": "mcp",
+        "mcp_write": "mcp mcp_write",
+        "mcp_manage": "mcp mcp_write mcp_manage",
+        "chrome": "chrome chat",
+    }.get(scope, "")
 
 
 # --- owner ------------------------------------------------------------------
@@ -243,17 +249,39 @@ async def revoke_session(db: AsyncSession, session_id: int) -> bool:
     )
     await db.commit()
     live.close_sessions([session_id])
+    _notify_chrome_ended(session_id)
     return (result.rowcount or 0) > 0
 
 
 async def revoke_token(db: AsyncSession, token: str) -> None:
+    hashed = credentials.digest(token)
     await begin_write(db)
+    session_ids = list(
+        (
+            await db.execute(
+                select(AuthSession.id).where(AuthSession.token_hash == hashed, AuthSession.revoked_at.is_(None))
+            )
+        ).scalars()
+    )
     await db.execute(
         update(AuthSession)
-        .where(AuthSession.token_hash == credentials.digest(token), AuthSession.revoked_at.is_(None))
+        .where(AuthSession.token_hash == hashed, AuthSession.revoked_at.is_(None))
         .values(revoked_at=utcnow())
     )
     await db.commit()
+    if session_ids:
+        live.close_sessions(session_ids)
+        for sid in session_ids:
+            _notify_chrome_ended(sid)
+
+
+def _notify_chrome_ended(session_id: int) -> None:
+    try:
+        from app.chrome.hub import chrome_hub
+
+        chrome_hub.session_ended(session_id)
+    except Exception:
+        pass
 
 
 # --- pairing codes ----------------------------------------------------------

@@ -30,9 +30,14 @@ PUBLIC_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         # Joining by invitation and signing in as a member (auth/people_routes.py).
         ({"POST"}, "/auth/invites/accept"),
         ({"POST"}, "/auth/people/login"),
+        # Outward MCP OAuth discovery, registration, and token exchange (routers/mcp_oauth.py).
+        ({"POST", "OPTIONS"}, "/mcp/oauth/register"),
+        ({"POST", "OPTIONS"}, "/mcp/oauth/token"),
     )
 ) + (
     (frozenset({"GET", "HEAD"}), re.compile(r"^/\.well-known/suparagent/environment$")),
+    (frozenset({"GET", "HEAD", "OPTIONS"}), re.compile(r"^/\.well-known/oauth-protected-resource(?:/api/v1/mcp)?$")),
+    (frozenset({"GET", "HEAD", "OPTIONS"}), re.compile(r"^/\.well-known/oauth-authorization-server$")),
     # Routine webhooks: each delivery carries the routine's own secret, checked by the route.
     (frozenset({"POST"}), re.compile(r"^/hooks/[^/]+$")),
     # Room posts: each delivery carries the room's own secret, checked by the route.
@@ -130,10 +135,27 @@ MANAGE_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
 )
 
 
+# Outward MCP gateway: per-tool read/write authorization happens inside the handler (mcp_gateway/access.py).
+MCP_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = (
+    (frozenset({"POST"}), re.compile(f"^{API}/mcp$")),
+)
+
+
+# Chrome extension companion routes (BL-184).
+CHROME_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
+    (frozenset(methods), re.compile(f"^{API}{path}$"))
+    for methods, path in (
+        ({"POST"}, "/chrome/presence"),
+        ({"POST"}, "/chrome/result"),
+        ({"GET"}, "/chrome/commands"),
+    )
+)
+
+
 # Event streams that stay open: the middleware ends them when the session stops being valid (auth/live.py).
 STREAM_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
     (frozenset({"GET"}), re.compile(f"^{API}{path}$"))
-    for path in (f"/threads/{_ID}/events/stream", f"/local/tasks/{_ID}/events")
+    for path in (f"/threads/{_ID}/events/stream", f"/local/tasks/{_ID}/events", "/chrome/commands")
 )
 
 
@@ -161,11 +183,30 @@ def is_public(method: str, path: str) -> bool:
 
 
 def required_scope(method: str, path: str) -> str:
+    if _matches(CHROME_ROUTES, method, path):
+        return "chrome"
+    if _matches(MCP_ROUTES, method, path):
+        return "mcp"
     if _matches(CHAT_ROUTES, method, path):
         return "chat"
     if _matches(FILES_ROUTES, method, path):
         return "files"
     return "manage" if _matches(MANAGE_ROUTES, method, path) else "admin"
+
+
+def is_chrome_origin_allowed(method: str, path: str) -> bool:
+    """Whether an explicitly trusted chrome-extension://<id> Origin may call this route."""
+    if _matches(CHROME_ROUTES, method, path) or _matches(CHAT_ROUTES, method, path):
+        return True
+    return any(
+        method in methods and re.compile(f"^{API}{pattern}$").match(path)
+        for methods, pattern in (
+            ({"POST"}, "/auth/pair"),
+            ({"POST"}, "/auth/logout"),
+            ({"GET", "HEAD"}, "/health"),
+            ({"GET", "HEAD"}, "/version"),
+        )
+    )
 
 
 def has_permission(principal: "Principal | None", permission: str) -> bool:

@@ -217,6 +217,8 @@ class TurnContext:
     pages_launch: object | None = None
     # The MCP server giving the turn the check-back tools (checkback_bridge.py).
     checkback_launch: object | None = None
+    # The MCP server giving the turn the person's shared Chrome tab tools (chrome_bridge.py).
+    chrome_launch: object | None = None
     # The MCP server giving the turn the DuckDB Data workspace tools (data_bridge.py).
     data_launch: object | None = None
     data_prompt_note: str | None = None

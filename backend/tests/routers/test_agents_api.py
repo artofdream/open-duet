@@ -469,3 +469,19 @@ async def test_agent_sections_folders_and_main_thread(api):
     removed = await api.post("/api/v1/agents/sidebar-sections/remove", json={"name": "Engineering"})
     assert removed.status_code == 200 and removed.json()["sections"] == ["Personal"]
     assert (await api.get(f"/api/v1/agents/{created['id']}")).json()["section"] is None
+
+
+# --- a first draft from one sentence -----------------------------------------------------------------
+
+async def test_a_draft_comes_back_without_creating_anything(api):
+    before = len((await api.get("/api/v1/agents")).json())
+    response = await api.post("/api/v1/agents/draft", json={"description": "Review my pull requests before merge."})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["name"] and body["instructions"] and body["source"] in {"model", "fallback"}
+    assert len((await api.get("/api/v1/agents")).json()) == before
+
+
+@pytest.mark.parametrize("body", [{}, {"description": ""}, {"description": "   "}, {"description": "x" * 1001}, {"description": "ok", "extra": 1}])
+async def test_a_draft_needs_one_reasonable_sentence(api, body):
+    assert (await api.post("/api/v1/agents/draft", json=body)).status_code == 422

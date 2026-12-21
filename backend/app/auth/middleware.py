@@ -81,11 +81,11 @@ def principal_of(scope: Scope) -> Principal | None:
     return state.get("auth")
 
 
-async def _refuse(send: Send, status: int, code: str, message: str, *, clear_cookie: bool = False) -> None:
+async def _refuse(send: Send, status: int, code: str, message: str, *, clear_cookie: bool = False, www_authenticate: str | None = None) -> None:
     body = json.dumps({"detail": {"error_code": code, "message": message}}).encode()
     headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
     if status == 401:
-        headers.append((b"www-authenticate", b'Bearer realm="suparagent"'))
+        headers.append((b"www-authenticate", (www_authenticate or 'Bearer realm="suparagent"').encode()))
     if clear_cookie:
         headers.append((b"set-cookie", f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".encode()))
     await send({"type": "http.response.start", "status": status, "headers": headers})
@@ -131,7 +131,12 @@ class AuthMiddleware:
             await _close_socket(receive, send)
         else:
             status, code, message, clear = refusal
-            await _refuse(send, status, code, message, clear_cookie=clear)
+            www_auth = None
+            if status == 401 and scope.get("path") == "/api/v1/mcp":
+                origin = request_info.own_origin(scope)
+                if origin:
+                    www_auth = f'Bearer realm="suparagent", resource_metadata="{origin}/.well-known/oauth-protected-resource/api/v1/mcp"'
+            await _refuse(send, status, code, message, clear_cookie=clear, www_authenticate=www_auth)
 
     async def _serve(self, scope: Scope, receive: Receive, send: Send, principal: Principal | None) -> None:
         if (
@@ -248,5 +253,8 @@ class AuthMiddleware:
 
         if loopback_trusted(scope):
             set_principal(scope, LOOPBACK_PRINCIPAL)
+            return None
+        if scope.get("type") == "websocket" and path == "/api/v1/chrome/commands" and bearer is None and cookie is None:
+            # Extension WebSockets send their bearer token in the first JSON frame instead of headers.
             return None
         return (401, "auth_required", "Sign in to use this server.", False)

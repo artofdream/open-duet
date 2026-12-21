@@ -388,6 +388,11 @@ class ComposioBridge:
                 return {"error": "This turn cannot ask for an app.", "code": "not_allowed"}
             from app.services import app_connection
             return await app_connection.call(rt, run, args, self.client_factory)
+        if name == composio_tools.SETTING:
+            if not self.connect:
+                return {"error": "This turn cannot ask for a setting.", "code": "not_allowed"}
+            from app.services import setting_request
+            return await setting_request.call(rt, run, args)
         allowed = await self.allowed_now()
         allowed_account_ids = await self.allowed_account_ids_now()
         allowed = {app: level for app, level in allowed.items() if allowed_account_ids.get(app)}
@@ -396,7 +401,7 @@ class ComposioBridge:
                 return {"error": "This agent is no longer allowed to use connected apps.", "code": "not_allowed"}
             async with rt.session() as db:
                 return await composio_service.connected_names(db, rt.owner_id, self.client_factory, set(allowed),
-                                                             allowed_account_ids)
+                                                             allowed_account_ids, self.run.agent_id)
         if name in composio_generic.GENERIC_TOOLS:
             from app.services import tool_policy, tool_scope as tool_scope_svc
             if not tool_scope_svc.tool_allowed(getattr(run, "tool_scope", None), tool_policy.qualify_tool_name(PREFIX + name, args)):
@@ -422,7 +427,9 @@ class ComposioBridge:
                 return await self.execute_routine(db, name, tool, sent, account, allowed_account_ids)
             return await composio_service.run_tool(db, rt.owner_id, self.client_factory, tool, sent, account,
                                                    allowed_account_ids=allowed_account_ids.get(tool.app, []),
-                                                   shares=await self._shares(db), mark_context=self._mark_context())
+                                                   shares=await self._shares(db), mark_context=self._mark_context(),
+                                                   prefer_account_id=await composio_service.default_account(
+                                                       db, rt.owner_id, self.run.agent_id, tool.app))
 
     async def execute_routine(self, db, name, tool, sent, account, allowed_account_ids: dict[str, list[str]]):
         """A grant is checked again at dispatch; reserve writes before any I/O.

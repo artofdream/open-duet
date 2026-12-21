@@ -1959,7 +1959,11 @@ async def _engine_limit_snapshot(rt, engine_id: str) -> dict | None:
     mem_limit = rt.engine_limit(engine_id) if rt is not None else None
     usage = None
     try:
-        usage = await engine_usage_limits.get_engine_usage_limits(engine_id)
+        if engine_id == "antigravity" and rt is not None:
+            config = await rt.engine_config(engine_id)
+            usage = await engine_usage_limits.get_engine_usage_limits(engine_id, config=config)
+        else:
+            usage = await engine_usage_limits.get_engine_usage_limits(engine_id)
     except Exception:  # noqa: BLE001
         usage = None
     if mem_limit is None and usage is None:

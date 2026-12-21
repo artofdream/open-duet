@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,9 +36,8 @@ def detect_system_identity() -> tuple[str | None, str | None]:
 
     # 1. Try local git configuration
     try:
-        import subprocess
         git_name = subprocess.check_output(
-            ["git", "config", "user.name"], text=True, stderr=subprocess.DEVNULL
+            ["git", "config", "user.name"], text=True, stderr=subprocess.DEVNULL, timeout=2
         ).strip()
         if git_name:
             name = git_name
@@ -45,9 +45,8 @@ def detect_system_identity() -> tuple[str | None, str | None]:
         pass
 
     try:
-        import subprocess
         git_email = subprocess.check_output(
-            ["git", "config", "user.email"], text=True, stderr=subprocess.DEVNULL
+            ["git", "config", "user.email"], text=True, stderr=subprocess.DEVNULL, timeout=2
         ).strip()
         if git_email and "@" in git_email:
             email = git_email
@@ -84,28 +83,25 @@ def read_profile() -> dict[str, Any]:
     except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError):
         pass
 
-    # Fallback to auto-detected local identity
-    detected_name, _ = detect_system_identity()
-    return {"name": detected_name, "avatar_url": None, "bio": None, "updated_at": None}
+    return {"name": None, "avatar_url": None, "bio": None, "updated_at": None}
+
+
+_UNSET: Any = object()
 
 
 def write_profile(
-    name: str | None = None,
-    avatar_url: str | None = None,
-    bio: str | None = None,
+    name: str | None = _UNSET,
+    avatar_url: str | None = _UNSET,
+    bio: str | None = _UNSET,
 ) -> dict[str, Any]:
     path = profile_file_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    clean_name = str(name).strip() if name and str(name).strip() else None
-    clean_avatar = str(avatar_url).strip() if avatar_url and str(avatar_url).strip() else None
-    clean_bio = str(bio).strip() if bio and str(bio).strip() else None
-
-    # Merge with existing so partial updates don't wipe out other fields
+    # Merge with existing so partial updates don't wipe out other fields, while explicit None clears.
     existing = read_profile()
-    updated_name = clean_name if name is not None else existing.get("name")
-    updated_avatar = clean_avatar if avatar_url is not None else existing.get("avatar_url")
-    updated_bio = clean_bio if bio is not None else existing.get("bio")
+    updated_name = existing.get("name") if name is _UNSET else (str(name).strip() if name and str(name).strip() else None)
+    updated_avatar = existing.get("avatar_url") if avatar_url is _UNSET else (str(avatar_url).strip() if avatar_url and str(avatar_url).strip() else None)
+    updated_bio = existing.get("bio") if bio is _UNSET else (str(bio).strip() if bio and str(bio).strip() else None)
 
     now_iso = datetime.now(UTC).isoformat()
     data = {

@@ -89,14 +89,18 @@ async def refresh_engine_models(engine_id: str, response: Response, rt: ThreadRu
 @router.get("/{engine_id}/usage-limits")
 async def get_engine_usage_limits_route(
     engine_id: str,
+    response: Response,
     refresh: bool = False,
+    account: str | None = None,
     rt: ThreadRuntime = Depends(get_runtime),
 ):
     """Return real account usage limits if the engine reports them (e.g. Antigravity/Gemini),
     or null if the engine is unsupported or not signed in. Never returns dummy data."""
     if engine_id not in rt.adapters:
         raise HTTPException(status_code=404, detail="Engine not found")
-    return await get_engine_usage_limits(engine_id, refresh=refresh)
+    response.headers["Cache-Control"] = "no-store"
+    config = await rt.engine_config(engine_id) if engine_id == "antigravity" else None
+    return await get_engine_usage_limits(engine_id, refresh=refresh, account=account, config=config)
 
 
 @router.put("/{engine_id}/config", response_model=EngineResponse)

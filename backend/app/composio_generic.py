@@ -65,7 +65,7 @@ _SECRET_NAME = re.compile(
     re.IGNORECASE)
 _SECRET_VALUE = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|"
-    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|ak_[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{20,}")
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|(?:ak|ck)_[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{20,}")
 
 # JSON Schema words that need no check (they describe, or are not enforced here).
 _ANNOTATIONS = {"description", "title", "default", "examples", "example", "deprecated", "readOnly", "writeOnly",

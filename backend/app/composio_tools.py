@@ -26,6 +26,7 @@ from app import composio_generic
 
 LIST_ACCOUNTS = "list_accounts"
 CONNECT = "request_app_connection"
+SETTING = "request_setting_change"
 TRIAGE_MARK = "gmail_triage_mark"
 # Learning from the owner's past replies (BL-174; services/history_reader.py and services/history_learning.py). Neither
 # tool is a plain Composio call, and both are refused unless the owner turned the learning on for the account.
@@ -489,15 +490,36 @@ CONNECT_TOOL = {
                     "Call it as soon as a job needs the app, before asking where else to find the data. It shows the person a card "
                     "in this chat to sign in to the app and to allow you to use it; it connects nothing itself, and you cannot grant "
                     "yourself access. The answer's state is needs_key, needs_connection, needs_access or ready. After a needs_ state, "
-                    "end your turn and wait; you are continued when the person says it is done. Never ask for a password, key or token in chat."),
+                    "end your turn and wait; you are continued when the person says it is done. Never ask for a password, key or token in chat. "
+                    "When the person asks to connect a different or second account of an app that is already connected, call it with "
+                    "another_account true; do not send them to settings or search the web."),
     "inputSchema": {"type": "object", "properties": {"app": {"type": "string", "maxLength": 60},
-                                                     "reason": {"type": "string", "maxLength": 200}},
+                                                     "reason": {"type": "string", "maxLength": 200},
+                                                     "another_account": {"type": "boolean"}},
                     "required": ["app"], "additionalProperties": False},
+}
+SETTING_TOOL = {
+    "name": SETTING,
+    "description": ("Ask the person, with a card in this chat, to switch on a setting you need, instead of telling them to open settings. "
+                    "It changes nothing itself. Offered: history_learning (let you read a bounded batch of the owner's past replies "
+                    "in their Gmail support mail, to learn their tone and usual answers). After the answer says pending, end your "
+                    "turn and wait; you are continued when the person says it is done. Any other setting: say where it is, in one sentence."),
+    "inputSchema": {"type": "object", "properties": {"setting": {"type": "string", "enum": ["history_learning"]},
+                                                     "reason": {"type": "string", "maxLength": 200}},
+                    "required": ["setting"], "additionalProperties": False},
 }
 CONNECT_NOTE = ("If a job needs an app you have no tools for (Gmail, GitHub, a calendar, a sheet), call request_app_connection for it "
                 "before anything else: it shows the person a card to connect the app and allow you to use it, then end your turn and "
                 "wait; you are continued when they say it is done. Do not first ask where else to find the data, and never ask for "
-                "a password, key or token in chat. If a connected-app tool answers not_connected, call it instead of retrying.")
+                "a password, key or token in chat. If a connected-app tool answers not_connected, call it instead of retrying. "
+                "To connect a different or second account of an app that is already connected, call it with another_account true. "
+                "If the person says an account is connected but list_accounts does not show it, call it again without another_account: the card then asks them to click Allow. "
+                "Questions about this app's own settings are answered from here, never by searching the web or reading another "
+                "product's docs: connected accounts and what an agent may do with them are under the agent's settings, tab "
+                "Connected apps; its engine and model under Model & behavior; how much it may do without asking under Permissions & "
+                "safety; its saved notes under the notes tab; engines under Settings > Engines; MuAPI under Settings > Integrations; "
+                "Composio and other apps on the Apps page. Say where the setting is in one sentence, and never change access for yourself. "
+                "To switch on learning from their past replies, call request_setting_change with history_learning so a card does it.")
 ACCOUNTS_TOOL = {
     "name": LIST_ACCOUNTS,
     "description": "List the apps you can use here and the accounts connected for each (names only).",
@@ -543,6 +565,8 @@ def mcp_tools(levels: dict, *, routine_tools: bool = False, uninterrupted: bool 
     shown = [ACCOUNTS_TOOL] if levels or not connect else []
     if connect:
         shown.append(CONNECT_TOOL)
+        if "gmail" in levels:  # the only setting offered today concerns Gmail mail
+            shown.append(SETTING_TOOL)
     for tool in TOOLS:
         if tool.name == "gmail_prepare_checked_reply" and not routine_tools:
             continue

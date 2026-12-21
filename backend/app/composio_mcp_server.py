@@ -47,7 +47,7 @@ class Server:
         self.tools = composio_tools.mcp_tools(levels, routine_tools=exact_tools is not None, uninterrupted=uninterrupted, connect=connect)
         if exact_tools is not None:
             self.tools = [t for t in self.tools if t["name"] in exact_tools]
-        if any(t["name"] not in ("list_accounts", composio_tools.CONNECT) for t in self.tools):
+        if any(t["name"] not in ("list_accounts", composio_tools.CONNECT, composio_tools.SETTING) for t in self.tools):
             self.tools = self.tools + [READ_TOOL_SPEC]
         self.names = {tool["name"] for tool in self.tools}
 

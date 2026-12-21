@@ -24,6 +24,7 @@ declare global {
       openComposioLink(url: string): Promise<void>;
       nativeControl(request: import("@/components/chat/NativeComputer").NativeRequest): Promise<import("@/components/chat/NativeComputer").NativeStatus | { held: boolean }>;
       screenFrame?(): Promise<string | null>;
+      point?: import("@/lib/point-capture").DesktopPointBridge;
       updates?: import("@/components/AppUpdates").UpdatesBridge;
       environments?: import("@/components/settings/ConnectedWorkspacesSettings").EnvironmentsBridge;
       copyText?(text: string): Promise<boolean>;

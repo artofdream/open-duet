@@ -42,27 +42,47 @@ function OpenCode({ code, onDone }: { code: PairingCode; onDone: () => void }) {
     return () => clearInterval(timer);
   }, []);
   const left = Math.max(0, Math.round((new Date(code.expires_at).getTime() - now) / 1000));
+  const origin = appServerOrigin(window.location.origin, API_BASE);
   const link = `${window.location.origin}/pair#code=${encodeURIComponent(code.display_code)}`;
-  const appLink = appPairLink(appServerOrigin(window.location.origin, API_BASE), code.display_code);
+  const appLink = appPairLink(origin, code.display_code);
+  const isMcp = code.scope === "mcp" || code.scope === "mcp_write" || code.scope === "mcp_manage";
+  const isChrome = code.scope === "chrome";
   return (
     <div className="space-y-3 rounded-md border border-line p-4" aria-live="polite">
       {left > 0 ? (
         <>
-          <p className="text-sm">On the other device, scan the code or open <span className="break-all font-mono text-xs">{link}</span></p>
-          <div className="flex flex-wrap items-center gap-4">
-            <QrCode text={link} />
-            <div>
+          {isMcp ? (
+            <div className="space-y-2" data-testid="mcp-pairing">
+              <p className="text-sm">Exchange this one-time code for an MCP device token ({codeAccess(code.scope)}), then add the server URL <span className="font-mono text-xs">{origin}/api/v1/mcp</span> to Claude Code, Cursor or Codex:</p>
+              <p className="font-mono text-2xl font-semibold tracking-widest" data-testid="pairing-code">{code.display_code}</p>
+              <p className="text-xs text-muted">{codeAccess(code.scope)} · works once · {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} left</p>
+              <pre className="overflow-x-auto rounded bg-inset p-2 font-mono text-xs">{`# 1. Exchange code once for TOKEN\ncurl -s -X POST ${origin}/api/v1/auth/pair -H "Content-Type: application/json" -d '{"code":"${code.display_code}","label":"MCP Client"}'\n# 2. Claude Code:\nclaude mcp add --transport http suparagent ${origin}/api/v1/mcp --header "Authorization: Bearer $TOKEN"`}</pre>
+            </div>
+          ) : isChrome ? (
+            <div className="space-y-2" data-testid="chrome-pairing">
+              <p className="text-sm">Open the <strong>Suparagent Side Panel</strong> Chrome extension, enter <span className="font-mono text-xs">{origin}</span> and this pairing code:</p>
               <p className="font-mono text-2xl font-semibold tracking-widest" data-testid="pairing-code">{code.display_code}</p>
               <p className="text-xs text-muted">{codeAccess(code.scope)} · works once · {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} left</p>
             </div>
-          </div>
-          {code.scope !== "admin" ? (
-            <div className="space-y-2" data-testid="app-pairing">
-              <p className="text-sm">In the phone app, scan this code instead, or open <span className="break-all font-mono text-xs">{appLink}</span></p>
-              <QrCode text={appLink} label="Phone app pairing QR code" testId="app-pairing-qr" />
-            </div>
           ) : (
-            <p className="text-xs text-muted">The phone app does not accept a Full access code. Create a Chat only, Chat and files, or Chat, files and agents code to pair the app.</p>
+            <>
+              <p className="text-sm">On the other device, scan the code or open <span className="break-all font-mono text-xs">{link}</span></p>
+              <div className="flex flex-wrap items-center gap-4">
+                <QrCode text={link} />
+                <div>
+                  <p className="font-mono text-2xl font-semibold tracking-widest" data-testid="pairing-code">{code.display_code}</p>
+                  <p className="text-xs text-muted">{codeAccess(code.scope)} · works once · {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} left</p>
+                </div>
+              </div>
+              {code.scope !== "admin" ? (
+                <div className="space-y-2" data-testid="app-pairing">
+                  <p className="text-sm">In the phone app, scan this code instead, or open <span className="break-all font-mono text-xs">{appLink}</span></p>
+                  <QrCode text={appLink} label="Phone app pairing QR code" testId="app-pairing-qr" />
+                </div>
+              ) : (
+                <p className="text-xs text-muted">The phone app does not accept a Full access code. Create a Chat only, Chat and files, or Chat, files and agents code to pair the app.</p>
+              )}
+            </>
           )}
         </>
       ) : (

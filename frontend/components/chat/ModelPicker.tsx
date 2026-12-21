@@ -22,6 +22,7 @@ import { cn } from "@/lib/cn";
 export interface ModelPickerProps {
   engines: Engine[];
   selectedProvider: string;
+  claudeAccount?: string | null;
   selectedModel: string | null;
   selectedEffort?: string | null;
   isNewThread?: boolean;
@@ -114,6 +115,7 @@ export function effortName(effort: string | null | undefined): string {
 export function ModelPicker({
   engines,
   selectedProvider,
+  claudeAccount,
   selectedModel,
   selectedEffort,
   isNewThread = false,
@@ -127,7 +129,8 @@ export function ModelPicker({
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [activeRailEngineId, setActiveRailEngineId] = useState<string>(selectedProvider);
-  const [usageReport, setUsageReport] = useState<EngineUsageReport | null>(null);
+  const [reading, setReading] = useState<{ key: string; report: EngineUsageReport | null } | null>(null);
+  const usageRequest = useRef(0);
   const [engineOverrides, setEngineOverrides] = useState<Record<string, Engine>>({});
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
@@ -158,31 +161,38 @@ export function ModelPicker({
   const viewedEngine = resolvedEngines.find((e) => e.id === activeRailEngineId) ?? activeEngine;
   const targetUsageEngineId = viewedEngine?.id ?? selectedProvider;
 
+  const account = targetUsageEngineId === "claude" ? claudeAccount : null;
+  const usageKey = JSON.stringify([targetUsageEngineId, account ?? null]);
+  const reportsUsage = ["antigravity", "claude", "codex"].includes(targetUsageEngineId);
+  const usageReport = open && reading?.key === usageKey ? reading.report : null;
+
   // Real usage limits: query for the currently viewed provider
   useEffect(() => {
     if (!open || !targetUsageEngineId) return;
     let cancelled = false;
+    const sequence = ++usageRequest.current;
     api
-      .getEngineUsageLimits(targetUsageEngineId)
+      .getEngineUsageLimits(targetUsageEngineId, false, account)
       .then((rep) => {
-        if (!cancelled) setUsageReport(rep);
+        if (!cancelled && sequence === usageRequest.current) setReading({ key: usageKey, report: rep });
       })
       .catch(() => {
-        if (!cancelled) setUsageReport(null);
+        if (!cancelled && sequence === usageRequest.current) setReading({ key: usageKey, report: null });
       });
     return () => {
       cancelled = true;
     };
-  }, [targetUsageEngineId, open]);
+  }, [targetUsageEngineId, open, account, usageKey]);
 
   const handleRefreshEngines = async () => {
     const targetId = viewedEngine?.id ?? selectedProvider;
+    const sequence = ++usageRequest.current;
     setRefreshing(true);
     setRefreshError(null);
     try {
       const [engineRes, usageRes] = await Promise.allSettled([
         api.refreshEngineModels(targetId),
-        api.getEngineUsageLimits(targetId, true),
+        api.getEngineUsageLimits(targetId, true, account),
       ]);
       if (engineRes.status === "fulfilled") {
         const updated = engineRes.value;
@@ -195,8 +205,8 @@ export function ModelPicker({
       } else {
         setRefreshError("Refresh failed");
       }
-      if (usageRes.status === "fulfilled") {
-        setUsageReport(usageRes.value);
+      if (sequence === usageRequest.current) {
+        setReading({ key: usageKey, report: usageRes.status === "fulfilled" ? usageRes.value : null });
       }
     } finally {
       setRefreshing(false);
@@ -418,7 +428,7 @@ export function ModelPicker({
           <EngineMark engineId={selectedProvider} size={14} />
         </span>
         <span className="truncate">{pillShortName}</span>
-        {usageReport && (
+        {selectedProvider === targetUsageEngineId && usageReport && (
           <UsageGlyph
             leftPercent={usageReport.primary_left_percent}
             tone={usageReport.tone}
@@ -465,10 +475,10 @@ export function ModelPicker({
             <div className="border-b border-line/60 bg-inset/30 p-3 shrink-0">
               <div className="flex items-baseline justify-between gap-2 mb-2">
                 <span className="text-[13px] font-semibold text-ink">{usageReport.name} usage</span>
-                <span className="text-[11px] text-muted">checked just now</span>
+                <span className="text-[11px] text-muted">checked {new Date(usageReport.checked_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
               </div>
-              <div className="flex flex-col gap-2.5">
-                {usageReport.windows.slice(0, 2).map((win) => (
+              <div className="flex max-h-32 flex-col gap-2.5 overflow-y-auto">
+                {usageReport.windows.map((win) => (
                   <div key={win.name} className="flex flex-col gap-1">
                     <div className="flex items-baseline justify-between text-[11px]">
                       <span className="text-muted font-medium">{win.name}</span>
@@ -487,13 +497,19 @@ export function ModelPicker({
                               ? "bg-amber-500"
                               : "bg-ink-tertiary/70"
                         )}
-                        style={{ width: `${100 - win.left_percent}%` }}
+                        style={{ width: `${win.left_percent}%` }}
                       />
                     </div>
                   </div>
                 ))}
               </div>
             </div>
+          )}
+
+          {reportsUsage && !usageReport && (
+            <p role="status" className="border-b border-line/60 p-3 text-xs text-muted">
+              {reading?.key === usageKey ? "Usage unavailable" : "Checking usage…"}
+            </p>
           )}
 
           {/* Thread Scope Toggle */}

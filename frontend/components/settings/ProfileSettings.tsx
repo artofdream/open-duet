@@ -26,6 +26,7 @@ import {
   type ProfileStats,
   type UserProfile,
 } from "@/lib/profile";
+import { avatarAccept, prepareAvatar } from "@/lib/avatar-image";
 import { request } from "@/lib/api";
 import { copyToClipboard } from "@/lib/clipboard";
 import { Applies } from "./Applies";
@@ -151,37 +152,6 @@ function ProfileSettingsSkeleton() {
   );
 }
 
-function defaultEmptyStats(): ProfileStats {
-  const days: ProfileDay[] = [];
-  const now = new Date();
-  for (let i = 364; i >= 0; i--) {
-    const d = new Date(now);
-    d.setDate(d.getDate() - i);
-    days.push({
-      date: d.toISOString().slice(0, 10),
-      weekday: d.getDay(),
-      tokens: 0,
-      messages: 0,
-    });
-  }
-  return {
-    days,
-    tokens: 0,
-    messages: 0,
-    cost: null,
-    activeDays: 0,
-    peak: null,
-    currentStreak: 0,
-    currentStreakStart: null,
-    longestStreak: 0,
-    longestStreakDates: null,
-    busiestWeekday: null,
-    providers: [],
-    models: [],
-    teammates: [],
-  };
-}
-
 /* ─── Main Profile Settings Component ─── */
 export function ProfileSettings() {
   const confirmation = useSavedConfirmation();
@@ -199,7 +169,8 @@ export function ProfileSettings() {
         bio: cached.bio ?? null,
         email: cached.email ?? null,
         user_id: cached.user_id ?? null,
-        is_admin: cached.is_admin ?? true,
+        is_admin: cached.is_admin ?? false,
+        signed_in: cached.signed_in,
       };
     }
     return null;
@@ -214,19 +185,21 @@ export function ProfileSettings() {
 
   useEffect(() => {
     let alive = true;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
     profileApi
-      .getProfile()
+      .getProfile(signal)
       .then((p) => {
         if (alive) {
           setProfile(p);
         }
       })
-      .catch((err) => {
-        console.warn("Could not load user profile:", err);
+      .catch(() => {
+        if (alive) setError("Could not refresh your profile. Reopen Profile to try again.");
       });
 
     profileApi
-      .getAnnualStats(365)
+      .getAnnualStats(365, signal)
       .then((s) => {
         if (alive) {
           setStats(s);
@@ -234,14 +207,15 @@ export function ProfileSettings() {
         }
       })
       .catch((err) => {
-        console.warn("Could not load annual stats:", err);
         if (alive) {
+          console.warn("Could not load annual stats:", err);
           setStatsLoading(false);
         }
       });
 
     return () => {
       alive = false;
+      controller.abort();
     };
   }, []);
 
@@ -262,7 +236,7 @@ export function ProfileSettings() {
   }
 
   const accountName = profile?.name?.trim() || profile?.email?.split("@")[0] || "User";
-  const displayStats = stats ?? (statsLoading ? null : defaultEmptyStats());
+  const displayStats = stats;
 
   return (
     <div className="space-y-8" data-setting-root>
@@ -295,7 +269,7 @@ export function ProfileSettings() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          <Button variant="secondary" onClick={() => setShareOpen(true)}>
+          <Button variant="secondary" disabled={!displayStats} onClick={() => setShareOpen(true)}>
             <Share2 size={15} aria-hidden="true" />
             <span>Share</span>
           </Button>
@@ -390,7 +364,7 @@ export function ProfileSettings() {
             </div>
           </dl>
         </section>
-      ) : null}
+      ) : <Banner tone="warning">Activity statistics are unavailable. Reopen Profile to try again.</Banner>}
 
       {/* 3. GitHub-Style Activity Heatmap */}
       {displayStats && (
@@ -537,17 +511,17 @@ export function ProfileSettings() {
               {profile?.email || "Local Profile"}
             </div>
             <div className="text-xs text-muted">
-              {profile?.email ? "Signed in with email account" : "Local instance"}
+              {profile?.signed_in ? "Signed in with email account" : "Local instance"}
             </div>
           </div>
-          {profile?.email && (
+          {profile?.signed_in && (
             <Button variant="secondary" onClick={() => setSignOutOpen(true)}>
               Sign out
             </Button>
           )}
         </div>
 
-        {profile?.email && (
+        {profile?.signed_in && (
           <div className="pt-2">
             <DesktopAccountDanger kind="reset" onDone={() => window.location.reload()} />
           </div>
@@ -555,26 +529,15 @@ export function ProfileSettings() {
       </section>
 
       {/* Edit Profile Dialog */}
-      <ProfileEditDialog
+      {editOpen && <ProfileEditDialog
         open={editOpen}
         onOpenChange={setEditOpen}
         profile={profile}
-        onSaved={(updated) =>
-          {
-            setProfile((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    name: updated.name ?? prev.name,
-                    avatar_url: updated.avatar_url ?? prev.avatar_url,
-                    bio: updated.bio ?? prev.bio,
-                  }
-                : null
-            );
-            confirmation.showSaved("profile");
-          }
-        }
-      />
+        onSaved={(updated) => {
+          setProfile(updated);
+          confirmation.showSaved("profile");
+        }}
+      />}
 
       {/* Share Dialog */}
       {displayStats && (
@@ -736,7 +699,7 @@ function ProfileEditDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   profile: UserProfile | null;
-  onSaved: (updated: Partial<UserProfile>) => void;
+  onSaved: (updated: UserProfile) => void;
 }) {
   const [name, setName] = useState(profile?.name || "");
   const [bio, setBio] = useState(profile?.bio || "");
@@ -749,38 +712,41 @@ function ProfileEditDialog({
   const originalAvatarUrl = profile?.avatar_url || null;
   const dirty = name !== originalName || bio !== originalBio || avatarUrl !== originalAvatarUrl;
 
-  const [prevOpen, setPrevOpen] = useState(open);
-  if (open !== prevOpen) {
-    setPrevOpen(open);
-    if (open) {
-      setName(profile?.name || "");
-      setBio(profile?.bio || "");
-      setAvatarUrl(profile?.avatar_url || null);
-      setSaveError(null);
-    }
-  }
+  const [processing, setProcessing] = useState(false);
+  const [photoError, setPhotoError] = useState<string | null>(null);
 
-  function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+  async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.currentTarget.files?.[0];
+    e.currentTarget.value = "";
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const result = event.target?.result as string;
-      if (result) { setAvatarUrl(result); setSaveError(null); }
-    };
-    reader.readAsDataURL(file);
+    setProcessing(true);
+    setPhotoError(null);
+    setSaveError(null);
+    try {
+      setAvatarUrl(await prepareAvatar(file));
+    } catch (error) {
+      setPhotoError(error instanceof Error && !(error instanceof DOMException)
+        ? error.message : "Could not read this photo. Choose another image.");
+    } finally {
+      setProcessing(false);
+    }
   }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
+    if (processing || saving) return;
+    const payload: { name?: string | null; bio?: string | null; avatar_url?: string | null } = {};
+    if (name !== originalName) payload.name = name.trim() || null;
+    if (bio !== originalBio) payload.bio = bio.trim() || null;
+    if (avatarUrl !== originalAvatarUrl) payload.avatar_url = avatarUrl;
+    if (Object.keys(payload).length === 0) {
+      onOpenChange(false);
+      return;
+    }
     setSaving(true);
     setSaveError(null);
     try {
-      const res = await profileApi.updateProfile({
-        name: name.trim() || null,
-        bio: bio.trim() || null,
-        avatar_url: avatarUrl,
-      });
+      const res = await profileApi.updateProfile(payload);
       onSaved(res);
       onOpenChange(false);
     } catch (err) {
@@ -807,16 +773,18 @@ function ProfileEditDialog({
               type="button"
               variant="secondary"
               size="sm"
+              disabled={processing || saving}
               onClick={() => fileInputRef.current?.click()}
             >
-              Change photo
+              {processing ? "Preparing photo…" : "Change photo"}
             </Button>
             {avatarUrl && (
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={() => { setAvatarUrl(null); setSaveError(null); }}
+                disabled={processing || saving}
+                onClick={() => { setPhotoError(null); setAvatarUrl(null); setSaveError(null); }}
               >
                 Remove
               </Button>
@@ -825,10 +793,11 @@ function ProfileEditDialog({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            accept={avatarAccept}
             className="hidden"
             onChange={handleFile}
           />
+          {photoError && <p role="alert" className="text-xs text-danger">{photoError}</p>}
         </div>
 
         <div>
@@ -858,6 +827,7 @@ function ProfileEditDialog({
         <Applies when="now" />
         <SaveBar
           dirty={dirty}
+          canSave={!processing}
           saving={saving}
           error={saveError}
           saved={false}

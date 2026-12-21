@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "@/lib/api";
 import { Input } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
-import type { ComposioAccount } from "@/lib/connected-apps";
+import { accountName, type ComposioAccount } from "@/lib/connected-apps";
 import { activeAccounts, templateAppLabel } from "@/lib/template-app";
 import { EmptyPanel, ErrorState, LoadingState } from "./PanelState";
 import {
@@ -220,7 +220,7 @@ export function TemplateAppChoice({
         {accounts === null
           ? "Checking connected apps…"
           : connected.length > 0
-            ? `Connected: ${connected.map((account) => account.alias || account.id).join(", ")}. The agent can read it; changes always ask you first.`
+            ? `Connected: ${connected.map(accountName).join(", ")}. The agent can read it; changes always ask you first.`
             : <>{label} is not connected yet. The agent lists it as needing a connection. <Link href="/apps/" className="text-accent underline underline-offset-2">Connect it on the Apps page</Link>, then allow your account in the agent&apos;s Apps settings.</>}
       </p>
     </fieldset>

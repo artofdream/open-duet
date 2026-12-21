@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api } from "@/lib/api";
 import {
-  SHARE_PRESETS, agentAppOptions, levelOf, shareOf, supportsShare, validPercent, withAccount, withApp, withShare,
+  SHARE_PRESETS, accountName, agentAppOptions, levelOf, shareOf, supportsShare, validPercent, withAccount, withApp, withShare,
   type AccountScopes, type ComposioAccount, type Level, type Scopes, type Shares,
 } from "@/lib/connected-apps";
 
@@ -58,6 +59,7 @@ export function ConnectedAppsSection({
   onScopesChange,
   onAccountScopesChange,
   onSharesChange,
+  agentId,
 }: {
   appAccounts: ComposioAccount[] | null;
   connectorScopes: Scopes;
@@ -67,8 +69,24 @@ export function ConnectedAppsSection({
   onScopesChange: (scopes: Scopes) => void;
   onAccountScopesChange: (scopes: AccountScopes) => void;
   onSharesChange: (shares: Shares) => void;
+  agentId?: number | null;
 }) {
   const apps = agentAppOptions(appAccounts, connectorScopes);
+  // The account used when a call names none. Saved at once (it is not part of the agent's other settings).
+  const [defaults, setDefaults] = useState<Record<string, string>>({});
+  const [defaultError, setDefaultError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!agentId) return;
+    let cancelled = false;
+    api.getComposioDefaults(agentId).then((found) => { if (!cancelled) setDefaults(found); }, () => { /* no default shown */ });
+    return () => { cancelled = true; };
+  }, [agentId]);
+  const chooseDefault = async (app: string, accountId: string) => {
+    if (!agentId) return;
+    setDefaultError(null);
+    try { await api.setComposioDefault(agentId, app, accountId); setDefaults((now) => ({ ...now, [app]: accountId })); }
+    catch { setDefaultError("Could not save the default account. Try again."); }
+  };
 
   return (
     <div className="space-y-4" role="group" aria-label="Connected apps access">
@@ -132,12 +150,20 @@ export function ConnectedAppsSection({
                             checked={selected.includes(account.id)}
                             onChange={(event) => onAccountScopesChange(withAccount(connectorAccountScopes, app.slug, account.id, event.target.checked))}
                           />
-                          <span>{account.alias || account.id}</span>
+                          <span>{accountName(account)}</span>
                         </label>
+                        {agentId && selected.length > 1 && selected.includes(account.id) && (
+                          <label className="ml-6 flex min-h-8 cursor-pointer items-center gap-2 text-xs text-muted touch:min-h-11">
+                            <input type="radio" name={`default-${app.slug}`} disabled={busy}
+                              checked={(defaults[app.slug] ?? selected.find((id) => accounts.some((a) => a.id === id))) === account.id}
+                              onChange={() => void chooseDefault(app.slug, account.id)} />
+                            Use this one when the agent does not say which
+                          </label>
+                        )}
                         {supportsShare(app.slug) && selected.includes(account.id) && (
                           <ShareControl
                             id={account.id}
-                            label={account.alias || account.id}
+                            label={accountName(account)}
                             percent={shareOf(connectorShares, app.slug, account.id)}
                             busy={busy}
                             onChange={(percent) => onSharesChange(withShare(connectorShares, app.slug, account.id, percent))}
@@ -158,6 +184,7 @@ export function ConnectedAppsSection({
                         <span>Unavailable account ({id}) · remove access</span>
                       </label>
                     ))}
+                    {defaultError && <p role="alert" className="text-xs text-danger">{defaultError}</p>}
                     {selected.length === 0 && <p className="text-xs text-muted">No accounts selected; this app is unavailable to the agent.</p>}
                   </>
                 )}

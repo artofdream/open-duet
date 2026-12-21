@@ -27,6 +27,8 @@ from app.db.transactions import begin_write
 from app.schemas.agent import (
     OpenBotDatabasePreviewResponse,
     AgentCreateRequest,
+    AgentDraftRequest,
+    AgentDraftResponse,
     AgentExportResponse,
     AgentImportRequest,
     AgentMigrationPreviewResponse,
@@ -48,7 +50,7 @@ from app.schemas.agent import (
     TopicListResponse,
     TopicWriteRequest,
 )
-from app.services import agent_history, agent_memory, agent_overview, agent_package, agent_skills, memory_entries, memory_journal, memory_log, memory_proposals, memory_topics, openbot_database_import
+from app.services import agent_draft, agent_history, agent_memory, agent_overview, agent_package, agent_skills, memory_entries, memory_journal, memory_log, memory_proposals, memory_topics, openbot_database_import
 from app.services import agent_migration_archive
 from app.services import agent_store as store
 from app.services.agent_removal import remove_agent
@@ -425,6 +427,13 @@ def _settle_connector_shares(agent, changes: dict, seeds: dict | None = None) ->
         return {**changes, "connector_shares": agent_shares.merge(submitted, current, seeds)}
     kept = agent_shares.clean(current, levels, accounts)
     return {**changes, "connector_shares": kept} if kept != current else changes
+
+
+@router.post("/draft", response_model=AgentDraftResponse)
+async def draft_new_agent(payload: AgentDraftRequest, rt: ThreadRuntime = Depends(get_runtime)):
+    """A first draft (name, title, instructions) for a new agent from one sentence. Nothing is created."""
+    draft = await agent_draft.draft_agent(rt, payload.description, payload.provider)
+    return AgentDraftResponse(name=draft.name, title=draft.title, instructions=draft.instructions, source=draft.source)
 
 
 @router.post("", response_model=AgentResponse, status_code=201)

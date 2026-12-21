@@ -658,6 +658,7 @@ export function AgentSettingsAccordion({
               <div className="space-y-3 rounded-xl border border-line/70 bg-surface p-3.5">
                 <p className="font-medium text-ink">Connected apps</p>
                 <ConnectedAppsSection
+                  agentId={agent.id}
                   appAccounts={appAccounts}
                   connectorScopes={draft.connector_scopes}
                   connectorAccountScopes={draft.connector_account_scopes}
@@ -710,6 +711,7 @@ export function AgentSettingsAccordion({
                   <ModelPicker
                     engines={engines}
                     selectedProvider={draft.provider}
+                    claudeAccount={draft.claude_account}
                     selectedModel={draft.model}
                     selectedEffort={draft.effort}
                     hideThreadScope

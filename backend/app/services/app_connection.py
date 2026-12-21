@@ -51,39 +51,48 @@ def _clean(app):
     return slug
 
 
-async def _state(owner_id, db, agent, app, make_client):
+async def _state(owner_id, db, agent, app, make_client, another=False):
     if not await composio_service.configured(db, owner_id):
         return "needs_key"
     try:
         found = await composio_service.accounts(db, owner_id, make_client)
     except UserError as exc:
         raise ConnectError("connection_check_failed", exc.message) from None
-    if not any(a.toolkit == app and a.status == "ACTIVE" for a in found):
-        return "needs_connection"
+    if another or not any(a.toolkit == app and a.status == "ACTIVE" for a in found):
+        return "needs_connection"  # `another`: the person wants a second account, so the card offers a sign-in again
     scopes = agent.connector_scopes if isinstance(agent.connector_scopes, dict) else {}
-    return "ready" if scopes.get(app) in composio_tools.LEVELS else "needs_access"
+    if scopes.get(app) not in composio_tools.LEVELS:
+        return "needs_access"
+    # An account the person signed in to but never allowed for this agent stays invisible to it, so the card must ask.
+    per_account = agent.connector_account_scopes if isinstance(agent.connector_account_scopes, dict) else {}
+    allowed = set(per_account.get(app) or [])
+    active = {a.id for a in found if a.toolkit == app and a.status == "ACTIVE"}
+    return "needs_access" if allowed and active - allowed else "ready"
 
 
 async def call(rt, run, args, make_client):
     """The tool's answer as a dict (errors carry `error` and `code`)."""
     try:
-        if not isinstance(args, dict) or set(args) - {"app", "reason"}:
+        if not isinstance(args, dict) or set(args) - {"app", "reason", "another_account"}:
             raise ConnectError("invalid_input", "Send only app and reason.")
         app = _clean(args.get("app"))
         reason = args.get("reason", "")
+        another = args.get("another_account", False)
+        if not isinstance(another, bool):
+            raise ConnectError("invalid_input", "another_account must be true or false.")
         if not isinstance(reason, str) or len(reason) > REASON_MAX:
             raise ConnectError("invalid_input", f"Give the reason in at most {REASON_MAX} characters.")
         async with rt.session() as db:
             agent = await db.get(Agent, run.agent_id)
             if agent is None or agent.owner_id != rt.owner_id or agent.archived_at is not None:
                 raise ConnectError("agent_not_found", "No live agent with that id.")
-            state = await _state(rt.owner_id, db, agent, app, make_client)
+            state = await _state(rt.owner_id, db, agent, app, make_client, another)
             agent_name = fence.line(agent.name)
     except ConnectError as exc:
         return {"error": str(exc), "code": exc.code}
     request_id = f"connect-{run.turn_id}-{app}"
     await run.recorder.emit(EVENT, {
         "request_id": request_id, "app": app, "state": state, "reason": fence.line(reason, REASON_MAX),
-        "agent_id": run.agent_id, "agent_name": agent_name,
+        "agent_id": run.agent_id, "agent_name": agent_name, "another_account": another,
     })
     return {"state": state, "app": app, "request_id": request_id, "next": NEXT[state].format(app=app)}

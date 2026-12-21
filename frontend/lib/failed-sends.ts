@@ -1,4 +1,5 @@
 import type { CitationAttachment, ReplyTarget } from "./citations";
+import type { PointedDraft } from "./point.ts";
 
 export type FailedSend = {
   id: string;
@@ -10,6 +11,8 @@ export type FailedSend = {
   attachmentIds: string[];
   replyTo: ReplyTarget | null;
   citations: CitationAttachment[];
+  // Where the person pointed on their screen (Point and ask), so a retry still carries it.
+  pointed: PointedDraft | null;
   createdAt: string;
 };
 
@@ -29,6 +32,7 @@ export function newFailedSend(input: {
   attachmentIds?: string[];
   replyTo?: ReplyTarget | null;
   citations?: CitationAttachment[];
+  pointed?: PointedDraft | null;
 }): FailedSend {
   return {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -40,8 +44,19 @@ export function newFailedSend(input: {
     attachmentIds: input.attachmentIds ? [...input.attachmentIds] : [],
     replyTo: input.replyTo ?? null,
     citations: input.citations ? [...input.citations] : [],
+    pointed: input.pointed ?? null,
     createdAt: new Date().toISOString(),
   };
+}
+
+// A saved pick is only kept if it has the shape a send needs; the server checks the rest.
+function normalizePointed(value: unknown): PointedDraft | null {
+  if (!value || typeof value !== "object") return null;
+  const rec = value as Record<string, unknown>;
+  const pick = rec.pick as Record<string, unknown> | undefined;
+  if (!pick || typeof pick !== "object" || pick.kind !== "screen" || (pick.what !== "spot" && pick.what !== "trail")) return null;
+  if (typeof rec.pictureIndex !== "number" || !Number.isInteger(rec.pictureIndex) || rec.pictureIndex < 0) return null;
+  return { pick: pick as unknown as PointedDraft["pick"], pictureIndex: rec.pictureIndex };
 }
 
 function normalizeFailedSends(value: unknown): FailedSend[] {
@@ -76,6 +91,7 @@ function normalizeFailedSends(value: unknown): FailedSend[] {
           ? (rec.replyTo as ReplyTarget)
           : null,
       citations: Array.isArray(rec.citations) ? (rec.citations as CitationAttachment[]) : [],
+      pointed: normalizePointed(rec.pointed),
       createdAt: rec.createdAt,
     });
   }

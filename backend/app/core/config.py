@@ -271,6 +271,13 @@ class Settings(BaseSettings):
     ROUTINE_WEBHOOK_MAX_BYTES: int = 65_536
     ROUTINE_TELEGRAM_CHAT_ID: str = ""
 
+    # Chrome extension (BL-184): comma-separated 32-char extension IDs allowed
+    # to connect from chrome-extension://<id>. Empty denies every extension id.
+    CHROME_EXTENSION_IDS: str = ""
+    # Outward MCP gateway (BL-192): per-token calls per minute and daily turns.
+    MCP_SERVER_RATE_LIMIT_PER_MINUTE: int = Field(default=60, ge=1, le=600)
+    MCP_SERVER_DAILY_TURN_CAP: int = Field(default=200, ge=1, le=10000)
+
     model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8')
 
     @classmethod
@@ -292,6 +299,10 @@ class Settings(BaseSettings):
     @property
     def FRONTEND_ORIGIN_LIST(self) -> list[str]:
         return [origin.strip() for origin in self.FRONTEND_ORIGINS.split(",") if origin.strip()]
+
+    @property
+    def CHROME_EXTENSION_ID_LIST(self) -> list[str]:
+        return [item.strip().lower() for item in self.CHROME_EXTENSION_IDS.split(",") if item.strip()]
 
     @property
     def BOAT_ENABLED(self) -> bool:

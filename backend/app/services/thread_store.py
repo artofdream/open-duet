@@ -51,6 +51,10 @@ class ThreadNotFound(Exception):
     pass
 
 
+class ThreadEngineChanged(Exception):
+    pass
+
+
 class ThreadBusy(Exception):
     """A turn is already running in this thread."""
 
@@ -155,12 +159,31 @@ async def set_model(db: AsyncSession, thread_id: int, model: str | None, effort:
     """Change the model the next turns ask for (None: the engine's default).
     Not activity: the list order does not change. Raises ThreadNotFound."""
     thread = await _locked_thread(db, thread_id)
+    return await _save_selection(db, thread, model, effort, dict(thread.provider_state or {}))
+
+
+async def set_engine(db: AsyncSession, thread_id: int, provider: str, model: str | None, effort: str | None, adapter) -> Thread:
+    thread = await _locked_thread(db, thread_id)
     state = dict(thread.provider_state or {})
+    if provider == thread.provider:
+        return await _save_selection(db, thread, model, effort, state)
+    if await _has_running_turn(db, thread_id):
+        await db.rollback()
+        raise ThreadBusy(thread_id)
+    session_id = adapter.new_session_id()
+    # Keep conversation provenance, but discard the old adapter's resume state.
+    state = {key: state[key] for key in ("branched_from",) if key in state}
+    await _add_event(db, thread_id, "thread.engine_changed", {"from": thread.provider, "to": provider}, None)
+    return await _save_selection(db, thread, model, effort, state, provider=provider,
+                                 provider_session_id=session_id, session_state="new" if session_id else "none")
+
+
+async def _save_selection(db, thread, model, effort, state, **changes) -> Thread:
     if effort is not None:
         state["effort"] = effort
     else:
         state.pop("effort", None)
-    return await _change_quietly(db, thread_id, model=model, provider_state=state)
+    return await _change_quietly(db, thread.id, model=model, provider_state=state, **changes)
 
 
 async def set_archived(db: AsyncSession, thread_id: int, archived: bool) -> Thread:
@@ -688,6 +711,7 @@ async def start_turn(
     origin: str | None = None,
     person_id: int | None = None,
     person_label: str | None = None,
+    expected_engine: tuple[str, str | None] | None = None,
 ) -> Turn:
     """Start the thread's next turn and store its `turn.started` event.
 
@@ -701,6 +725,9 @@ async def start_turn(
     if thread is None:
         await db.rollback()
         raise ThreadNotFound(thread_id)
+    if expected_engine is not None and expected_engine != (thread.provider, thread.provider_session_id):
+        await db.rollback()
+        raise ThreadEngineChanged(thread_id)
     last = (
         await db.execute(select(func.coalesce(func.max(Turn.seq), 0)).where(Turn.thread_id == thread_id))
     ).scalar_one()

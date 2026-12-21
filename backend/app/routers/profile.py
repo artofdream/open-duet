@@ -1,5 +1,6 @@
 """User profile endpoints (display name, avatar, bio, email)."""
 
+from asyncio import to_thread
 from typing import Optional
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,9 +23,13 @@ class ProfileUpdate(BaseModel):
 @router.get("")
 async def get_profile(request: Request):
     """Read the user profile: saved name and avatar, with fallback to desktop account email/user id."""
-    saved = user_profile.read_profile()
+    return await _resolved_profile(request, await to_thread(user_profile.read_profile))
+
+
+async def _resolved_profile(request: Request, saved: dict):
 
     # Read account email and profile if desktop profile is active
+    signed_in = False
     email = None
     account_name = None
     account_avatar = None
@@ -32,6 +37,7 @@ async def get_profile(request: Request):
         try:
             status = await account.get_manager().status()
             if status.get("signed_in"):
+                signed_in = True
                 email = status.get("email")
                 account_name = status.get("name")
                 account_avatar = status.get("avatar_url")
@@ -42,26 +48,12 @@ async def get_profile(request: Request):
     user_id = str(principal.session_id) if (principal and principal.session_id) else (principal.label if principal and principal.label else "local")
     is_admin = principal.is_admin if principal else True
 
-    # If email or name is not set via desktop account, check detected system identity
-    sys_name, detected_email = user_profile.detect_system_identity()
-    if not email:
-        email = detected_email
-    if not account_name and sys_name:
-        account_name = sys_name
-
-    # Priority for display name:
-    # 1. User saved override
-    # 2. Account name from suparagent.ai
-    # 3. Email username part (e.g. jaiprasadkowru)
-    # 4. System detected name
-    # 5. "User"
-    default_name = saved.get("name")
-    if not default_name and account_name:
-        default_name = account_name
-    if not default_name and email:
-        default_name = email.split("@")[0]
-    if not default_name:
-        default_name = "User"
+    local_name = None
+    if not signed_in:
+        local_name, email = await to_thread(user_profile.detect_system_identity)
+    default_name = saved.get("name") or account_name or (
+        email.split("@")[0] if signed_in and email else local_name
+    ) or "User"
 
     effective_avatar = saved.get("avatar_url") or account_avatar
 
@@ -72,6 +64,7 @@ async def get_profile(request: Request):
         "email": email,
         "user_id": user_id,
         "is_admin": is_admin,
+        "signed_in": signed_in,
         "updated_at": saved.get("updated_at"),
     }
 
@@ -79,12 +72,5 @@ async def get_profile(request: Request):
 @router.put("")
 async def update_profile(data: ProfileUpdate, request: Request):
     """Update profile display name, avatar, and/or bio."""
-    saved = user_profile.write_profile(
-        name=data.name,
-        avatar_url=data.avatar_url,
-        bio=data.bio,
-    )
-    return {
-        "ok": True,
-        **saved,
-    }
+    saved = user_profile.write_profile(**data.model_dump(exclude_unset=True))
+    return {"ok": True, **await _resolved_profile(request, saved)}

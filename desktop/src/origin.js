@@ -37,8 +37,18 @@ function lockDown(webContents, origin, session) {
   webContents.on("will-redirect", stay);
   webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   webContents.on("will-attach-webview", (event) => event.preventDefault());
-  // Camera, location, notifications and the rest are not something this app asks for.
-  session?.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  // Camera, location, notifications and the rest are not something this app asks for. The microphone (audio only,
+  // for dictation and Point and ask) is the one exception, and only for the app's own page.
+  session?.setPermissionRequestHandler((contents, permission, callback, details) => callback(microphoneOnly(permission, details, origin)));
+  // Electron's check handler reports one `mediaType`; its request handler reports a `mediaTypes` list.
+  session?.setPermissionCheckHandler?.((_contents, permission, requestingOrigin, details) => microphoneOnly(permission, { mediaTypes: [details?.mediaType], requestingUrl: requestingOrigin }, origin));
+}
+
+function microphoneOnly(permission, details, origin) {
+  if (permission !== "media") return false;
+  const types = details?.mediaTypes;
+  if (!Array.isArray(types) || types.length !== 1 || types[0] !== "audio") return false;
+  return sameOrigin(details?.requestingUrl ?? "", origin);
 }
 
 module.exports = { HEADER, sameOrigin, withToken, attachTokenTo, lockDown };

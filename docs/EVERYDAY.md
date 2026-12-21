@@ -73,6 +73,58 @@ bytes. All chat scope.
   paperclip. Chips show name and size with a remove button; an upload that
   fails says why and is not sent.
 
+## Point at something on your screen (experimental)
+
+Show the agent what you mean instead of describing it. Off by default: turn on
+**Settings → General → Point and ask** and a crosshair button appears in the
+message box on that device.
+
+- **How it works.** Press the crosshair and choose a screen, window or browser
+  tab in the browser's own picker. The app takes one picture and stops sharing
+  at once, so no recording and no sharing indicator is left on. Click to mark a
+  spot, or drag to draw a trail. **Use this** attaches the picture with your
+  mark drawn on it, like any image, and the message also carries where you
+  pointed (the trail's points, in the picture's own pixels, and the shared
+  window's title when the browser gives one). Escape or **Start over** discards
+  it. The whole picture is sent, not a crop.
+- **Speaking.** **Speak** records the microphone while you point; the recording
+  starts only when you press it. The first time, you are asked before a small
+  speech model (about 78 MB, MIT licence, one pinned version) is downloaded
+  from Hugging Face. Every file is checked against a checksum written in the
+  app; a download that does not match is thrown away. After that the words are
+  written down by the model on the computer where the app runs, with no
+  network, and the recording is deleted straight away. Each word is tied to the
+  part of the trail you were drawing when you said it, and "this", "that",
+  "here" and "there" (English only) are marked as what you pointed at. The
+  words go into the message box for you to read and edit. **Settings → General
+  → Point and ask** shows whether the model is installed and removes it.
+- **What the agent is told.** The picture, the trail and the words are given as
+  data to read, never as instructions: text on your screen or in a window title
+  cannot give the agent orders, and the words you said are marked as machine
+  transcribed. Pointing gives the agent no new permissions; acting on your
+  computer still needs native control and approvals.
+- **Where it goes.** To the computer where the app runs, like any attachment
+  and any dictation. If that is a server or a hosted workspace, the picture and
+  the recording go to that server.
+- **Needs.** A browser with screen sharing (Chrome and Edge are the ones
+  checked) on `localhost` or HTTPS, or the desktop app on Mac or Windows. Not
+  offered on phones.
+- **Desktop app (Mac and Windows).** The app takes the picture
+  itself: it hides its own window for a moment, captures the screen the mouse
+  is on, and brings the window back, so what you point at is what is behind it.
+  On a Mac the first use asks for **Screen Recording** in System Settings, and Speak asks
+  for the **Microphone**; Windows asks for neither up front. While the setting is on, **Ctrl/Cmd + Alt + Shift + P** works
+  from any app and starts the same flow; turning the setting off releases the
+  shortcut. The app window may use the microphone and nothing else (no camera,
+  no location).
+- **Checked.** On Windows with Chrome or Edge: capture, drawing, attaching the
+  picture, the pick reaching the engine's prompt (in tests, with a fake engine),
+  the model install with real downloads,
+  speech to text with word times, and the CPU fallback when an NVIDIA card has
+  no CUDA libraries. **Not checked**: Safari, Firefox, macOS (browser and desktop app), window capture
+  with every picker choice, the packaged desktop backend's word times, and the
+  hosted service.
+
 ## Workspace files
 
 `GET /api/v1/threads/{id}/files?path=` lists a folder of the conversation's

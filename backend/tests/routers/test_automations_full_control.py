@@ -263,7 +263,7 @@ async def test_limit_resets_api_and_scheduler_firing(api, scheduler, cli, rt, ag
     reset_at = now + timedelta(minutes=10)
     state = {"tone": "out", "left": 0, "resets_at": reset_at.isoformat()}
 
-    async def fake_limits(engine_id: str):
+    async def fake_limits(engine_id: str, **kwargs):
         if "antigravity" in engine_id:
             return {
                 "engine": "antigravity",
@@ -635,7 +635,7 @@ async def test_disabling_the_webhook_also_stops_hmac_deliveries(api, agents):
 async def test_a_missing_limit_snapshot_neither_fires_nor_forgets(api, scheduler, rt, agents, monkeypatch):
     a1, _ = agents
 
-    async def no_limits(engine_id: str):
+    async def no_limits(engine_id: str, **kwargs):
         return None
 
     monkeypatch.setattr(engine_usage_limits, "get_engine_usage_limits", no_limits)

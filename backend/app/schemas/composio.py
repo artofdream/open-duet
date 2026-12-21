@@ -28,6 +28,13 @@ class ComposioAccount(BaseModel):
     status: str
     created_at: str | None
     updated_at: str | None
+    label: str | None = None  # the address a Gmail account signs in as
+
+
+class ComposioDefault(BaseModel):
+    agent_id: int
+    app: str
+    account_id: str | None = None
 
 
 class ComposioLink(BaseModel):

@@ -1,0 +1,15 @@
+{
+  "slug": "bitpont",
+  "name": "Bitpont",
+  "version": "1.36.0",
+  "summary": "Inspect public token and market data for wallet or bridge integrations. Look up a tool’s inputs and permissions before requesting data, such as token addresses and decimals on a specific network. Public discovery works without a key or wallet.",
+  "publisher": "Bitpont",
+  "source_repo": "https://github.com/bitpont/mcp-server",
+  "endpoint": "https://www.bitpont.com/api/v1/mcp",
+  "auth_mode": "none",
+  "privacy_url": "https://www.bitpont.com/privacy/",
+  "terms_url": "https://www.bitpont.com/terms/",
+  "license": "Bitpont public integration materials license (SDK). Hosted service proprietary.",
+  "setup_instructions": "Reuse an existing Bitpont connection if present. Otherwise connect the hosted endpoint with no credentials. Grant only bitpont_getTool for the test. The separate bitpont_callTool dispatcher can invoke operations beyond public discovery. Leave it ungranted for this check and keep approvals enabled. This setup covers public access only. See https://www.bitpont.com/help/ai-agents/connect-bitpont-mcp/.",
+  "test_instructions": "Ask the agent to call bitpont_getTool once with name set to bitpont_read_bridge_tokens. Review and approve only that metadata lookup. Expect the bridge.tokens resource, GET method, discovery:read scope, publicAccess true and readOnlyHint true. Stop there. No token query, quote, wallet address or signature is needed."
+}

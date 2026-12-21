@@ -658,3 +658,36 @@ async def test_a_change_the_app_refuses_is_reported_as_such(world, fake, session
 
     await one_turn(world, handler)
     assert seen["card"]["answer"]["code"] == code
+
+
+async def test_an_agents_default_account_is_used_when_a_call_names_none(world, fake):
+    from app.services import composio_service
+    fake.accounts.append({"id": "ca_2", "toolkit": {"slug": "github"}, "alias": "home", "status": "ACTIVE", "user_id": "u1"})
+    runtime, _, agent = world
+    async with runtime.session() as db:
+        await agent_store.update_agent(db, agent.id, connector_account_scopes={"github": ["ca_1", "ca_2"]})
+        await composio_service.set_default(db, runtime.owner_id, agent.id, "github", "ca_2")
+    seen = {}
+
+    async def handler(ctx, sink, gate):
+        seen["none"] = await ask(ctx, gate, "github_get_authenticated_user", {})
+        seen["work"] = await ask(ctx, gate, "github_get_authenticated_user", {"account": "work"})
+        return TurnOutcome("succeeded", result="ok")
+
+    fake.answer = {"result_type": "completed", "data": {"login": "o", "name": "N"}, "error": None}
+    await one_turn(world, handler)
+    assert seen["none"]["result"]["login"] == "o"
+    assert [e["account"] for e in fake.executes] == ["ca_2", "ca_1"]  # the default, then the one asked for by name
+
+
+async def test_an_account_is_named_by_its_address_and_the_default_is_listed(world, fake):
+    from app.services import composio_service
+    runtime, _, agent = world
+    fake.accounts.append({"id": "ca_2", "toolkit": {"slug": "gmail"}, "alias": "od-2", "status": "ACTIVE", "user_id": "u1"})
+    fake.answer = {"result_type": "completed", "data": {"data": {"emailAddress": "support@vadoo.tv"}}, "error": None}
+    make = lambda key: ComposioClient(key, transport=httpx.MockTransport(fake.handler))  # noqa: E731
+    async with runtime.session() as db:
+        found = await composio_service.accounts(db, runtime.owner_id, make)
+        labels = await composio_service.ensure_labels(db, runtime.owner_id, make, found)
+    assert labels == {"ca_2": "support@vadoo.tv"}
+    assert [e["tool_slug"] for e in fake.executes] == ["GMAIL_GET_PROFILE"]

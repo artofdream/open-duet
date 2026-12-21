@@ -19,6 +19,7 @@ from app.desktop.launch_auth import LaunchAuthMiddleware
 from app.desktop.account_guard import DesktopAccountMiddleware, signed_in as desktop_signed_in
 from app.routers.router import router as app_router
 from app.routers.environment import well_known_router as environment_well_known_router
+from app.routers.mcp_oauth import well_known_router as mcp_oauth_well_known_router
 from app.routers.composio_hooks import router as composio_hooks_router
 from app.routers.hooks import router as hooks_router
 from app.services import routine_service, schedule_service, task_execution_service
@@ -272,9 +273,17 @@ app.add_middleware(DesktopAccountMiddleware)
 # still carries the CORS headers the page needs to read it.
 app.add_middleware(LaunchAuthMiddleware)
 
+_ext_ids = settings.CHROME_EXTENSION_ID_LIST
+_ext_origin_regex = (
+    "^chrome-extension://(" + "|".join(_ext_ids) + ")$"
+    if _ext_ids
+    else None
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.FRONTEND_ORIGIN_LIST,
+    allow_origin_regex=_ext_origin_regex,
     # The web UI's session is a cookie, sent cross-port in development.
     allow_credentials=True,
     allow_methods=["*"],
@@ -299,6 +308,7 @@ async def request_validation_handler(request: Request, exc: RequestValidationErr
 
 app.include_router(app_router)
 app.include_router(environment_well_known_router)
+app.include_router(mcp_oauth_well_known_router)
 # Webhook deliveries for routines, outside /api/v1: authenticated by each
 # routine's own secret (also served alone by app/ingress.py).
 app.include_router(hooks_router)

@@ -60,6 +60,9 @@ def automatic(tool: str, mode: str | None, levels: dict | None, arguments: objec
     if tool == PREFIX + composio_tools.CONNECT:
         # Only shows a card and connects nothing. The server lists it only in a person-started turn.
         return "allowed", "composio_connect_request"
+    if tool == PREFIX + composio_tools.SETTING:
+        # Only shows a card; the person's own click on it changes the setting. Listed only in a person-started turn.
+        return "allowed", "composio_setting_request"
     if not levels:
         return "denied", "no_connected_apps"
     name = tool.removeprefix(PREFIX)

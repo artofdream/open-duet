@@ -87,6 +87,11 @@ test('a connected requirement reads as plain Needs, and an unconnectable one is 
   assert.deepEqual(requirementBadges(mail), [{ requirement: 'email', text: 'Needs Email · not available yet', connectHref: null }]);
 });
 
+test('an optional requirement reads as Works better with, not Needs', () => {
+  const care = { ...t('support-care', 'Support', 'Support', 'support'), requires: ['muapi'], optional_requires: ['muapi'], missing: ['muapi'] };
+  assert.deepEqual(requirementBadges(care), [{ requirement: 'muapi', text: 'Works better with MuAPI · Connect', connectHref: '/settings/integrations/' }]);
+});
+
 test('an older server reply without missing falls back to available', () => {
   const old = { ...t('work-mailroom', 'Mailroom', 'Email triage', 'work'), requires: ['email'], available: false };
   delete old.missing;

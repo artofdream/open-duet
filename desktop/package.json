@@ -1,6 +1,6 @@
 {
   "name": "suparagent-desktop",
-  "version": "0.8.14",
+  "version": "0.8.15",
   "private": true,
   "description": "Suparagent desktop app: an Electron window around the local backend. Runs from a source checkout or installed.",
   "main": "main.js",
@@ -15,6 +15,7 @@
     "start": "node scripts/launch.js start",
     "dev": "node scripts/launch.js dev",
     "doctor": "node scripts/doctor.js",
+    "mcp:stdio": "node src/mcp-stdio.js",
     "test": "node --test \"test/*.test.js\"",
     "e2e": "node e2e/run.js",
     "e2e:smoke": "node e2e/source-smoke.js",
@@ -116,6 +117,7 @@
       "category": "public.app-category.productivity",
       "artifactName": "Suparagent-${version}-arm64.${ext}",
       "extendInfo": {
+        "NSMicrophoneUsageDescription": "Suparagent listens only while you hold Speak in Point and ask or dictation, so it can turn your words into text on this computer.",
         "NSScreenCaptureUsageDescription": "Suparagent captures the screen only when you turn on desktop control for an agent, so it can see the app windows you ask it to use."
       }
     },

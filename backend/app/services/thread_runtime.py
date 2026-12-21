@@ -27,6 +27,7 @@ from pathlib import Path
 from app.core.config import settings
 from app.core import app_settings
 from app.core.logging import get_logger
+from app.schemas.screen_pick import ScreenPick
 from app.services import agent_memory, agent_skills, agent_store, attachments, context_compaction, memory_entries, memory_explicit, memory_journal, memory_log, memory_recall, recent_work
 from app.db.models import Room
 from app.db.transactions import begin_write
@@ -34,6 +35,7 @@ from app.services import side_jobs, speaker
 from app.services.memory_bridge import MemoryBridge
 from app.services import auto_continue
 from app.services.checkback_bridge import CheckbackBridge, offered as checkback_offered
+from app.services.chrome_bridge import ChromeBridge, offered as chrome_offered
 from app.services.pages_bridge import PagesBridge
 from app.services.data_bridge import DataBridge
 from app.services.data_prompt import data_prompt_note
@@ -762,6 +764,7 @@ class ThreadRuntime:
         approval_timeout: float | None = None,
         attachment_ids: list[str] | None = None,
         skills: list[str] | None = None,
+        screen_pick: ScreenPick | None = None,
         team_origin: str = "person",
         routine_run_id: int | None = None,
         configuration_allowed: bool = True,
@@ -803,6 +806,19 @@ class ThreadRuntime:
         if thread.session_state == "broken":
             raise SessionBroken(thread_id)
         attached = attachments.resolve_for_turn(thread_id, attachment_ids or [])
+        # Where the person pointed on their own screen: described after their message, never stored as their words.
+        screen_text = ""
+        if screen_pick is not None:
+            from app.services import screen_pick as screen_pick_text
+
+            picture = None
+            if screen_pick.picture:
+                picture = next((a for a, _ in attached if a.id == screen_pick.picture), None)
+                if picture is None or picture.kind != "image":
+                    raise attachments.AttachmentError(
+                        422, "invalid_screen_pick", "The picture of the screen must be an image attached to this message."
+                    )
+            screen_text = "\n\n" + screen_pick_text.block(screen_pick, picture.name if picture else None)
         # Skills the person chose for this message; SkillError (422) when one
         # is unknown or off. They add background to this message only.
         chosen_skills = agent_skills.resolve(thread.agent_id, skills or [])
@@ -856,6 +872,7 @@ class ThreadRuntime:
                 db,
                 thread_id,
                 prompt_text,
+                expected_engine=(thread.provider, thread.provider_session_id),
                 owner_instance=self.instance_id,
                 attachments=[a.public() for a, _ in attached] or None,
                 origin=team_origin,
@@ -932,7 +949,7 @@ class ThreadRuntime:
         ctx = TurnContext(
             thread_id=thread_id,
             turn_id=turn.id,
-            prompt=handoff + agent_skills.prompt_block(chosen_skills) + memory_recall.with_recall(recall, attachments.prompt_with_text_files(speaker_note + prompt_text, attached)),
+            prompt=handoff + agent_skills.prompt_block(chosen_skills) + memory_recall.with_recall(recall, attachments.prompt_with_text_files(speaker_note + prompt_text + screen_text, attached)),
             images=[] if "images" in agent_tools_off else [
                 {"path": str(path), "mime": a.mime, "name": a.name}
                 for a, path in attached
@@ -1367,6 +1384,7 @@ class ThreadRuntime:
         memory_bridge = None
         pages_bridge = None
         checkback_bridge = None
+        chrome_bridge = None
         data_bridge = None
         composio_bridge = None
         community_bridge = None
@@ -1458,6 +1476,11 @@ class ThreadRuntime:
                     checkback_bridge = CheckbackBridge(self, run)
                     run.ctx.checkback_launch = checkback_bridge.launch
                     checkback_bridge.start()
+                if (not getattr(run.ctx, "draft_only", False) and getattr(capabilities_of(adapter), "mcp", False)
+                        and await chrome_offered(self, run)):
+                    chrome_bridge = ChromeBridge(self, run)
+                    run.ctx.chrome_launch = chrome_bridge.launch
+                    chrome_bridge.start()
                 if (run.agent_id is not None and not getattr(run.ctx, "draft_only", False) and capabilities_of(adapter).can_search_history
                         and "data_tools" not in run.tools_off):
                     data_bridge = DataBridge(self, run)
@@ -1526,6 +1549,8 @@ class ThreadRuntime:
                 await pages_bridge.close()
             if checkback_bridge is not None:
                 await checkback_bridge.close()
+            if chrome_bridge is not None:
+                await chrome_bridge.close()
             if data_bridge is not None:
                 await data_bridge.close()
             if composio_bridge is not None:
@@ -1730,7 +1755,7 @@ class ThreadRuntime:
             instructions=old.instructions,
             computer=old.computer,
             browser=old.browser, host_motion=old.host_motion,
-            team=old.team, team_launch=old.team_launch, memory_launch=old.memory_launch, pages_launch=old.pages_launch, checkback_launch=old.checkback_launch,
+            team=old.team, team_launch=old.team_launch, memory_launch=old.memory_launch, pages_launch=old.pages_launch, checkback_launch=old.checkback_launch, chrome_launch=old.chrome_launch,
             routine_origin=old.routine_origin, routine_config_allowed=old.routine_config_allowed,
             community_launch=old.community_launch, community_tools=list(old.community_tools),
             community_prompt_note=old.community_prompt_note,
@@ -2030,9 +2055,15 @@ def _fallback_handoff(events) -> str:
     or tool effects, and none of their requests should be executed again.
     """
     pending = set()
+    transcript_turns = set()
     for event in events:
         if event.type == "session.reset":
             pending.clear()
+            transcript_turns.clear()
+        elif event.type == "turn.started":
+            transcript_turns.add(event.turn_id)
+        elif event.type == "thread.engine_changed":
+            pending = transcript_turns.copy()
         elif event.type == "engine.switched":
             pending.add(event.turn_id)
         elif event.type == "branch.context":

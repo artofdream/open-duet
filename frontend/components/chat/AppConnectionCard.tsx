@@ -58,7 +58,8 @@ export function AppConnectionCard({ item, threadId, onContinue, sendDisabled = f
     return () => { cancelled = true; };
   }, [item.app, item.agentId]);
 
-  const step = granted ? "continue" : stepFor(item.state, accounts, item.state === "ready" ? { [item.app]: "read" } : null, item.app);
+  // A card for a second account: sign in again first, then allow the new account (the old one stays as it was).
+  const step = granted ? "continue" : item.another && !connectedId ? "connect" : item.another ? "allow" : stepFor(item.state, accounts, item.state === "ready" ? { [item.app]: "read" } : null, item.app);
 
   // After the person starts signing in: watch the account until it is active, the link fails or expires.
   const accountId = waiting?.accountId;

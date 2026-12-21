@@ -56,6 +56,7 @@ class TemplateResponse(BaseModel):
     color: str
     example_requests: list[str]
     requires: list[str]
+    optional_requires: list[str] = []
     available: bool
     # Required connections that are not ready in this workspace (for example
     # "muapi" before it is connected). A role can still be added while this is
@@ -90,6 +91,7 @@ def _response(template: catalog.Template, ready: frozenset[str]) -> TemplateResp
         color=template.color,
         example_requests=list(template.example_requests),
         requires=list(template.requires),
+        optional_requires=list(template.optional_requires),
         available=template.is_available(ready),
         missing=list(template.missing(ready)),
         starter_notes=template.starter_notes,
