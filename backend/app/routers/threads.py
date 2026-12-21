@@ -217,6 +217,24 @@ async def update_thread(
     running. A new model is checked against the conversation's engine (422
     `unknown_model`) and applies from the next message."""
     current = await _thread_or_404(rt, thread_id)
+    if payload.provider is not None:
+        try:
+            rt.check_engine_model(payload.provider, payload.model)
+            adapter = rt.adapters.get(payload.provider)
+            if adapter is None:
+                raise UnknownProvider(payload.provider)
+            async with rt.session() as db:
+                thread = await store.set_engine(db, thread_id, payload.provider, payload.model, payload.effort, adapter)
+        except UnknownProvider:
+            raise _error(422, "unknown_provider", "Unknown engine.") from None
+        except EngineModelInvalid as exc:
+            raise _error(422, "unknown_model", str(exc)) from None
+        except store.ThreadBusy:
+            raise _error(409, "turn_running", "Wait for the current reply or stop it before changing engines.")
+        except store.ThreadNotFound:
+            raise HTTPException(status_code=404, detail="Thread not found")
+        rt.hub.notify(thread_id)
+        return (await _with_computers(rt, [thread]))[0]
     folder_set = "folder_id" in payload.model_fields_set
     folder_id = await _validate_folder_id(rt, current.agent_id, payload.folder_id) if folder_set else None
     if "model" in payload.model_fields_set:
@@ -336,6 +354,7 @@ async def send_turn(
         principal = principal_of(request.scope)
         return await rt.send_turn(
             thread_id, payload.prompt_text, attachment_ids=payload.attachment_ids, skills=payload.skills,
+            screen_pick=payload.screen_pick,
             configuration_allowed=principal is None or principal.is_admin,
             setup_allowed=_setup_allowed(principal),
             person_id=principal.person_id if principal else None,
@@ -362,6 +381,8 @@ async def send_turn(
             "session_broken",
             "This conversation's session could not be continued. Start a new session to go on.",
         )
+    except store.ThreadEngineChanged:
+        raise _error(409, "engine_changed", "The engine just changed. Send your message again.")
     except ProviderUnavailable as exc:
         raise _error(503, "provider_unavailable", str(exc))
     except UnknownProvider as exc:

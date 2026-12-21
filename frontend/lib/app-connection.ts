@@ -19,6 +19,7 @@ export function parseAppConnection(data: Record<string, unknown>) {
     reason: typeof data.reason === "string" ? data.reason : "",
     agentId: typeof data.agent_id === "number" ? data.agent_id : 0,
     agentName: typeof data.agent_name === "string" ? data.agent_name : "",
+    another: data.another_account === true,
   };
 }
 
@@ -85,3 +86,21 @@ export function markResumed(requestId: string, storage?: Pick<Storage, "setItem"
 export function continueText(app: string): string {
   return `I connected ${appLabel(app)} and allowed you to use it. Please continue.`;
 }
+
+// A setting an agent asked for with request_setting_change. The card, not the agent, makes the change.
+export const SETTING_NAMES = ["history_learning"] as const;
+export type SettingName = (typeof SETTING_NAMES)[number];
+
+export function parseSettingRequest(data: Record<string, unknown>) {
+  if (typeof data.request_id !== "string" || !data.request_id || typeof data.setting !== "string"
+      || !(SETTING_NAMES as readonly string[]).includes(data.setting)) return null;
+  return {
+    requestId: data.request_id, setting: data.setting as SettingName,
+    reason: typeof data.reason === "string" ? data.reason : "",
+    agentId: typeof data.agent_id === "number" ? data.agent_id : 0,
+    agentName: typeof data.agent_name === "string" ? data.agent_name : "",
+  };
+}
+
+export const settingContinueText = (setting: SettingName): string =>
+  setting === "history_learning" ? "I turned on learning from my past replies. Please continue." : "I changed the setting. Please continue.";

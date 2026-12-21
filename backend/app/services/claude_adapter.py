@@ -31,7 +31,7 @@ from app.computers.policy import MOTION_SERVER, MOTION_TOOL_PREFIX
 from app.computers.service import COMPUTER_TOOL_PREFIX
 from app.core import app_settings
 from app.core.logging import get_logger
-from app.services import checkback_bridge, engine_errors, local_claude_runner, memory_bridge, pages_bridge, data_bridge
+from app.services import checkback_bridge, chrome_bridge, engine_errors, local_claude_runner, memory_bridge, pages_bridge, data_bridge
 from app.services.local_approval_broker import (
     DENY_BY_USER,
     DENY_CANCELLED,
@@ -241,7 +241,7 @@ class ClaudeAdapter:
         # The memory search is an MCP tool asked about like any other: the turn
         # then runs with approvals, but with the host's own tools off unless
         # they were on already.
-        tools = host_tools or ctx.memory_launch is not None or ctx.pages_launch is not None or ctx.checkback_launch is not None or ctx.composio_launch is not None or ctx.browser is not None or ctx.host_motion is not None or ctx.community_launch is not None
+        tools = host_tools or ctx.memory_launch is not None or ctx.pages_launch is not None or ctx.checkback_launch is not None or ctx.chrome_launch is not None or ctx.composio_launch is not None or ctx.browser is not None or ctx.host_motion is not None or ctx.community_launch is not None
         attempt = await self._attempt(ctx, sink, gate, resume=ctx.resume, tools=tools, host_tools=host_tools)
         if attempt.already_in_use and not attempt.resume and not ctx.aborted:
             attempt = await self._attempt(ctx, sink, gate, resume=True, tools=tools, host_tools=host_tools)
@@ -440,6 +440,9 @@ class ClaudeAdapter:
         if ctx.checkback_launch is not None:
             servers["checkback"] = ctx.checkback_launch
             notes.append(checkback_bridge.TOOL_NOTE)
+        if ctx.chrome_launch is not None:
+            servers[chrome_bridge.SERVER] = ctx.chrome_launch
+            notes.append(chrome_bridge.TOOL_NOTE)
         if ctx.data_launch is not None:
             servers[data_bridge.SERVER] = ctx.data_launch
             if ctx.data_prompt_note:

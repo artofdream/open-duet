@@ -143,7 +143,13 @@ from app.routers.onboarding import router as onboarding_router
 from app.routers.engine_install import router as engine_install_router
 from app.routers.desktop_account import router as desktop_account_router
 from app.routers.workflows import router as workflows_router
+from app.routers.chrome import router as chrome_router
+from app.routers.mcp import router as mcp_router
+from app.routers.mcp_oauth import router as mcp_oauth_router
 router.include_router(onboarding_router)
 router.include_router(engine_install_router)
 router.include_router(desktop_account_router)
 router.include_router(workflows_router)
+router.include_router(chrome_router)
+router.include_router(mcp_router)
+router.include_router(mcp_oauth_router)

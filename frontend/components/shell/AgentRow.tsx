@@ -321,16 +321,20 @@ export function AgentRow({
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1 font-medium">
-          <span className="truncate">{agent.name}</span>
-          {isLead && <span className="shrink-0 text-[11px] font-normal text-muted">· Lead</span>}
+          <span className="min-w-[4ch] truncate" title={agent.name}>
+            {agent.name}
+          </span>
+          {isLead && <Crown size={11} className="shrink-0 text-muted" aria-label="Lead" />}
           {agent.pinned && <Pin size={10} className="shrink-0 text-muted" aria-label="Pinned" />}
-          {latestWhen && (
-            <span className="ml-auto shrink-0 text-[10px] font-normal text-muted group-hover:hidden group-focus-within:hidden">
-              {latestWhen}
-            </span>
-          )}
         </span>
-        {previewText ? <span className="block truncate text-[11px] text-muted">{previewText}</span> : null}
+        {previewText || latestWhen ? (
+          <span className="flex min-w-0 items-center gap-1 text-[11px] text-muted">
+            <span className="min-w-0 flex-1 truncate">{previewText}</span>
+            {latestWhen && (
+              <span className="shrink-0 text-[10px] group-hover:hidden group-focus-within:hidden">{latestWhen}</span>
+            )}
+          </span>
+        ) : null}
       </span>
       <StatusDot status={status} unread={hasUnread} />
     </>

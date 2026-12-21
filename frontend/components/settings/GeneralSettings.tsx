@@ -7,6 +7,7 @@ import { ThemeToggle } from "@/components/ui/ThemeToggle";
 import { LanguageSettings } from "./LanguageSettings";
 import { Applies } from "./Applies";
 import { SavedConfirmation, useSavedConfirmation } from "./SavedConfirmation";
+import { PointAndAskSettings } from "./PointAndAskSettings";
 import { useT } from "@/lib/use-i18n";
 
 export function GeneralSettings() {
@@ -30,6 +31,9 @@ export function GeneralSettings() {
     </div>
     <div id="setting-general-setup" data-setting-id="setting-general-setup" data-setting-container tabIndex={-1}>
       <SettingsCard title={t("appSettings.general.gettingStarted")} description={t("appSettings.general.gettingStartedHelp")} action={<Link className="shrink-0 text-sm font-medium text-accent hover:underline" href="/onboarding/">{t("appSettings.general.openSetup")}</Link>} />
+    </div>
+    <div id="setting-general-point-and-ask" data-setting-id="setting-general-point-and-ask" data-setting-container tabIndex={-1}>
+      <PointAndAskSettings />
     </div>
     <SettingsCard title={t("appSettings.general.agentSettings")} description={t("appSettings.general.agentSettingsHelp")}>
       <ul className="divide-y divide-line">

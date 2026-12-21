@@ -34,7 +34,7 @@ _NOT_A_FILE = "-"
 SUPPORTED_APPS: tuple[tuple[str, str], ...] = tuple((slug, composio_catalog.APP_INFO[slug]["name"]) for slug in composio_tools.apps())
 MAX_ACCOUNTS_PER_APP = 5
 
-_KEY = re.compile(r"^ak_[A-Za-z0-9_-]{8,200}$")
+_KEY = re.compile(r"^(?:ak|ck)_[A-Za-z0-9_-]{8,200}$")
 _ALIAS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$")
 
 # One key change or session creation at a time.
@@ -86,7 +86,7 @@ async def set_key(db: AsyncSession, owner_id: str, key: str, make_client) -> Non
     """Check the key with Composio, then save it. A different key means a
     different project, so the saved session is dropped; the user id stays."""
     if not valid_key(key):
-        raise UserError(422, "invalid_composio_key", "A Composio project key starts with ak_ and has no spaces.")
+        raise UserError(422, "invalid_composio_key", "A Composio project key starts with ak_ or ck_ and has no spaces.")
     async with lock:
         previous = await load(db, owner_id)
         user_id = previous["user_id"] if previous else "suparagent_" + uuid.uuid4().hex
@@ -170,6 +170,92 @@ async def accounts(db: AsyncSession, owner_id: str, make_client) -> list[Account
         raise _user_error(exc) from None
 
 
+def _find_email(data: object, depth: int = 0) -> str | None:
+    """The address in a Gmail profile answer, wherever Composio nests it."""
+    if depth > 5:
+        return None
+    if isinstance(data, dict):
+        found = data.get("emailAddress")
+        if isinstance(found, str) and "@" in found and len(found) <= 254 and found.isprintable():
+            return found
+        for value in data.values():
+            email = _find_email(value, depth + 1)
+            if email:
+                return email
+    elif isinstance(data, list):
+        for value in data[:5]:
+            email = _find_email(value, depth + 1)
+            if email:
+                return email
+    return None
+
+
+def labels_of(record: dict | None) -> dict[str, str]:
+    raw = (record or {}).get("labels")
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(raw, dict) else {}
+
+
+async def ensure_labels(db: AsyncSession, owner_id: str, make_client, found: list[Account]) -> dict[str, str]:
+    """Name each active Gmail account by the address it signs in as (one read-only profile call, once).
+    A failure leaves the account unnamed; the id-based name still works."""
+    record = await load(db, owner_id)
+    if record is None:
+        return {}
+    labels = labels_of(record)
+    todo = [a for a in found if a.toolkit == "gmail" and a.status == "ACTIVE" and a.id not in labels][:5]
+    if not todo:
+        return labels
+    client = make_client(record["api_key"])
+    tool = composio_tools.BY_NAME["gmail_get_profile"]
+    learned: dict[str, str] = {}
+    for account in todo:
+        try:
+            session_id, record = await _session(db, owner_id, client, record)
+            done = await _execute(client, session_id, tool.slug, {"user_id": "me"}, account.id)
+        except Exception:  # noqa: BLE001  (naming is a convenience; never break the listing)
+            continue
+        email = _find_email(done.data) if done.result_type == "completed" else None
+        if email:
+            learned[account.id] = email
+    if learned:
+        async with lock:
+            latest = await load(db, owner_id)
+            if latest is not None:
+                latest["labels"] = {**labels_of(latest), **learned}
+                await _save(db, owner_id, latest)
+                labels = labels_of(latest)
+    return labels
+
+
+def default_for(record: dict | None, agent_id: int, app: str) -> str | None:
+    raw = (record or {}).get("defaults")
+    found = raw.get(f"{agent_id}:{app}") if isinstance(raw, dict) else None
+    return found if isinstance(found, str) else None
+
+
+def defaults_for_agent(record: dict | None, agent_id: int) -> dict[str, str]:
+    raw = (record or {}).get("defaults")
+    prefix = f"{agent_id}:"
+    return {k[len(prefix):]: v for k, v in raw.items() if isinstance(k, str) and k.startswith(prefix) and isinstance(v, str)} if isinstance(raw, dict) else {}
+
+
+async def set_default(db: AsyncSession, owner_id: str, agent_id: int, app: str, account_id: str | None) -> None:
+    """Which of an agent's allowed accounts it uses when a call names none. The caller has checked it is allowed."""
+    async with lock:
+        record = await _needed(db, owner_id)
+        defaults = dict(record.get("defaults") or {})
+        key = f"{agent_id}:{app}"
+        if account_id is None:
+            defaults.pop(key, None)
+        else:
+            defaults[key] = account_id
+        await _save(db, owner_id, {**record, "defaults": defaults})
+
+
+async def default_account(db: AsyncSession, owner_id: str, agent_id: int, app: str) -> str | None:
+    return default_for(await load(db, owner_id), agent_id, app)
+
+
 async def connect(db: AsyncSession, owner_id: str, make_client, toolkit: str, alias: str | None) -> Link:
     if not composio_generic.valid_app(toolkit) or composio_generic.blocked_app(toolkit):
         raise UserError(422, "unsupported_app", "That app is not available here.")
@@ -219,7 +305,7 @@ def _agent_error(exc: ComposioError) -> dict:
     return {"error": said.get(exc.kind, "Composio could not run this."), "code": "composio_" + exc.kind}
 
 
-def _choose(active: list[Account], alias: str | None, app: str) -> tuple[Account | None, dict | None]:
+def _choose(active: list[Account], alias: str | None, app: str, prefer: str | None = None) -> tuple[Account | None, dict | None]:
     if not active:
         return None, {"error": f"No {app} account is connected. Call request_app_connection for {app} to show the person a card, then end your turn; do not retry.", "code": "not_connected"}
     names = sorted(a.alias or a.id for a in active)
@@ -229,13 +315,16 @@ def _choose(active: list[Account], alias: str | None, app: str) -> tuple[Account
             return None, {"error": "No connected account has that name. Connected: " + ", ".join(names), "code": "unknown_account"}
         return match[0], None
     if len(active) > 1:
+        chosen = [a for a in active if prefer is not None and a.id == prefer]
+        if len(chosen) == 1:
+            return chosen[0], None
         return None, {"error": "More than one account is connected; say which with the account argument: " + ", ".join(names),
                       "code": "account_required"}
     return active[0], None
 
 
 async def connected_names(db: AsyncSession, owner_id: str, make_client, allowed_apps,
-                          allowed_account_ids: dict[str, list[str]] | None = None) -> dict:
+                          allowed_account_ids: dict[str, list[str]] | None = None, agent_id: int | None = None) -> dict:
     """The names of active accounts that this agent selected, grouped by app."""
     record = await load(db, owner_id)
     if record is None:
@@ -244,9 +333,21 @@ async def connected_names(db: AsyncSession, owner_id: str, make_client, allowed_
         found = await make_client(record["api_key"]).accounts(record["user_id"])
     except ComposioError as exc:
         return _agent_error(exc)
-    return {"apps": {app: sorted(a.alias or a.id for a in found if a.toolkit == app and a.status == "ACTIVE"
-                                  and (allowed_account_ids is None or a.id in allowed_account_ids.get(app, [])))
-                     for app in sorted(allowed_apps)}}
+    mine = {app: [a for a in found if a.toolkit == app and a.status == "ACTIVE"
+                  and (allowed_account_ids is None or a.id in allowed_account_ids.get(app, []))]
+            for app in sorted(allowed_apps)}
+    result: dict = {"apps": {app: sorted(a.alias or a.id for a in accounts) for app, accounts in mine.items()}}
+    labels = labels_of(record)
+    emails = {(a.alias or a.id): labels[a.id] for accounts in mine.values() for a in accounts if a.id in labels}
+    if emails:
+        result["sign_in_addresses"] = emails
+    if agent_id is not None:
+        named = {app: next((a.alias or a.id for a in accounts if a.id == default_for(record, agent_id, app)), None)
+                 for app, accounts in mine.items() if len(accounts) > 1}
+        named = {app: name for app, name in named.items() if name}
+        if named:
+            result["default_account"] = named
+    return result
 
 
 async def _session(db: AsyncSession, owner_id: str, client: ComposioClient, record: dict, *, replace: str | None = None) -> tuple[str, dict]:
@@ -380,7 +481,8 @@ async def _run_label_tool(db, owner_id: str, client, record: dict, session_id: s
 
 async def run_tool(db: AsyncSession, owner_id: str, make_client, tool, arguments: dict, alias: str | None, *,
                    account_id: str | None = None, allowed_account_ids: list[str] | None = None,
-                   before_execute=None, shares: dict | None = None, mark_context: dict | None = None) -> dict:
+                   before_execute=None, shares: dict | None = None, mark_context: dict | None = None,
+                   prefer_account_id: str | None = None) -> dict:
     """Run one allowed tool as one connected account and return what the agent may see.
     Never raises for a Composio problem: the agent gets a short error instead.
 
@@ -416,7 +518,7 @@ async def run_tool(db: AsyncSession, owner_id: str, make_client, tool, arguments
             account = matches[0] if len(matches) == 1 else None
             problem = None if account else {"error": "The granted account is no longer connected.", "code": "not_connected"}
         else:
-            account, problem = _choose(active, alias, tool.app)
+            account, problem = _choose(active, alias, tool.app, prefer_account_id)
         if problem:
             return problem
         rule, want = None, 0
@@ -497,6 +599,12 @@ async def disconnect(db: AsyncSession, owner_id: str, make_client, account_id: s
         await client.delete_account(account_id)
         from app.services import composio_actions
         await composio_actions.forget(db, owner_id, account_id=account_id)
+        async with lock:
+            latest = await load(db, owner_id)
+            if latest is not None:
+                latest["labels"] = {k: v for k, v in labels_of(latest).items() if k != account_id}
+                latest["defaults"] = {k: v for k, v in (latest.get("defaults") or {}).items() if v != account_id}
+                await _save(db, owner_id, latest)
     except ComposioError as exc:
         error = _user_error(exc)
         if error.code in {"composio_unavailable", "composio_rate_limited"}:

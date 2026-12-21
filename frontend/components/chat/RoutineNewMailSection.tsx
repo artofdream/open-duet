@@ -6,7 +6,7 @@ import {
   EXPLANATION, QUERY_MAX, appEventProblem, gmailChoices, grantedGmailAccount, lastEventText, readiness, stateLabel, todayLines,
   type AppEventDraft, type AppEventStatus,
 } from "@/lib/app-event";
-import type { ComposioAccount } from "@/lib/connected-apps";
+import { accountName, type ComposioAccount } from "@/lib/connected-apps";
 
 const input = "w-full rounded-md border border-line bg-transparent px-2 py-1.5 text-sm";
 const STATE_TONE: Record<AppEventStatus["state"], string> = { active: "text-accent", paused: "text-muted", error: "text-danger", removed: "text-muted" };
@@ -63,7 +63,7 @@ export function RoutineNewMailSection({ value, onChange, agent, accounts, grants
           <label className="block text-xs text-muted">Gmail account
             <Select aria-label="Gmail account for new mail" value={value.accountId} disabled={disabled} onChange={(event) => onChange({ ...value, accountId: event.target.value })} className={input}>
               {choices.length === 0 && !value.accountId && <option value="">No account allowed for this agent</option>}
-              {choices.map((account) => <option key={account.id} value={account.id}>{account.alias ?? account.id}</option>)}
+              {choices.map((account) => <option key={account.id} value={account.id}>{accountName(account)}</option>)}
               {value.accountId && !known && <option value={value.accountId}>Unavailable account ({value.accountId})</option>}
             </Select>
           </label>

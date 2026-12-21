@@ -9,8 +9,12 @@ export type ComposioAccount = {
   status: string;
   created_at: string | null;
   updated_at: string | null;
+  label?: string | null; // the address a Gmail account signs in as
 };
 export type ComposioLink = { redirect_url: string; account_id: string; expires_in_seconds: number };
+
+// What a person sees for an account: the address it signs in as, else the name it was given.
+export const accountName = (account: Pick<ComposioAccount, "id" | "alias" | "label">): string => account.label || account.alias || account.id;
 
 export const POLL_INTERVAL_MS = 3000;
 

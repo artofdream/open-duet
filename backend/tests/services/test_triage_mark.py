@@ -120,6 +120,16 @@ async def test_the_draft_is_redacted_before_it_is_kept_and_the_digest_matches(wo
     assert row.draft_digest == hashlib.sha256(kept.encode()).hexdigest() and row.draft_ref == "memory/drafts/th5.md"
 
 
+async def test_a_repeat_mark_without_a_draft_keeps_the_draft_recorded_earlier(world, fake, sessions):
+    runtime, engine, agent = world
+    fake.accounts.append(gmail_account())
+    await grant(sessions, agent, {})
+    await run_marks(world, [call(draft_text="Thanks, we are looking into it.", draft_ref="memory/drafts/th5.md"), call(rank=2)])
+    (row,) = await marks(sessions)
+    assert row.rank == 2 and row.draft_ref == "memory/drafts/th5.md"
+    assert row.draft_text == "Thanks, we are looking into it." and row.draft_digest is not None
+
+
 @pytest.mark.parametrize("bad", [
     {"rank": 0}, {"rank": 1001}, {"rank": True}, {"rank": "1"}, {"category": "angry!"}, {"category": "Urgent"},
     {"thread_id": "../x"}, {"thread_id": "a" * 201}, {"draft_text": "x" * 4001}, {"draft_text": ""}, {"draft_ref": "x" * 201},

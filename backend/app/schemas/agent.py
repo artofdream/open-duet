@@ -13,6 +13,29 @@ ReplyStyle = Literal["default", "conversational"]
 WorksOn = Literal["auto", "cloud", "private", "local", "browser", "off"]
 
 
+class AgentDraftRequest(BaseModel):
+    """One sentence about the job, for a first draft of a new agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: str = Field(min_length=1, max_length=1000)
+    provider: str | None = Field(default=None, max_length=64)
+
+    @field_validator("description")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("description is required")
+        return value
+
+
+class AgentDraftResponse(BaseModel):
+    name: str
+    title: str
+    instructions: str
+    source: Literal["model", "fallback"]
+
+
 class CheckWorkConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

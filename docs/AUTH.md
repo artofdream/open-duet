@@ -42,6 +42,12 @@ bearer header, so a token copied out of one cannot be replayed as the other.
   "Plan only", or move an agent to either), connected apps and the team lead role, with `403
   field_requires_admin`. A duplicate made by such a device gets its own folder and "Ask first" in place
   of "Accept edits". Import, export, notes, skills, computers and team routes stay admin-only.
+- `mcp` / `mcp_write`: outward MCP gateway (`POST /api/v1/mcp`, see `docs/MCP_SERVER.md`).
+  `mcp` grants read-only access to agents, threads, search and waiting; `mcp_write` adds creating/sending/stopping turns.
+  Neither implies `chat`, approvals, settings or Chrome access.
+- `chrome`: Chrome extension (`POST /api/v1/chrome/presence`, `POST /api/v1/chrome/result`,
+  `WebSocket /api/v1/chrome/commands`, plus `chat` routes for the side panel; see `docs/CHROME_EXTENSION.md`).
+  `chrome-extension://<id>` origins are allowed only when explicitly listed in `CHROME_EXTENSION_IDS`.
 
 ## The owner
 

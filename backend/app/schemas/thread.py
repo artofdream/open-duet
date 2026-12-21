@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.computer import ComputerSummary
+from app.schemas.screen_pick import ScreenPick
 
 
 class ThreadCreateRequest(BaseModel):
@@ -27,8 +28,7 @@ class ThreadCreateRequest(BaseModel):
 class ThreadUpdateRequest(BaseModel):
     """Rename, archive, pin, move to a folder, close, snooze and/or change the model or reasoning effort.
     Send at least one field. `model` takes an explicit null to follow the agent's model (on the same
-    engine), otherwise the engine default. The engine stays the one the
-    conversation started on. `effort` takes an explicit null to use the
+    engine), otherwise the engine default. Set provider to select an engine. `effort` takes an explicit null to use the
     model's default reasoning effort."""
 
     title: str | None = Field(default=None, max_length=200)
@@ -39,6 +39,8 @@ class ThreadUpdateRequest(BaseModel):
     snoozed_until: datetime | None = None
     model: str | None = Field(default=None, max_length=200)
     effort: str | None = Field(default=None, max_length=64)
+
+    provider: str | None = Field(default=None, min_length=1, max_length=64)
 
     @field_validator("title")
     @classmethod
@@ -52,6 +54,10 @@ class ThreadUpdateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _something_to_change(self):
+        if "provider" in self.model_fields_set:
+            if self.provider is None or self.model_fields_set - {"provider", "model", "effort"}:
+                raise ValueError("an engine selection accepts only provider, model and effort")
+            return self
         if (
             self.title is None
             and self.archived is None
@@ -161,6 +167,8 @@ class TurnCreateRequest(BaseModel):
     # Names of the agent's saved skills the person chose for this message
     # (docs/SKILLS.md), at most 3. Never applied unless named here.
     skills: list[str] = Field(default_factory=list, max_length=3)
+    # Where the person pointed on their own screen (Point and ask). Its `picture` must be one of `attachment_ids`.
+    screen_pick: ScreenPick | None = None
 
     @field_validator("prompt_text")
     @classmethod
@@ -225,6 +233,7 @@ class ApprovalResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
+    thread_id: int
     turn_id: int
     # The provider's own tool name, the exact input the call will run with, and
     # a one-line label.

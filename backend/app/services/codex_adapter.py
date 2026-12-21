@@ -52,7 +52,7 @@ from app.computers.policy import COMPUTER_TOOL_PREFIX, MOTION_READ_NAMES, MOTION
 from app.core import app_settings
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.services import cli_probe, composio_bridge, community_mcp_bridge, local_claude_runner, memory_bridge, checkback_bridge, pages_bridge, data_bridge
+from app.services import cli_probe, composio_bridge, community_mcp_bridge, local_claude_runner, memory_bridge, checkback_bridge, chrome_bridge, pages_bridge, data_bridge
 from app.services.local_approval_broker import MAX_REVIEWABLE_INPUT_CHARS
 from app.services.local_claude_stream import summarize_tool
 from app.services.provider_adapter import (
@@ -128,7 +128,7 @@ def codex_policy(mode: str | None, tools: bool, computer: bool = False) -> Codex
         # network and the whole hosted sandbox, which is the boundary there.
         return CodexPolicy("untrusted", "danger-full-access", "dangerFullAccess", "user")
     if mode == "approve_for_me":
-        # OpenMausBot's native reviewer mode: Codex reviews requests while its
+        # Native review mode: Codex reviews requests while its
         # workspace-write sandbox and on-request approval policy stay enabled.
         return CodexPolicy("on-request", "workspace-write", "workspaceWrite", "auto_review")
     return CodexPolicy("untrusted", "workspace-write", "workspaceWrite", "user")
@@ -467,7 +467,7 @@ class _CodexTurn:
                 max_bytes=self.max_text * RAW_STREAM_SIZE_FACTOR,
                 sandbox=True,
                 sandbox_writable=turn_sandbox.mailbox_mounts((
-                    self.ctx.team_launch, self.ctx.memory_launch, self.ctx.pages_launch, self.ctx.checkback_launch, self.ctx.composio_launch, self.ctx.community_launch,
+                    self.ctx.team_launch, self.ctx.memory_launch, self.ctx.pages_launch, self.ctx.checkback_launch, self.ctx.chrome_launch, self.ctx.composio_launch, self.ctx.community_launch,
                 )),
                 sandbox_readonly=[Path(image["path"]) for image in (self.ctx.images or [])],
             )
@@ -580,6 +580,13 @@ class _CodexTurn:
                 "enabled_tools": list(checkback_bridge.TOOLS), "default_tools_approval_mode": "approve",
             }
             instructions = f"{instructions}\n\n{checkback_bridge.TOOL_NOTE}" if instructions else checkback_bridge.TOOL_NOTE
+        chrome = self.ctx.chrome_launch
+        if chrome is not None:
+            common.setdefault("config", {}).setdefault("mcp_servers", {})[chrome_bridge.SERVER] = {
+                "command": chrome.command, "args": list(chrome.args), "env": dict(chrome.env),
+                "enabled_tools": list(chrome_bridge.TOOLS), "default_tools_approval_mode": "approve",
+            }
+            instructions = f"{instructions}\n\n{chrome_bridge.TOOL_NOTE}" if instructions else chrome_bridge.TOOL_NOTE
         data_launch = self.ctx.data_launch
         if data_launch is not None:
             common.setdefault("config", {}).setdefault("mcp_servers", {})[data_bridge.SERVER] = {

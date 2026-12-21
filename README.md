@@ -39,8 +39,8 @@ or model subscription.
 
 The desktop app runs from a source checkout. It needs Node.js 22 or newer,
 [uv](https://docs.astral.sh/uv/), and at least one engine available on the
-same computer. For a CLI engine, install it and sign in before opening Open
-Duet. You can also configure an API-based engine in **Settings → Engines**.
+same computer. For a CLI engine, install it and sign in before opening
+Suparagent. You can also configure an API-based engine in **Settings → Engines**.
 Docker is only needed for the optional isolated agent computers.
 
 ```bash

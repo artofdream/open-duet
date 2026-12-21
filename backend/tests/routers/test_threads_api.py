@@ -763,3 +763,29 @@ async def test_thread_pin_folder_close_snooze_and_bulk_delete(api, cli, sessions
     bulk_all = await api.post("/api/v1/threads/bulk-delete", json={"thread_ids": [t1["id"], t3["id"]], "scope": "all"})
     assert bulk_all.status_code == 200
     assert set(bulk_all.json()["deleted_ids"]) == {t1["id"], t3["id"]}
+
+async def test_change_engine_keeps_conversation_and_hands_over_history(api, rt, sessions):
+    from app.services.thread_runtime import _fallback_handoff
+
+    rt.adapters["another"] = ClaudeAdapter()
+    thread = await create(api, title="Ongoing conversation")
+    thread_id = thread["id"]
+    url = f"/api/v1/threads/{thread_id}"
+    async with sessions() as db:
+        turn = await store.start_turn(db, thread_id, "My reference is Maple.")
+    assert (await api.patch(url, json={"provider": "another"})).status_code == 409
+    async with sessions() as db:
+        await store.finish_turn(db, turn.id, turn.owner_token, status="succeeded", event_type="turn.completed")
+
+    response = await api.patch(url, json={"provider": "another"})
+    assert response.status_code == 200, response.text
+    updated = response.json()
+    assert (updated["id"], updated["title"], updated["provider"]) == (thread_id, "Ongoing conversation", "another")
+    detail = (await api.get(url)).json()
+    assert [t["id"] for t in detail["turns"]] == [turn.id]
+    async with sessions() as db:
+        assert "My reference is Maple." in _fallback_handoff(await store.list_all_events(db, thread_id))
+    assert (await api.patch(url, json={"provider": "another"})).status_code == 200
+    async with sessions() as db:
+        records = await store.list_all_events(db, thread_id)
+        assert sum(event.type == "thread.engine_changed" for event in records) == 1

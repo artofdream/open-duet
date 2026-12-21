@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
   "community": [
+    "plugins/community/bitpont.json",
+    "plugins/community/healthvietnam.json",
     "plugins/community/levea.json",
     "plugins/community/muapi.json",
     "plugins/community/pixeltable-docs.json",

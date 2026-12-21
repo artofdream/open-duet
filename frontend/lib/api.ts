@@ -1,5 +1,6 @@
 import { readCachedPreference, resolveEngineModel } from "./engine-selection.ts";
 import { WORKSPACE_OFFLINE_CODE, WORKSPACE_OFFLINE_MESSAGE, isWorkspaceOfflineBody } from "./workspace-offline.ts";
+import type { ScreenPickPayload } from "./point.ts";
 import type { SlackLinkCode, SlackStatus } from "./slack";
 import type { DiscordLinkCode, DiscordStatus } from "./discord";
 import type { SkillDoc, SkillPreview, SkillSave, SkillSummary, SkillLearnPreview, SkillLearnSource } from "./skills";
@@ -421,6 +422,8 @@ export type PermissionAsk = {
   created_at: string;
   answered_at: string | null;
 };
+
+export type AgentDraft = { name: string; title: string; instructions: string; source: "model" | "fallback" };
 
 export type ApprovalMode = "ask" | "accept_edits" | "approve_for_me" | "plan" | "full_access";
 
@@ -1510,10 +1513,15 @@ export const api = {
     request<Engine>(`/engines/${encodeURIComponent(engineId)}/refresh-models`, {
       method: "POST",
     }),
-  getEngineUsageLimits: (engineId: string, refresh = false) =>
-    request<EngineUsageReport | null>(
-      `/engines/${encodeURIComponent(engineId)}/usage-limits${refresh ? "?refresh=true" : ""}`,
-    ),
+  getEngineUsageLimits: (engineId: string, refresh = false, account?: string | null) => {
+    const params = new URLSearchParams();
+    if (refresh) params.set("refresh", "true");
+    if (engineId === "claude" && account) params.set("account", account);
+    const query = params.toString();
+    return request<EngineUsageReport | null>(
+      `/engines/${encodeURIComponent(engineId)}/usage-limits${query ? `?${query}` : ""}`,
+    );
+  },
   getEnginePreference: () => request<EnginePreference>("/engines/preference"),
   setEnginePreference: (preference: EnginePreference) => request<EnginePreference>("/engines/preference", { method: "PUT", body: JSON.stringify(preference) }),
   logoutClaudeEngine: () => request<void>("/engines/claude/logout", { method: "POST" }),
@@ -1545,6 +1553,10 @@ export const api = {
   saveComposioKey: (apiKey: string) => request<ComposioStatus>("/integrations/composio/key", { method: "PUT", body: JSON.stringify({ api_key: apiKey }) }),
   deleteComposioKey: () => request<void>("/integrations/composio/key", { method: "DELETE" }),
   listComposioAccounts: () => request<ComposioAccount[]>("/integrations/composio/accounts"),
+  // Which allowed account an agent uses for each app when a call names none.
+  getComposioDefaults: (agentId: number) => request<Record<string, string>>(`/integrations/composio/defaults/${agentId}`),
+  setComposioDefault: (agentId: number, app: string, accountId: string | null) =>
+    request<void>("/integrations/composio/defaults", { method: "PUT", body: JSON.stringify({ agent_id: agentId, app, account_id: accountId }) }),
   // A support worker's shadow-mode comparison (numbers and thread ids only). `refresh` asks the server to recompute; it may answer 429.
   getShadowReport: (agentId: number, options: { days?: number; refresh?: boolean } = {}) =>
     request<ShadowReportResponse>(`/agents/${agentId}/shadow-report?days=${options.days ?? 28}&refresh=${options.refresh ? "true" : "false"}`),
@@ -1833,6 +1845,10 @@ export const api = {
   createAgent: (input: AgentInput) =>
     request<Agent>("/agents", { method: "POST", body: JSON.stringify(input) }),
 
+  // A first draft (name, title, instructions) from one sentence. Nothing is created.
+  draftAgent: (description: string, provider?: string | null) =>
+    request<AgentDraft>("/agents/draft", { method: "POST", body: JSON.stringify({ description, ...(provider ? { provider } : {}) }) }),
+
   // Only the fields given change; `archived` archives or restores.
   updateAgent: (agentId: number, change: Partial<AgentInput> & { archived?: boolean }) =>
     request<Agent>(`/agents/${agentId}`, { method: "PATCH", body: JSON.stringify(change) }),
@@ -2117,13 +2133,16 @@ export const api = {
   // conversation's engine cannot read images.
   // `skills`: names of the agent's enabled skills the person picked for this message
   // (at most 3); 422 skill_unavailable when one is missing or off.
-  sendTurn: (threadId: number, promptText: string, attachmentIds: string[] = [], skills: string[] = []) =>
+  // `screenPick`: where the person pointed on their screen (Point and ask). Its `picture` must be one of
+  // `attachmentIds`, else 422 invalid_screen_pick.
+  sendTurn: (threadId: number, promptText: string, attachmentIds: string[] = [], skills: string[] = [], screenPick?: ScreenPickPayload) =>
     request<ThreadTurn>(`/threads/${threadId}/turns`, {
       method: "POST",
       body: JSON.stringify({
         prompt_text: promptText,
         ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
         ...(skills.length ? { skills } : {}),
+        ...(screenPick ? { screen_pick: screenPick } : {}),
       }),
     }),
 
@@ -2144,6 +2163,7 @@ export const api = {
   updateThread: (
     threadId: number,
     change: {
+      provider?: string;
       title?: string;
       archived?: boolean;
       pinned?: boolean;
@@ -2571,11 +2591,18 @@ export const api = {
     return requestForm<UploadedAttachment>(`/threads/${threadId}/attachments`, form, signal);
   },
   audioCapabilities: () => request<{ provider: string; provider_label: string; available: boolean; retention: string }>("/threads/audio/capabilities"),
-  dictateAudio: (file: Blob | File, filename = "recording.webm", signal?: AbortSignal) => {
+  dictateAudio: (file: Blob | File, filename = "recording.webm", signal?: AbortSignal, options: { wordTimestamps?: boolean; installedOnly?: boolean } = {}) => {
     const form = new FormData();
     form.append("file", file, filename);
-    return requestForm<{ text: string; duration_seconds: number; device: string }>("/threads/audio/dictate", form, signal);
+    if (options.wordTimestamps) form.append("word_timestamps", "true");
+    if (options.installedOnly) form.append("installed_only", "true");
+    return requestForm<{ text: string; duration_seconds: number; device: string; words?: Array<{ word: string; start: number; end: number }> | null }>("/threads/audio/dictate", form, signal);
   },
+  // The speech model Point and ask listens with. Nothing is downloaded until `installVoiceModel` is called, which the
+  // person must have agreed to.
+  voiceModel: () => request<VoiceModelStatus>("/threads/audio/voice-model"),
+  removeVoiceModel: () => request<VoiceModelStatus>("/threads/audio/voice-model", { method: "DELETE" }),
+  installVoiceModel: () => request<VoiceModelStatus>("/threads/audio/voice-model", { method: "POST", body: JSON.stringify({ consent: true }) }),
   importAudioUrl: (threadId: number, url: string, consentProvider: string, signal?: AbortSignal) => request<UploadedAttachment>(`/threads/${threadId}/attachments/audio-url`, { method: "POST", signal, body: JSON.stringify({ url, consent_provider: consentProvider }) }),
   // Object URLs for bytes behind the session (an <img> cannot send the CSRF or
   // launch headers some setups need). The caller revokes them.
@@ -2627,6 +2654,7 @@ export type SearchHit = {
 
 export type SearchResponse = { query: string; hits: SearchHit[] };
 
+export type VoiceModelStatus = { id: string; bytes: number; licence: string; installed: boolean; installing: { done: number; total: number } | null; error: string | null };
 export type UploadedAttachment = { id: string; name: string; mime: string; bytes: number; kind: "image" | "text" | "audio" };
 
 export type FileEntry = {

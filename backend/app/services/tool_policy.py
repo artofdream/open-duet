@@ -159,6 +159,13 @@ def automatic(tool, mode, run, arguments):
         # Saves, lists or cancels this conversation's own check-backs (checkback_bridge.py); never in a draft-only run.
         return (('allowed', 'checkback') if tool in ('mcp__checkback__check_back', 'mcp__checkback__list_check_backs', 'mcp__checkback__cancel_check_back')
                 else ('denied', 'unknown_checkback_tool'))
+    if tool.startswith('mcp__chrome__'):
+        # Reaches the person's own Chrome tabs via ChromeHub (chrome_bridge.py); real approvals run in the extension.
+        from app.services import chrome_bridge
+        if getattr(run.ctx, 'chrome_launch', None) is None:
+            return 'denied', 'chrome_not_offered'
+        short = tool.removeprefix('mcp__chrome__')
+        return ('allowed', 'chrome') if short in chrome_bridge.TOOLS else ('denied', 'unknown_chrome_tool')
     if tool.startswith('mcp__data__'):
         name = tool.removeprefix('mcp__data__')
         if name in ('data_describe', 'data_sql', 'data_show'):

@@ -217,3 +217,18 @@ test('getNotificationPreferences and updateNotificationPreferences call the righ
   assert.equal(body.desktop_enabled, false);
   assert.equal(body.sound_enabled, true);
 });
+
+test('a turn carries where the person pointed only when there is a pick, and a model install always says it was agreed to', async () => {
+  const bodies = [];
+  globalThis.fetch = async (url, init) => {
+    bodies.push({ path: new URL(String(url)).pathname, body: init.body ? JSON.parse(init.body) : null });
+    return new Response(JSON.stringify({ id: 1 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const pick = { kind: 'screen', what: 'spot', display: { width: 100, height: 50 }, point: { x: 1, y: 2 }, picture: 'a'.repeat(32) };
+  await api.sendTurn(7, 'what is this', ['a'.repeat(32)], [], pick);
+  await api.sendTurn(7, 'hello');
+  await api.installVoiceModel();
+  assert.deepEqual(bodies[0].body.screen_pick, pick);
+  assert.equal('screen_pick' in bodies[1].body, false);
+  assert.deepEqual(bodies[2].body, { consent: true });
+});

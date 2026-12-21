@@ -120,7 +120,7 @@ async def _provider_out(db: AsyncSession, row: AgentServiceProvider) -> AgentSer
 
 # ---------------------------------------------------------------- presets
 
-# The services' official hosted MCP endpoints, with browser sign-in. Endpoints come from the reviewed OpenMausBot
+# The services' official hosted MCP endpoints, with browser sign-in. Endpoints come from the reviewed provider list
 # guide (docs/custom-mcp-servers.md, pin 1a4e4da9) and are not yet confirmed against a live account here.
 _PRESETS = {
     "agentmail": AgentServicePresetOut(

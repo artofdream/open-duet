@@ -7,6 +7,7 @@ export interface UserProfile {
   email: string | null;
   user_id: string | null;
   is_admin: boolean;
+  signed_in?: boolean;
   updated_at?: string | null;
 }
 
@@ -56,8 +57,8 @@ export function writeCachedProfile(profile: Partial<UserProfile>): void {
 }
 
 export const profileApi = {
-  getProfile: async (): Promise<UserProfile> => {
-    const profile = await request<UserProfile>("/profile");
+  getProfile: async (signal?: AbortSignal): Promise<UserProfile> => {
+    const profile = await request<UserProfile>("/profile", { signal });
     writeCachedProfile(profile);
     return profile;
   },
@@ -75,8 +76,8 @@ export const profileApi = {
     return res;
   },
 
-  getAnnualStats: async (days: number = 365): Promise<ProfileStats> => {
-    return await request<ProfileStats>(`/usage/annual?days=${days}`);
+  getAnnualStats: async (days: number = 365, signal?: AbortSignal): Promise<ProfileStats> => {
+    return await request<ProfileStats>(`/usage/annual?days=${days}`, { signal });
   },
 };
 

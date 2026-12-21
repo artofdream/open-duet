@@ -175,6 +175,7 @@ class VersionInfo:
     install_kind: str
     update_command: str
     release_notes_url: str
+    capabilities: dict[str, str] | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -272,6 +273,7 @@ async def get_version_info(
         install_kind=install_kind,
         update_command=update_command,
         release_notes_url=notes_url,
+        capabilities={"chrome": "chrome-v1", "mcp": "mcp-v1"},
     )
 
     _cache = {"timestamp": now, "data": info}

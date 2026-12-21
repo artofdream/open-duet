@@ -15,7 +15,7 @@ from app.auth.middleware import principal_of
 from app.db.session import get_db
 from app import composio_catalog
 from app.schemas.composio import (
-    ComposioAccount, ComposioApp, ComposioCatalogPage, ComposioConnectRequest, ComposioLink, ComposioStatus,
+    ComposioAccount, ComposioApp, ComposioCatalogPage, ComposioConnectRequest, ComposioDefault, ComposioLink, ComposioStatus,
 )
 from app.services import composio_service as service
 from app.services.composio_client import LINK_LIFETIME_SECONDS, ComposioClient
@@ -113,7 +113,31 @@ async def list_accounts(response: Response, db: AsyncSession = Depends(get_db), 
         found = await service.accounts(db, LOCAL_OWNER_ID, make_client)
     except service.UserError as error:
         raise _fail(error) from None
-    return [ComposioAccount(**vars(account)) for account in found]
+    labels = await service.ensure_labels(db, LOCAL_OWNER_ID, make_client, found)
+    return [ComposioAccount(**vars(account), label=labels.get(account.id)) for account in found]
+
+
+@router.get("/defaults/{agent_id}")
+async def agent_defaults(agent_id: int, response: Response, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    """The account this agent uses for each app when a call names none."""
+    response.headers["Cache-Control"] = "no-store"
+    return service.defaults_for_agent(await service.load(db, LOCAL_OWNER_ID), agent_id)
+
+
+@router.put("/defaults", status_code=204)
+async def set_agent_default(payload: ComposioDefault, db: AsyncSession = Depends(get_db)):
+    """Choose which allowed account an agent uses by default. Only an account the agent is already allowed can be chosen."""
+    from app.db.models import Agent
+    from app.services.composio_bridge import accounts_for
+    agent = await db.get(Agent, payload.agent_id)
+    if agent is None or agent.archived_at is not None or agent.owner_id != LOCAL_OWNER_ID:
+        raise HTTPException(status_code=404, detail={"error_code": "agent_not_found", "message": "That agent is not here."})
+    if payload.account_id is not None and payload.account_id not in accounts_for(agent.connector_account_scopes).get(payload.app, []):
+        raise HTTPException(status_code=409, detail={"error_code": "account_not_allowed", "message": "Allow the agent to use that account first."})
+    try:
+        await service.set_default(db, LOCAL_OWNER_ID, payload.agent_id, payload.app, payload.account_id)
+    except service.UserError as error:
+        raise _fail(error) from None
 
 
 @router.post("/connect", response_model=ComposioLink, status_code=201)

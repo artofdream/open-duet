@@ -10,7 +10,7 @@
 // Everything that can be tested without Electron is in src/. This file only
 // connects those pieces to Electron.
 
-const { app, BrowserWindow, WebContentsView, Menu, Tray, desktopCapturer, dialog, nativeImage, safeStorage, session, ipcMain, shell, systemPreferences, clipboard, Notification, net, screen, powerSaveBlocker, powerMonitor } = require("electron");
+const { app, BrowserWindow, WebContentsView, Menu, Tray, desktopCapturer, dialog, nativeImage, safeStorage, session, ipcMain, shell, systemPreferences, clipboard, Notification, net, screen, powerSaveBlocker, powerMonitor, globalShortcut } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -19,6 +19,7 @@ const { choosePasswordStore } = require("./src/password-store");
 const { createKeyStore, KeyStoreError } = require("./src/keystore");
 const { startBackend, backendEnvironment, newToken } = require("./src/backend");
 const { attachTokenTo, lockDown, sameOrigin } = require("./src/origin");
+const { registerPointAndAsk } = require("./src/point-and-ask");
 const { registerExternalLinks } = require("./src/external-links");
 const { SCHEME: DEEP_LINK_SCHEME, deepLinkFromArgv, createDeepLinkHandler } = require("./src/deep-link");
 const { registerPathPicker } = require("./src/path-picker");
@@ -89,6 +90,7 @@ let environmentStore = null;
 let remoteManager = null;
 let nativeControl = null;
 let alwaysOnService = null;
+let pointAndAsk = null;
 let updater = null;
 let tray = null;
 let launchToken = null; // given to every window onto the backend, never to a page
@@ -330,6 +332,7 @@ async function main() {
   registerAlwaysOnIpc({ ipcMain, service: alwaysOnService, getWindow: () => window, getOrigin: () => backendOrigin });
   const nativeConnection = await nativeControl.listen();
   registerDesktopPermissions({ ipcMain, systemPreferences, requestScreenAccess: () => desktopCapturer.getSources({ types: ["screen"], thumbnailSize: { width: 1, height: 1 } }), openExternal: url => shell.openExternal(url), getWindow: () => window, getOrigin: () => backendOrigin });
+  pointAndAsk = registerPointAndAsk({ ipcMain, desktopCapturer, systemPreferences, screen, globalShortcut, getWindow: () => window, getOrigin: () => backendOrigin });
   registerPathPicker({ ipcMain, dialog, getWindow: () => window, getOrigin: () => backendOrigin });
   registerOpenExternal({ ipcMain, openExternal: (url) => shell.openExternal(url), getWindow: () => window, getOrigin: () => backendOrigin });
   registerAppInstall({ ipcMain, installer: createAppInstaller(userData), getWindow: () => window, getOrigin: () => backendOrigin });
@@ -694,6 +697,7 @@ app.on("window-all-closed", () => {
 // backend, then go.
 app.on("before-quit", (event) => {
   quitting = true;
+  pointAndAsk?.dispose();
   if (!backend || backendStopped) return;
   event.preventDefault();
   leave();

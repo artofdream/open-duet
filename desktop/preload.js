@@ -34,6 +34,16 @@ contextBridge.exposeInMainWorld("suparagent", {
   openComposioLink: (url) => ipcRenderer.invoke("suparagent:open-composio-link", url),
   nativeControl: (request) => ipcRenderer.invoke("suparagent:native-control", request),
   alwaysOn: (payload) => ipcRenderer.invoke("suparagent:always-on", payload),
+  point: {
+    capture: () => ipcRenderer.invoke("suparagent:point-capture"),
+    setShortcut: (on) => ipcRenderer.invoke("suparagent:point-shortcut", on === true),
+    onRequested: (listener) => {
+      if (typeof listener !== "function") throw new TypeError("A point listener is required.");
+      const handler = () => listener();
+      ipcRenderer.on("suparagent:point-requested", handler);
+      return () => ipcRenderer.removeListener("suparagent:point-requested", handler);
+    },
+  },
   screenFrame: () => ipcRenderer.invoke("suparagent:screen-frame"),
   hostedWorkspace: (action) => ipcRenderer.invoke("suparagent:hosted-workspace", action),
   environments: (payload) => ipcRenderer.invoke("suparagent:environments", payload),

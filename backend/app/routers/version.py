@@ -20,6 +20,7 @@ class VersionResponse(BaseModel):
     install_kind: str
     update_command: str
     release_notes_url: str
+    capabilities: dict[str, str] = {}
 
 
 @router.get("", response_model=VersionResponse)

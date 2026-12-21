@@ -210,7 +210,7 @@ async def test_connect_list_and_disconnect(admin, composio):
     assert listed.json()[0]["status"] == "ACTIVE"
     # The raw OAuth token is in Composio's answer and must never reach the browser.
     assert TOKEN not in listed.text and "access_token" not in listed.text and "scope" not in listed.text
-    assert set(listed.json()[0]) == {"id", "toolkit", "alias", "status", "created_at", "updated_at"}
+    assert set(listed.json()[0]) == {"id", "toolkit", "alias", "status", "created_at", "updated_at", "label"}
 
     assert (await admin.delete(f"{PATH}/accounts/ca_1")).status_code == 204
     assert composio.deleted == ["ca_1"]

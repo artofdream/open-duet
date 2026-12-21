@@ -77,9 +77,10 @@ async def record(db, owner_id: str, arguments: dict, account_id: str, rule, cont
     existing.rank = arguments["rank"]
     existing.category = arguments["category"]
     existing.owner_only = bool(arguments.get("owner_only", False))
-    ref = arguments.get("draft_ref")
-    existing.draft_ref = ref
-    existing.draft_text = draft
-    existing.draft_digest = digest(draft) if draft is not None else None
+    # A re-mark in the same turn that gives no draft keeps the draft recorded earlier; a new draft replaces it.
+    if draft is not None or "draft_ref" in arguments:
+        existing.draft_ref = arguments.get("draft_ref")
+        existing.draft_text = draft
+        existing.draft_digest = digest(draft) if draft is not None else None
     await db.commit()
     return {"recorded": True, "thread_id": thread_id, "rank": arguments["rank"]}

@@ -72,13 +72,37 @@ async def test_connected_but_not_allowed_then_ready(world, fake, sessions):
     assert seen["answer"]["state"] == "ready"
 
 
+async def test_another_account_asks_for_a_new_sign_in_even_when_one_is_connected(world, fake, sessions):
+    runtime, engine, agent = world
+    fake.accounts.append(active("gmail", "ca_g"))
+    async with sessions() as db:
+        await agent_store.update_agent(db, agent.id, connector_scopes={"gmail": "read"}, connector_account_scopes={"gmail": ["ca_g"]})
+    assert (await connect(world, {"app": "gmail"}))["answer"]["state"] == "ready"
+    seen = await connect(world, {"app": "gmail", "another_account": True})
+    assert seen["answer"]["state"] == "needs_connection"
+    assert (await cards(sessions))[-1]["another_account"] is True
+
+
+async def test_a_signed_in_account_the_agent_may_not_use_asks_for_allow_again(world, fake, sessions):
+    runtime, engine, agent = world
+    fake.accounts.append(active("gmail", "ca_g"))
+    fake.accounts.append(active("gmail", "ca_second"))
+    async with sessions() as db:
+        await agent_store.update_agent(db, agent.id, connector_scopes={"gmail": "read"}, connector_account_scopes={"gmail": ["ca_g"]})
+    seen = await connect(world, {"app": "gmail"})
+    assert seen["answer"]["state"] == "needs_access"
+    async with sessions() as db:
+        await agent_store.update_agent(db, agent.id, connector_account_scopes={"gmail": ["ca_g", "ca_second"]})
+    assert (await connect(world, {"app": "gmail"}))["answer"]["state"] == "ready"
+
+
 async def test_a_failed_account_is_not_connected(world, fake, sessions):
     runtime, engine, agent = world
     fake.accounts.append({**active("gmail", "ca_g"), "status": "FAILED"})
     assert (await connect(world, {"app": "gmail"}))["answer"]["state"] == "needs_connection"
 
 
-@pytest.mark.parametrize("args", [{"app": "../etc"}, {"app": 5}, {"app": "gmail", "token": "x"}, {"app": "gmail", "reason": "x" * 201}])
+@pytest.mark.parametrize("args", [{"app": "../etc"}, {"app": 5}, {"app": "gmail", "token": "x"}, {"app": "gmail", "reason": "x" * 201}, {"app": "gmail", "another_account": "yes"}])
 async def test_bad_arguments_are_refused_and_record_nothing(world, fake, sessions, args):
     seen = await connect(world, args)
     assert seen["answer"]["code"] in {"invalid_input", "unsupported_app"} and await cards(sessions) == []
@@ -111,3 +135,26 @@ def test_policy_allows_the_request_even_with_no_apps_and_nothing_else():
     prefix = composio_policy.PREFIX
     assert composio_policy.automatic(prefix + composio_tools.CONNECT, "ask", {}) == ("allowed", "composio_connect_request")
     assert composio_policy.automatic(prefix + "github_get_authenticated_user", "ask", {}) == ("denied", "no_connected_apps")
+
+
+def test_the_setting_tool_is_listed_only_for_a_person_chat_with_gmail_and_is_allowed_without_a_card():
+    names = lambda levels, connect: [t["name"] for t in composio_tools.mcp_tools(levels, connect=connect)]
+    assert composio_tools.SETTING in names({"gmail": "read"}, True)
+    assert composio_tools.SETTING not in names({"gmail": "read"}, False)
+    assert composio_tools.SETTING not in names({"github": "read"}, True) and composio_tools.SETTING not in names({}, True)
+    assert composio_policy.automatic(composio_policy.PREFIX + composio_tools.SETTING, "ask", {}) == ("allowed", "composio_setting_request")
+
+
+async def test_the_setting_request_records_a_card_only_for_gmail_agents_and_changes_nothing(world, fake, sessions):
+    from app.services import setting_request
+    runtime, engine, agent = world
+    seen = {}
+    async def handler(ctx, sink, gate):
+        seen["none"] = await ask(ctx, gate, composio_tools.SETTING, {"setting": "history_learning"})
+        seen["bad"] = await ask(ctx, gate, composio_tools.SETTING, {"setting": "approval_mode"})
+        return TurnOutcome("succeeded", result="ok")
+    await one_turn(world, handler)
+    assert seen["none"]["state"] == "needs_access" and seen["bad"]["code"] == "unsupported_setting"
+    async with sessions() as db:
+        events = (await db.execute(select(Event).where(Event.type == setting_request.EVENT))).scalars().all()
+    assert events == []  # no Gmail access: no card

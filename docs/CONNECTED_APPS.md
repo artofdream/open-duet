@@ -23,7 +23,7 @@ cannot use connected apps yet.
 ## Set it up
 
 1. **Get a key.** Create a Composio account and a project, then copy the
-   project key (it starts with `ak_`).
+   project key (it starts with `ak_` or `ck_`).
 2. **Save it.** Apps → paste the key → Save. Without a key the Apps page shows
    only a short starter list of common apps; with one it lists everything Composio
    offers, with search, categories and "Show more apps". The key is

@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUp, Check, FileText, Image as ImageIcon, Loader2, Mic, Music, Plus, Reply, Sparkles, Square, Video as VideoIcon, X } from "lucide-react";
+import { ArrowUp, Check, Crosshair, FileText, Image as ImageIcon, Loader2, Mic, Music, Plus, Reply, Sparkles, Square, Video as VideoIcon, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, useDeferredValue } from "react";
 import { cn } from "@/lib/cn";
 import { api, type Engine } from "@/lib/api";
@@ -60,6 +60,8 @@ export function Composer({
   onStop,
   files = [],
   onAddFiles,
+  onPoint,
+  pointBusy = false,
   onRemoveFile,
   attachNotice = null,
   focusRequested = false,
@@ -71,6 +73,7 @@ export function Composer({
   draftKey = null,
   engines,
   selectedProvider,
+  claudeAccount,
   selectedModel,
   selectedEffort,
   isNewThread = false,
@@ -104,6 +107,9 @@ export function Composer({
   // the composer offers no attachments.
   files?: File[];
   onAddFiles?: (files: File[]) => void;
+  // Point and ask: the button shows only when onPoint is given; pointBusy while the browser's screen picker is open.
+  onPoint?: () => void;
+  pointBusy?: boolean;
   onRemoveFile?: (index: number) => void;
   // Why an attachment was refused or cannot be sent, if anything.
   attachNotice?: string | null;
@@ -122,6 +128,7 @@ export function Composer({
   draftKey?: string | null;
   engines?: Engine[] | null;
   selectedProvider?: string;
+  claudeAccount?: string | null;
   selectedModel?: string | null;
   selectedEffort?: string | null;
   isNewThread?: boolean;
@@ -583,6 +590,19 @@ export function Composer({
           {/* Action Toolbar */}
           <div className="flex items-center justify-between gap-2 px-1 pt-1">
             <div className="flex items-center gap-1">
+              {onPoint && (
+                <Tooltip content={t("composer.point")}>
+                  <button
+                    type="button"
+                    onClick={onPoint}
+                    disabled={sending || running || pointBusy}
+                    aria-label={t("composer.point")}
+                    className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition-all duration-(--dur-base) hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 touch:size-10"
+                  >
+                    <Crosshair size={18} aria-hidden="true" />
+                  </button>
+                </Tooltip>
+              )}
               {onAddFiles && (
                 <div className="relative">
                   <input
@@ -664,6 +684,7 @@ export function Composer({
                   key={draftKey ?? "global"}
                   engines={engines}
                   selectedProvider={selectedProvider}
+                  claudeAccount={claudeAccount}
                   selectedModel={selectedModel ?? null}
                   selectedEffort={selectedEffort}
                   isNewThread={isNewThread}
