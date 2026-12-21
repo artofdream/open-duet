@@ -179,6 +179,5 @@ def remove(model_id: str = DEFAULT_ID) -> None:
     with _LOCK:
         if _STATE.get(model_id, {}).get("running"):
             raise VoiceModelError("The model is being installed; try again when it has finished.")
-    shutil.rmtree(folder(model_id), ignore_errors=True)
-    with _LOCK:
+        shutil.rmtree(folder(model_id), ignore_errors=True)
         _STATE.pop(model_id, None)

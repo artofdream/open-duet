@@ -38,6 +38,20 @@ from app.team.service import TeamError, team_for
 WAIT_RECHECK_SECONDS = 5.0
 
 
+@contextlib.contextmanager
+def _reserve_turn(runtime, principal):
+    cap_key = f"session:{principal.session_id}" if principal and principal.session_id else f"owner:{runtime.owner_id}"
+    day = datetime.now(UTC).strftime("%Y-%m-%d")
+    cap_hit = tracker.try_consume_turn(cap_key, today=day)
+    if cap_hit is not None:
+        raise McpToolError(f"Daily MCP turn cap reached ({cap_hit} turns per UTC day). Try again tomorrow.")
+    try:
+        yield
+    except BaseException:
+        tracker.release_turn(cap_key, today=day)
+        raise
+
+
 def _validate_int(value, *, minimum: int | None = None, maximum: int | None = None, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise McpToolError(f"Field '{field}' must be an integer.")
@@ -265,30 +279,27 @@ async def handle_edit_user_message(runtime, principal, args):
         target = await thread_store.get_turn(db, turn_id)
         if target is None or target.thread_id != thread_id or not target.prompt_text.strip():
             raise McpToolError("The selected user turn was not found in this conversation.")
-    cap_key = f"session:{principal.session_id}" if principal and principal.session_id else f"owner:{runtime.owner_id}"
-    cap_hit = tracker.try_consume_turn(cap_key)
-    if cap_hit is not None:
-        raise McpToolError(f"Daily MCP turn cap reached ({cap_hit} turns per UTC day). Try again tomorrow.")
     from app.services import thread_branch
 
-    try:
-        branch = await thread_branch.branch_thread(runtime, thread_id, turn_id)
-    except thread_branch.BranchError as exc:
-        raise McpToolError(str(exc)) from None
-    except thread_store.ThreadNotFound:
-        raise McpToolError("Thread not found.") from None
-    try:
-        turn = await runtime.send_turn(
-            branch.id, text, configuration_allowed=False, setup_allowed=False,
-            person_id=principal.person_id if principal else None,
-            person_label=principal.label if principal and principal.person_id is not None else None,
-            person_is_owner=(principal is None or principal.person_id is None or principal.role == "owner"),
-        )
-    except (ProviderUnavailable, UnknownProvider, SessionBroken, thread_store.ThreadBusy) as exc:
-        async with runtime.session() as db:
-            await thread_store.delete_thread(db, branch.id)
-        runtime.hub.close(branch.id)
-        raise McpToolError(str(exc)) from None
+    with _reserve_turn(runtime, principal):
+        try:
+            branch = await thread_branch.branch_thread(runtime, thread_id, turn_id)
+        except thread_branch.BranchError as exc:
+            raise McpToolError(str(exc)) from None
+        except thread_store.ThreadNotFound:
+            raise McpToolError("Thread not found.") from None
+        try:
+            turn = await runtime.send_turn(
+                branch.id, text, configuration_allowed=False, setup_allowed=False,
+                person_id=principal.person_id if principal else None,
+                person_label=principal.label if principal and principal.person_id is not None else None,
+                person_is_owner=(principal is None or principal.person_id is None or principal.role == "owner"),
+            )
+        except (ProviderUnavailable, UnknownProvider, SessionBroken, thread_store.ThreadBusy) as exc:
+            async with runtime.session() as db:
+                await thread_store.delete_thread(db, branch.id)
+            runtime.hub.close(branch.id)
+            raise McpToolError(str(exc)) from None
     return {"thread_id": branch.id, "branched_from_thread_id": thread_id, "turn_id": turn.id}
 
 
@@ -402,12 +413,12 @@ async def handle_post_room_message(runtime, principal, args):
             await runtime.rooms.get(db, args["room_id"])
     except TeamError as exc:
         raise McpToolError(str(exc)) from None
-    cap_key = f"session:{principal.session_id}" if principal and principal.session_id else f"owner:{runtime.owner_id}"
-    cap_hit = tracker.try_consume_turn(cap_key)
-    if cap_hit is not None:
-        raise McpToolError(f"Daily MCP turn cap reached ({cap_hit} turns per UTC day). Try again tomorrow.")
+    with _reserve_turn(runtime, principal):
+        try:
+            seq = await runtime.rooms.post(args["room_id"], args["message"], author={"kind": "person", "label": "External MCP client"}, source={"origin": "outside"})
+        except TeamError as exc:
+            raise McpToolError(str(exc)) from None
     try:
-        seq = await runtime.rooms.post(args["room_id"], args["message"], author={"kind": "person", "label": "External MCP client"}, source={"origin": "outside"})
         await runtime.rooms.tick()
     except TeamError as exc:
         raise McpToolError(str(exc)) from None
@@ -494,10 +505,13 @@ async def handle_list_threads(runtime, principal, args: dict) -> dict:
     include_archived = bool(args.get("include_archived", False))
     async with runtime.session() as db:
         rows = await thread_store.list_threads(
-            db, runtime.owner_id, include_archived=include_archived, limit=limit * 2 if agent_id else limit + 1, kind="chat"
+            db,
+            runtime.owner_id,
+            include_archived=include_archived,
+            limit=limit + 1,
+            kind="chat",
+            agent_id=agent_id,
         )
-        if agent_id is not None:
-            rows = [r for r in rows if r.agent_id == agent_id]
         has_more = len(rows) > limit
         rows = rows[:limit]
         status_map = await thread_store.thread_live_status_map(db, runtime.owner_id, [r.id for r in rows])
@@ -613,34 +627,29 @@ async def handle_send_message(runtime, principal, args: dict) -> dict:
     if not message.strip():
         raise McpToolError("Message text cannot be blank.")
     async with runtime.session() as db:
-        await _owned_thread(db, runtime.owner_id, thread_id)
+        thread = await _owned_thread(db, runtime.owner_id, thread_id)
         turns = await thread_store.list_turns(db, thread_id)
-        all_events = await thread_store.list_events(db, thread_id, after=0, limit=1000)
-        cursor = all_events[-1].seq if all_events else 0
+        cursor = thread.last_seq
         if any(t.status == "running" for t in turns):
             raise McpToolError("A turn is already running in this thread.")
 
-    cap_key = f"session:{principal.session_id}" if principal and principal.session_id else f"owner:{runtime.owner_id}"
-    cap_hit = tracker.try_consume_turn(cap_key)
-    if cap_hit is not None:
-        raise McpToolError(f"Daily MCP turn cap reached ({cap_hit} turns per UTC day). Try again tomorrow.")
-
-    try:
-        turn = await runtime.send_turn(
-            thread_id,
-            message,
-            configuration_allowed=False,
-            setup_allowed=False,
-            person_id=principal.person_id if principal else None,
-            person_label=principal.label if principal and principal.person_id is not None else None,
-            person_is_owner=(principal is None or principal.person_id is None or principal.role == "owner"),
-        )
-    except thread_store.ThreadNotFound:
-        raise McpToolError("Thread not found.") from None
-    except thread_store.ThreadBusy:
-        raise McpToolError("A turn is already running in this thread.") from None
-    except (ProviderUnavailable, UnknownProvider, SessionBroken) as exc:
-        raise McpToolError(str(exc)) from None
+    with _reserve_turn(runtime, principal):
+        try:
+            turn = await runtime.send_turn(
+                thread_id,
+                message,
+                configuration_allowed=False,
+                setup_allowed=False,
+                person_id=principal.person_id if principal else None,
+                person_label=principal.label if principal and principal.person_id is not None else None,
+                person_is_owner=(principal is None or principal.person_id is None or principal.role == "owner"),
+            )
+        except thread_store.ThreadNotFound:
+            raise McpToolError("Thread not found.") from None
+        except thread_store.ThreadBusy:
+            raise McpToolError("A turn is already running in this thread.") from None
+        except (ProviderUnavailable, UnknownProvider, SessionBroken) as exc:
+            raise McpToolError(str(exc)) from None
 
     base = {"thread_id": thread_id, "turn_id": turn.id}
     if wait_seconds > 0:

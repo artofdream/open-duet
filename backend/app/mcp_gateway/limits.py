@@ -154,5 +154,15 @@ class TokenBudgetTracker:
         self._daily_turns[key] = count + 1
         return None
 
+    def release_turn(self, owner_or_token_key: str, *, today: str | None = None) -> None:
+        """Return a previously reserved daily turn when the write did not start."""
+        day = today or datetime.now(UTC).strftime("%Y-%m-%d")
+        key = (owner_or_token_key, day)
+        count = self._daily_turns.get(key, 0)
+        if count > 1:
+            self._daily_turns[key] = count - 1
+        else:
+            self._daily_turns.pop(key, None)
+
 
 tracker = TokenBudgetTracker()

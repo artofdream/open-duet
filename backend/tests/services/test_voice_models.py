@@ -104,6 +104,49 @@ def test_remove_deletes_only_the_model_folder(fake, tmp_path):
     assert not vm.installed("whisper-tiny") and other.exists()
 
 
+def test_remove_serializes_with_start_install(fake, monkeypatch):
+    import shutil
+    import threading
+
+    contents, fetch_for = fake
+    vm.start_install(fetch=fetch_for(contents), wait=True)
+
+    entered_rmtree = threading.Event()
+    release_rmtree = threading.Event()
+    install_started = threading.Event()
+    real_rmtree = shutil.rmtree
+
+    def slow_rmtree(path, *args, **kwargs):
+        if path == vm.folder("whisper-tiny"):
+            entered_rmtree.set()
+            release_rmtree.wait(timeout=5)
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(vm.shutil, "rmtree", slow_rmtree)
+
+    def fetch_tracking(_model, name):
+        install_started.set()
+        yield from fetch_for(contents)(_model, name)
+
+    remover = threading.Thread(target=vm.remove)
+    remover.start()
+    assert entered_rmtree.wait(timeout=5)
+
+    installed_ok: list[bool] = []
+    installer = threading.Thread(
+        target=lambda: installed_ok.append(vm.start_install(fetch=fetch_tracking, wait=True))
+    )
+    installer.start()
+    # start_install must wait for remove to finish instead of racing with rmtree.
+    assert not install_started.wait(timeout=0.1)
+
+    release_rmtree.set()
+    remover.join(timeout=5)
+    installer.join(timeout=5)
+    assert installed_ok == [True]
+    assert vm.installed("whisper-tiny")
+
+
 def test_the_pinned_table_is_complete():
     # Every real file has a size and a 64-hex SHA-256, and the revision is a full commit id.
     for model in vm.MODELS.values():

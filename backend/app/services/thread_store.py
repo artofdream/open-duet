@@ -94,7 +94,13 @@ async def get_thread(db: AsyncSession, thread_id: int) -> Thread | None:
 
 
 async def list_threads(
-    db: AsyncSession, owner_id: str, *, include_archived: bool = False, limit: int = 100, kind: str = "chat"
+    db: AsyncSession,
+    owner_id: str,
+    *,
+    include_archived: bool = False,
+    limit: int = 100,
+    kind: str = "chat",
+    agent_id: int | None = None,
 ) -> list[Thread]:
     query = select(Thread).where(Thread.owner_id == owner_id)
     if kind == "chat":
@@ -104,6 +110,8 @@ async def list_threads(
         query = query.where(Thread.kind == kind)
     if not include_archived:
         query = query.where(Thread.archived_at.is_(None))
+    if agent_id is not None:
+        query = query.where(Thread.agent_id == agent_id)
     query = query.order_by(Thread.updated_at.desc(), Thread.id.desc()).limit(limit)
     return list((await db.execute(query)).scalars())
 

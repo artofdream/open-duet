@@ -210,3 +210,105 @@ async def test_rate_limit_and_daily_turn_cap(sessions, owner, monkeypatch):
     await _mcp(rt, p_write, "tools/call", {"name": "stop_thread", "arguments": {"thread_id": t.id}})
     _, send2 = await _mcp(rt, p_write, "tools/call", {"name": "send_message", "arguments": {"thread_id": t.id, "message": "Two"}})
     assert send2["result"]["isError"] is True and "Daily MCP turn cap" in send2["result"]["content"][0]["text"]
+
+
+async def test_list_threads_filters_by_agent_before_limit(sessions, owner):
+    rt = _fake_rt(sessions, owner)
+    async with sessions() as db:
+        agent_a = await agent_store.create_agent(db, owner_id=owner, name="Alpha", instructions="A", provider="claude")
+        agent_b = await agent_store.create_agent(db, owner_id=owner, name="Beta", instructions="B", provider="claude")
+        for i in range(3):
+            await thread_store.create_thread(db, owner_id=owner, provider="claude", agent_id=agent_a.id, title=f"A-{i}")
+        for i in range(5):
+            await thread_store.create_thread(db, owner_id=owner, provider="claude", agent_id=agent_b.id, title=f"B-{i}")
+
+    p_read = Principal(kind="device", scopes=("mcp",), session_id=None)
+    _, res = await _mcp(rt, p_read, "tools/call", {"name": "list_threads", "arguments": {"agent_id": agent_a.id, "limit": 2}})
+    sc = res["result"]["structuredContent"]
+    assert len(sc["threads"]) == 2
+    assert all(item["agent_id"] == agent_a.id for item in sc["threads"])
+    assert sc["has_more"] is True
+
+
+async def test_send_message_wait_cursor_uses_latest_seq_past_1000_events(sessions, owner):
+    from app.db.models.event import Event
+
+    hub = ThreadHub()
+
+    async def send_turn_and_finish(thread_id, prompt_text, **kwargs):
+        async with sessions() as db:
+            turn = await thread_store.start_turn(db, thread_id, prompt_text)
+            await thread_store.append_event(db, thread_id, "assistant.message", {"text": "Fresh reply"}, turn_id=turn.id)
+            await thread_store.finish_turn(db, turn.id, turn.owner_token, status="succeeded", result="Fresh reply")
+        hub.notify(thread_id)
+        return turn
+
+    rt = _fake_rt(sessions, owner, hub=hub)
+    rt.send_turn = send_turn_and_finish
+
+    async with sessions() as db:
+        t = await thread_store.create_thread(db, owner_id=owner, provider="claude", title="Long")
+        db.add_all(
+            [Event(thread_id=t.id, seq=seq, type="assistant.message", data={"text": f"old-{seq}"}) for seq in range(1, 1006)]
+        )
+        t.last_seq = 1005
+        await db.commit()
+
+    p_write = Principal(kind="device", scopes=("mcp", "mcp_write"), session_id=None)
+    _, res = await _mcp(
+        rt,
+        p_write,
+        "tools/call",
+        {"name": "send_message", "arguments": {"thread_id": t.id, "message": "New turn", "wait_seconds": 1}},
+    )
+    sc = res["result"]["structuredContent"]
+    assert sc["status"] == "settled"
+    assert all(ev["seq"] > 1005 for ev in sc["events"])
+    assert any(ev["type"] == "assistant.message" and ev["data"].get("text") == "Fresh reply" for ev in sc["events"])
+
+
+async def test_failed_mcp_writes_do_not_consume_daily_turn_cap(sessions, owner, monkeypatch):
+    from app.services import thread_branch
+    from app.services.thread_runtime import ProviderUnavailable
+    from app.team.service import TeamError
+
+    monkeypatch.setattr(settings, "MCP_SERVER_DAILY_TURN_CAP", 1)
+    rt = _fake_rt(sessions, owner)
+    async with sessions() as db:
+        t = await thread_store.create_thread(db, owner_id=owner, provider="claude", title="Retry")
+        first_turn = await thread_store.start_turn(db, t.id, "Initial")
+        await thread_store.finish_turn(db, first_turn.id, first_turn.owner_token, status="succeeded", result="ok")
+
+    async def failing_send_turn(*args, **kwargs):
+        raise ProviderUnavailable("provider down")
+
+    async def failing_branch(*args, **kwargs):
+        raise thread_branch.BranchError(409, "branch_failed", "branch failed")
+
+    async def ok_room_get(db, room_id):
+        return NS(id=room_id, thread_id=t.id)
+
+    async def failing_room_post(*args, **kwargs):
+        raise TeamError("room_post_failed", "room post failed")
+
+    real_send_turn = rt.send_turn
+    rt.send_turn = failing_send_turn
+    rt.rooms = NS(get=ok_room_get, post=failing_room_post, tick=lambda: asyncio.sleep(0))
+    monkeypatch.setattr(thread_branch, "branch_thread", failing_branch)
+
+    p_write = Principal(kind="device", scopes=("mcp", "mcp_write", "mcp_manage"), session_id=None)
+
+    _, err1 = await _mcp(rt, p_write, "tools/call", {"name": "send_message", "arguments": {"thread_id": t.id, "message": "Try 1"}})
+    assert err1["result"]["isError"] is True and "provider down" in err1["result"]["content"][0]["text"]
+
+    _, err2 = await _mcp(
+        rt, p_write, "tools/call", {"name": "edit_user_message", "arguments": {"thread_id": t.id, "turn_id": first_turn.id, "text": "Edited"}}
+    )
+    assert err2["result"]["isError"] is True and "branch failed" in err2["result"]["content"][0]["text"]
+
+    _, err3 = await _mcp(rt, p_write, "tools/call", {"name": "post_room_message", "arguments": {"room_id": 1, "message": "Hello"}})
+    assert err3["result"]["isError"] is True and "room post failed" in err3["result"]["content"][0]["text"]
+
+    rt.send_turn = real_send_turn
+    _, ok = await _mcp(rt, p_write, "tools/call", {"name": "send_message", "arguments": {"thread_id": t.id, "message": "Succeeded"}})
+    assert ok["result"]["isError"] is False
