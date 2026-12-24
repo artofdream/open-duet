@@ -23,10 +23,12 @@ from app.computers import local_browser_egress
 from app.computers import local_browser_viewer as live
 from app.computers import screen
 from app.computers.local_browser import (
+    LocalBrowserError,
     browser_profile_info,
     ensure_local_browser,
     reset_local_browser_profile,
     restart_local_browser,
+    share_browser,
 )
 from app.computers.service import local_browser_enabled
 from app.db.models.auth import AuthSession
@@ -53,7 +55,7 @@ class BrowserStartPayload(BaseModel):
 
 
 class BrowserProfileAction(BaseModel):
-    action: Literal["switch", "reset"]
+    action: Literal["switch", "reset", "share", "unshare"]
     mode: Literal["persistent", "guest"] | None = None
 
 
@@ -142,6 +144,11 @@ async def update_browser_profile(agent_id: int, payload: BrowserProfileAction, r
     if not local_browser_enabled():
         raise _error(409, "browser_off", "The browser is off on this machine.")
     await _agent_or_404(rt, agent_id)
+    if payload.action in ("share", "unshare"):
+        try:
+            return await rt.computers._call(share_browser, rt.computers.state_dir(), agent_id, payload.action == "share")
+        except LocalBrowserError as exc:
+            raise _error(409, "browser_share_failed", str(exc)) from exc
     if payload.action == "reset":
         return await rt.computers._call(reset_local_browser_profile, rt.computers.state_dir(), agent_id)
     mode = payload.mode or "persistent"

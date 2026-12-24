@@ -12,6 +12,7 @@ import {
 } from "@/lib/browser-pip";
 import {
   EMPTY_NAV_STATE,
+  browserUploadError,
   canDrive,
   historyMessage,
   keyMessage,
@@ -771,8 +772,14 @@ export function BrowserPanel({
 
   const handleUploadFiles = async (files: File[]) => {
     const chooser = fileChooser;
-    setFileChooser(null);
     if (!chooser || files.length === 0) return;
+    const validationError = browserUploadError(files);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+    setError(null);
+    setFileChooser(null);
     try {
       const encoded = await Promise.all(
         files.map(async (f) => ({ name: f.name, data_base64: await fileToBase64(f) })),
@@ -919,7 +926,7 @@ export function BrowserPanel({
           <div className="flex items-start gap-2">
             <KeyRound size={14} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
             <div className="min-w-0 flex-1">
-              <p className="font-medium text-ink">Passkeys are not available in this headless browser</p>
+              <p className="font-medium text-ink">Use another Google sign-in method</p>
               <p className="mt-0.5">
                 Choose &ldquo;Try another way&rdquo; (password, 2FA code, or email link) when signing in to{" "}
                 {passkeyWall === "google" ? "Google" : "Microsoft"}.

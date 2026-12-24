@@ -19,6 +19,8 @@ from app.db.models.routine import CalendarCall, Routine, RoutineAppAction, Routi
 from app.db.models.shadow_prediction import ShadowPrediction
 from app.db.models.shadow_feedback import ShadowFeedback
 from app.db.models.worker_label import WorkerLabel, WorkerLabelAction
+from app.db.models.support_ticket import SupportTicket
+from app.db.models.knowledge_entry import KnowledgeEntry
 from app.db.models.app_event import AppEventTrigger, AppEventReceipt, AppEventDay
 from app.db.models.notification import Notification
 from app.db.models.inbox import InboxSeenAsk
@@ -35,8 +37,10 @@ from app.db.models.agent_service import (
 from app.db.models.workflow import Workflow, WorkflowRun
 from app.db.models.check_back import CheckBack
 from app.db.models.saved_app import SavedApp
+from app.db.models.meeting import Meeting
 
 __all__ = [
+    "SupportTicket",
     "WorkBoard", "WorkColumn", "WorkItem", "WorkItemRun", "WorkItemEvent",
     "UserSandbox",
     "UserCredential",
@@ -79,6 +83,7 @@ __all__ = [
     "ShadowFeedback",
     "CheckBack",
     "SavedApp",
+    "Meeting",
     "WorkerLabel",
     "WorkerLabelAction",
     "AppEventTrigger",

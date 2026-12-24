@@ -31,9 +31,11 @@ import type { AgentInspectorSectionId } from "@/lib/agent-inspector-sections";
 import { BrowserPanel } from "./BrowserPanel";
 import { DataPanel } from "./DataPanel";
 import { RightPanelShell } from "./RightPanelShell";
+import { AgentTicketsTab } from "@/components/tickets/AgentTicketsTab";
+import { showTicketsTab } from "@/lib/support-tickets";
 import { WorkspaceRoutines } from "./WorkspaceRoutines";
 
-export type DrawerTab = "details" | "library" | "computer";
+export type DrawerTab = "details" | "library" | "computer" | "tickets";
 
 const ROUND_BTN =
   "inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink touch:size-10";
@@ -94,7 +96,10 @@ export function AgentDrawerPanel({
     setPrevReqKey(reqKey);
     if (view !== "settings") setView("settings");
   }
-  const [tab, setTab] = useState<DrawerTab>(initialTab);
+  const [chosenTab, setTab] = useState<DrawerTab>(initialTab);
+  // Tickets belong to a support worker with Gmail on; if the agent stops qualifying, fall back to Details.
+  const ticketsOn = showTicketsTab(agent);
+  const tab: DrawerTab = chosenTab === "tickets" && !ticketsOn ? "details" : chosenTab;
   const [computerSub, setComputerSub] = useState<"screen" | "browser" | "routines">("screen");
   const [convSearchOpen, setConvSearchOpen] = useState(false);
   const [convQuery, setConvQuery] = useState("");
@@ -220,6 +225,7 @@ export function AgentDrawerPanel({
           engines={engines}
           requestedSection={requestedSection}
           onOpenFiles={onOpenFiles}
+          onOpenTickets={ticketsOn ? () => { setTab("tickets"); setView("tabs"); } : undefined}
           onChanged={onChanged}
           topSlot={
             <div className="px-4 pb-1 pt-2">
@@ -248,7 +254,7 @@ export function AgentDrawerPanel({
             {agent.title && <p className="max-w-full truncate text-xs text-muted">{agent.title}</p>}
           </div>
 
-          {/* Segmented Tabs: Details | Library | Computer */}
+          {/* Segmented Tabs: Details | Library | Computer | Tickets (support workers only) */}
           <div
             role="tablist"
             aria-label="Agent drawer views"
@@ -260,7 +266,8 @@ export function AgentDrawerPanel({
                   { id: "details", label: "Details" },
                   { id: "library", label: "Library" },
                   { id: "computer", label: "Computer" },
-                ] as const
+                  ...(ticketsOn ? [{ id: "tickets", label: "Tickets" }] : []),
+                ] as { id: DrawerTab; label: string }[]
               ).map((item) => {
                 const selected = tab === item.id;
                 return (
@@ -500,6 +507,8 @@ export function AgentDrawerPanel({
               </div>
             </div>
           )}
+
+          {tab === "tickets" && <AgentTicketsTab key={agent.id} agent={agent} />}
 
           {tab === "computer" && (
             <div className="space-y-4">

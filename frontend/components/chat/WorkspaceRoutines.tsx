@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { CalendarClock, ChevronRight, Cloud, FileText, Globe, Laptop, Loader2, Play, Plus, RotateCcw, Square, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { NewAutomationDialog } from "@/components/automations/NewAutomationDialog";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Dialog } from "@/components/ui/Dialog";
@@ -50,6 +50,10 @@ export function WorkspaceRoutines({
   const [historyRoutine, setHistoryRoutine] = useState<Routine | null>(null);
   const [runs, setRuns] = useState<RoutineRun[] | null>(null);
   const [runsLoading, setRunsLoading] = useState(false);
+
+  const historyRequest = useRef(0);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [actionPending, setActionPending] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -138,15 +142,44 @@ export function WorkspaceRoutines({
   };
 
   const openHistory = async (routine: Routine) => {
+    const request = ++historyRequest.current;
     setHistoryRoutine(routine);
+    setRuns(null);
     setRunsLoading(true);
+    setActionPending(false);
+    setHistoryError(null);
     try {
       const items = await api.listRoutineRuns(routine.id, 20);
-      setRuns(items);
-    } catch {
-      setRuns([]);
+      if (request === historyRequest.current) setRuns(items);
+    } catch (err) {
+      if (request === historyRequest.current) {
+        setHistoryError(err instanceof Error ? err.message : "Could not load execution history.");
+      }
     } finally {
-      setRunsLoading(false);
+      if (request === historyRequest.current) setRunsLoading(false);
+    }
+  };
+
+  const changeRun = async (run: RoutineRun, action: "rerun" | "stop") => {
+    if (!historyRoutine || actionPending) return;
+    const request = historyRequest.current;
+    setActionPending(true);
+    setHistoryError(null);
+    try {
+      if (action === "stop") {
+        await api.cancelRoutineRun(historyRoutine.id, run.id);
+      } else {
+        await api.runRoutineNow(historyRoutine.id, {
+          ...(run.trigger_payload ? { payload: JSON.stringify(run.trigger_payload) } : {}),
+        });
+      }
+      if (request === historyRequest.current) await openHistory(historyRoutine);
+    } catch (err) {
+      if (request === historyRequest.current) {
+        setHistoryError(err instanceof Error ? err.message : `Could not ${action} this run.`);
+      }
+    } finally {
+      if (request === historyRequest.current) setActionPending(false);
     }
   };
 
@@ -425,11 +458,24 @@ export function WorkspaceRoutines({
       <Dialog
         open={historyRoutine !== null}
         onOpenChange={(open) => {
-          if (!open) setHistoryRoutine(null);
+          if (!open) {
+            historyRequest.current++;
+            setHistoryRoutine(null);
+          }
         }}
         title={`Execution Logs · ${historyRoutine?.name ?? ""}`}
       >
         <div className="max-h-[70vh] overflow-y-auto p-4 text-xs">
+          {historyError && (
+            <div role="alert" className="mb-2 text-danger">
+              {historyError}
+              {historyRoutine && runs === null && (
+                <button type="button" onClick={() => void openHistory(historyRoutine)} className="ml-2 text-accent hover:underline">
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
           {runsLoading ? (
             <div className="flex items-center justify-center py-8 text-muted">
               <Loader2 size={16} className="animate-spin text-accent" />
@@ -467,16 +513,8 @@ export function WorkspaceRoutines({
                       {historyRoutine && (
                         <button
                           type="button"
-                          onClick={async () => {
-                            await api
-                              .runRoutineNow(historyRoutine.id, {
-                                ...(run.trigger_payload
-                                  ? { payload: JSON.stringify(run.trigger_payload) }
-                                  : {}),
-                              })
-                              .catch(() => {});
-                            await openHistory(historyRoutine);
-                          }}
+                          disabled={actionPending}
+                          onClick={() => void changeRun(run, "rerun")}
                           className="inline-flex cursor-pointer items-center gap-1 text-accent hover:underline"
                         >
                           <RotateCcw size={10} /> Rerun
@@ -485,10 +523,8 @@ export function WorkspaceRoutines({
                       {historyRoutine && isActiveRun(run) && (
                         <button
                           type="button"
-                          onClick={async () => {
-                            await api.cancelRoutineRun(historyRoutine.id, run.id).catch(() => {});
-                            await openHistory(historyRoutine);
-                          }}
+                          disabled={actionPending}
+                          onClick={() => void changeRun(run, "stop")}
                           className="inline-flex cursor-pointer items-center gap-1 text-danger hover:underline"
                         >
                           <Square size={10} /> Stop
@@ -508,7 +544,7 @@ export function WorkspaceRoutines({
                 </div>
               ))}
             </div>
-          ) : (
+          ) : runs && (
             <p className="py-6 text-center text-muted">No past execution logs for this routine.</p>
           )}
         </div>

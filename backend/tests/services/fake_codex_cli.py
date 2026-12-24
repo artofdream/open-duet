@@ -14,6 +14,7 @@ plan.json: {"login": "in" | "out" | "hang", "version_hang": bool,
             "policy_mismatch": bool, "steps": [step, ...]}
 Turn N plays steps[N] (the last repeats). A step is
   {"type": "chat", "text": "..."}
+  {"type": "tool_output", "bytes": 100000}          a finished command with that much output, then answers
   {"type": "command", "command": "...", "then": "..."}   asks before running
   {"type": "file", "path": "...", "then": "..."}         asks before writing
   {"type": "mcp"}                                         an MCP approval elicitation
@@ -149,6 +150,12 @@ def play(thread_id, turn_id, step):
     kind = step.get("type")
     if kind == "chat":
         message(thread_id, turn_id, step.get("text", "hello"))
+        complete(thread_id, turn_id)
+    elif kind == "tool_output":
+        item = {"type": "commandExecution", "id": "exec-big", "command": "cat big", "status": "completed", "aggregatedOutput": "x" * step["bytes"], "exitCode": 0}
+        notify("item/started", {"threadId": thread_id, "turnId": turn_id, "item": {**item, "status": "inProgress", "aggregatedOutput": None}})
+        notify("item/completed", {"threadId": thread_id, "turnId": turn_id, "item": item})
+        message(thread_id, turn_id, "read it")
         complete(thread_id, turn_id)
     elif kind == "command":
         command = step.get("command", "echo hi > out.txt")

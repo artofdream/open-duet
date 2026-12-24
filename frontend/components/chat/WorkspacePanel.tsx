@@ -1,9 +1,9 @@
 "use client";
 
 import * as RadixDialog from "@radix-ui/react-dialog";
-import { CalendarClock, Database, Globe, Monitor, Settings, X } from "lucide-react";
+import { CalendarClock, ChevronLeft, ChevronRight, Database, Globe, ListChecks, Monitor, Settings, X } from "lucide-react";
 import Link from "next/link";
-import { useState, type ReactNode } from "react";
+import { Activity, useEffect, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { useT } from "@/lib/use-i18n";
@@ -11,6 +11,7 @@ import {
   WORKSPACE_TABS,
   WORKSPACE_TAB_LABELS,
   moveWorkspaceTab,
+  scrollEdges,
   scrollTabsOnWheel,
   workspacePanelAriaProps,
   workspaceTabAriaProps,
@@ -19,6 +20,7 @@ import {
 import { BrowserPanel } from "./BrowserPanel";
 import { DataPanel } from "./DataPanel";
 import { RightPanelShell } from "./RightPanelShell";
+import { TracePanel } from "./TracePanel";
 import { WorkspaceRoutines } from "./WorkspaceRoutines";
 
 const TAB_ICONS: Record<WorkspaceTab, typeof Monitor> = {
@@ -26,6 +28,7 @@ const TAB_ICONS: Record<WorkspaceTab, typeof Monitor> = {
   routines: CalendarClock,
   browser: Globe,
   data: Database,
+  trace: ListChecks,
 };
 
 const CLOSE_BTN =
@@ -45,6 +48,11 @@ export function WorkspacePanel({
   screenContent,
   requestedDataCard,
   dataRefreshNonce,
+  threadId = null,
+  threadAgentId = null,
+  traceRefreshKey = 0,
+  canRunRecorded = false,
+  onRunRecorded,
 }: {
   agent: Agent | null;
   agents?: Agent[];
@@ -59,9 +67,39 @@ export function WorkspacePanel({
   screenContent: ReactNode;
   requestedDataCard?: { id: string; requestId: number } | null;
   dataRefreshNonce?: number;
+  // The conversation whose steps the Steps tab shows, and a number that changes whenever it does.
+  threadId?: number | null;
+  // The agent that conversation belongs to: a workflow is saved to it, and only from its own conversations.
+  threadAgentId?: number | null;
+  traceRefreshKey?: number;
+  // Run a recorded run in the open conversation: true when nothing is running there, and the call that starts it
+  // (answers an error text, or null when it started).
+  canRunRecorded?: boolean;
+  onRunRecorded?: (name: string, values: Record<string, string>) => Promise<string | null>;
 }) {
   const t = useT();
   const [browserLive, setBrowserLive] = useState(false);
+  // The tab row scrolls sideways when the panel is narrow: say so, and keep the chosen tab in view.
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ left: false, right: false });
+  const measureTabs = () => {
+    const el = tabsRef.current;
+    if (el) setEdges(scrollEdges(el.scrollLeft, el.clientWidth, el.scrollWidth));
+  };
+  useEffect(() => {
+    const el = tabsRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      const node = tabsRef.current;
+      if (node) setEdges(scrollEdges(node.scrollLeft, node.clientWidth, node.scrollWidth));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    tabsRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeTab]);
+  const nudgeTabs = (direction: -1 | 1) => tabsRef.current?.scrollBy({ left: direction * 120, behavior: "smooth" });
 
   const header = (
     <header className="relative flex shrink-0 items-center justify-center px-3 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">
@@ -91,7 +129,10 @@ export function WorkspacePanel({
         </Link>
       )}
       <div className="mx-9 flex min-w-0 justify-center">
+        <div className="relative min-w-0 max-w-full">
         <div
+          ref={tabsRef}
+          onScroll={measureTabs}
           role="tablist"
           aria-label="Workspace views"
           onWheel={scrollTabsOnWheel}
@@ -127,6 +168,31 @@ export function WorkspacePanel({
               </button>
             );
           })}
+        </div>
+        {edges.left && (
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-hidden="true"
+            title="More tabs"
+            onClick={() => nudgeTabs(-1)}
+            className="absolute inset-y-0 left-0 flex w-7 cursor-pointer items-center justify-start rounded-l-full bg-linear-to-r from-inset from-60% to-transparent pl-1.5 text-muted hover:text-ink"
+          >
+            <ChevronLeft size={14} />
+          </button>
+        )}
+        {edges.right && (
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-hidden="true"
+            title="More tabs"
+            onClick={() => nudgeTabs(1)}
+            className="absolute inset-y-0 right-0 flex w-7 cursor-pointer items-center justify-end rounded-r-full bg-linear-to-l from-inset from-60% to-transparent pr-1.5 text-muted hover:text-ink"
+          >
+            <ChevronRight size={14} />
+          </button>
+        )}
         </div>
       </div>
 
@@ -201,10 +267,15 @@ export function WorkspacePanel({
       )}
       {activeTab === "routines" && (
         <div {...workspacePanelAriaProps("routines")} className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
-          {agent ? <WorkspaceRoutines agent={agent} /> : noAgentNotice}
+          {agent ? <WorkspaceRoutines key={agent.id} agent={agent} /> : noAgentNotice}
         </div>
       )}
-      {activeTab === "data" && (
+      {activeTab === "trace" && (
+        <div {...workspacePanelAriaProps("trace")} className="min-h-0 flex-1 overflow-y-auto p-4 outline-none">
+          <TracePanel threadId={threadId} agentId={threadAgentId} refreshKey={traceRefreshKey} canRun={canRunRecorded} onRun={onRunRecorded} />
+        </div>
+      )}
+      <Activity mode={activeTab === "data" ? "visible" : "hidden"}>
         <div {...workspacePanelAriaProps("data")} className="flex min-h-0 flex-1 flex-col outline-none">
           {agent ? (
             <DataPanel
@@ -217,7 +288,7 @@ export function WorkspacePanel({
             noAgentNotice
           )}
         </div>
-      )}
+      </Activity>
     </div>
   );
 

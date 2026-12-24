@@ -151,7 +151,8 @@ def propose(agent_id: int, *, thread_id: int, title: str | None, turns: list[tup
     return added
 
 
-def enqueue(agent_id: int, *, text: str, line: str) -> dict | None:
+def enqueue(agent_id: int, *, text: str, line: str, thread_id: int | None = None,
+            thread_title: str | None = None) -> dict | None:
     """Queue one ready-made suggestion that does not come from a conversation (what a worker learned from the owner's
     past replies, services/history_learning.py). The owner still decides: Accept appends `line` to MEMORY.md, Reject is
     remembered. Returns None when it was not queued: the queue is full, the same text is pending, was decided before or
@@ -164,10 +165,20 @@ def enqueue(agent_id: int, *, text: str, line: str) -> dict | None:
             or len(data["items"]) >= MAX_PENDING):
         return None
     proposal = {"id": uuid4().hex, "at": time.time(), "text": clean, "line": " ".join(line.split()),
-                "target": agent_memory.MEMORY_FILE, "thread_id": None, "thread_title": None, "turn_id": None}
+                "target": agent_memory.MEMORY_FILE, "thread_id": thread_id, "thread_title": thread_title, "turn_id": None}
     data["items"].append(proposal)
     _save(agent_id, data)
     return proposal
+
+
+def propose_lesson(agent_id: int, *, text: str, thread_id: int, title: str | None) -> dict | None:
+    """Queue something a run learned from a problem it hit. Like every proposal it is used only once the person accepts
+    it: a lesson can rest on text from an outside page. None when not queued (see `enqueue`)."""
+    clean = " ".join((text or "").split())[:SENTENCE_MAX]
+    day = datetime.now(UTC).strftime("%Y-%m-%d")
+    label = " ".join((title or f"conversation {thread_id}").split())[:60].replace('"', "'")
+    return enqueue(agent_id, text=clean, line=f'- {day} · lesson from "{label}" · {clean}',
+                   thread_id=thread_id, thread_title=title)
 
 
 def mark_scanned(agent_id: int, thread_id: int, turn_id: int) -> None:

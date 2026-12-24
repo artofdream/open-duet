@@ -393,6 +393,16 @@ class ComposioBridge:
                 return {"error": "This turn cannot ask for a setting.", "code": "not_allowed"}
             from app.services import setting_request
             return await setting_request.call(rt, run, args)
+        if getattr(run, "tickets_only", False):
+            from app.services import reference_guard
+            refused = reference_guard.refusal(PREFIX + name, args, run.agent_id)
+            if refused is not None:
+                return {"error": refused, "code": "not_allowed"}
+        if getattr(run, "suggest_run", None) is not None:
+            from app.services import reference_guard
+            refused = reference_guard.suggest_refusal(PREFIX + name, args, run.agent_id)
+            if refused is not None:
+                return {"error": refused, "code": "not_allowed"}
         allowed = await self.allowed_now()
         allowed_account_ids = await self.allowed_account_ids_now()
         allowed = {app: level for app, level in allowed.items() if allowed_account_ids.get(app)}

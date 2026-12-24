@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "e2e:point": "node e2e/point-and-ask.mjs",
+    "e2e:recorded": "node e2e/recorded-runs.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",

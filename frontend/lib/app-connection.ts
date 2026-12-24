@@ -20,17 +20,20 @@ export function parseAppConnection(data: Record<string, unknown>) {
     agentId: typeof data.agent_id === "number" ? data.agent_id : 0,
     agentName: typeof data.agent_name === "string" ? data.agent_name : "",
     another: data.another_account === true,
+    level: data.level === "write" ? "write" as const : "read" as const,
   };
 }
 
 // Where the person is: what is already true decides the step, whatever state the agent saw.
 export type Step = "key" | "connect" | "allow" | "continue";
 
-export function stepFor(state: AppConnectionState, accounts: ComposioAccount[] | null, scopes: Scopes | null | undefined, app: string): Step {
+export function stepFor(state: AppConnectionState, accounts: ComposioAccount[] | null, scopes: Scopes | null | undefined, app: string,
+                        wanted: "read" | "write" = "read"): Step {
   if (state === "needs_key") return "key";
   if (accounts) {
     if (!accountsOf(accounts, app).some((account) => account.status === "ACTIVE")) return "connect";
-    return levelOf(scopes, app) === "off" ? "allow" : "continue";
+    const level = levelOf(scopes, app);
+    return level === "off" || (wanted === "write" && level !== "write") ? "allow" : "continue";
   }
   return state === "needs_connection" ? "connect" : state === "needs_access" ? "allow" : "continue";
 }
@@ -45,16 +48,20 @@ export function isSupportWorker(skills: readonly { source?: string }[] | null | 
   return Boolean(skills?.some((skill) => skill.source === SUPPORT_WORKER_SOURCE));
 }
 
-// What to save to let the agent read the app. Never raises or lowers a level (an app already at "write" or "labels" stays;
-// this card never offers "labels", it only keeps it) and keeps every
+// What to save to let the agent use the app. It raises to "write" only when that was asked for, and never lowers a level
+// (an app already at "write" or "labels" stays; this card never offers "labels", it only keeps it). It keeps every
 // other app and account the agent has. Account ids: the one just connected, else every active account of the app.
 // `startPercent` (Gmail only) can narrow the share of an account but never widen one the agent already has; when it
 // changes nothing, connector_shares is left out so the saved shares stay as they are.
 export function readGrant(agent: { provider: string; connector_scopes?: Scopes | null; connector_account_scopes?: AccountScopes; connector_shares?: Shares | null },
-                          app: string, accounts: ComposioAccount[], connectedId?: string | null, startPercent = 100) {
+                          app: string, accounts: ComposioAccount[], connectedId?: string | null, startPercent = 100,
+                          wanted: "read" | "write" = "read") {
   const current = levelOf(agent.connector_scopes, app);
-  const level = current === "write" || current === "labels" ? current : "read";
-  const ids = connectedId ? [connectedId] : accountsOf(accounts, app).filter((account) => account.status === "ACTIVE").map((account) => account.id);
+  const level = wanted === "write" || current === "write" ? "write" : current === "labels" ? current : "read";
+  const active = accountsOf(accounts, app).filter((account) => account.status === "ACTIVE").map((account) => account.id);
+  // Allowing changes must not also widen which accounts the agent may use.
+  const chosen = wanted === "write" ? (agent.connector_account_scopes?.[app] ?? []).filter((id) => active.includes(id)) : [];
+  const ids = connectedId ? [connectedId] : chosen.length ? chosen : active;
   let accountScopes: AccountScopes = { ...(agent.connector_account_scopes ?? {}) };
   for (const id of ids) accountScopes = withAccount(accountScopes, app, id, true);
   const scopes = withApp(agent.connector_scopes, app, level);
@@ -83,12 +90,12 @@ export function markResumed(requestId: string, storage?: Pick<Storage, "setItem"
   try { storage?.setItem(resumedKey(requestId), "1"); } catch { /* keep going; the button is the fallback */ }
 }
 
-export function continueText(app: string): string {
-  return `I connected ${appLabel(app)} and allowed you to use it. Please continue.`;
+export function continueText(app: string, level: "read" | "write" = "read"): string {
+  return `I connected ${appLabel(app)} and allowed you to ${level === "write" ? "make changes there" : "use it"}. Please continue.`;
 }
 
 // A setting an agent asked for with request_setting_change. The card, not the agent, makes the change.
-export const SETTING_NAMES = ["history_learning"] as const;
+export const SETTING_NAMES = ["history_learning", "gmail_drafts"] as const;
 export type SettingName = (typeof SETTING_NAMES)[number];
 
 export function parseSettingRequest(data: Record<string, unknown>) {
@@ -103,4 +110,6 @@ export function parseSettingRequest(data: Record<string, unknown>) {
 }
 
 export const settingContinueText = (setting: SettingName): string =>
-  setting === "history_learning" ? "I turned on learning from my past replies. Please continue." : "I changed the setting. Please continue.";
+  setting === "history_learning" ? "I turned on learning from my past replies. Please continue."
+    : setting === "gmail_drafts" ? "I allowed Gmail drafts. Please save the draft now."
+    : "I changed the setting. Please continue.";

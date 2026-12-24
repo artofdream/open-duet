@@ -370,3 +370,13 @@ async def test_saving_and_deleting_a_rule_after_a_stale_read_does_not_fail(sessi
         async with sessions() as db:
             await db.execute(delete(PermissionRule).where(PermissionRule.user_id == owner))
             await db.commit()
+
+
+async def test_a_knowledge_save_survives_a_commit_made_after_its_first_read(sessions, owner):
+    from app.services import knowledge_base
+
+    async with sessions() as saver, sessions() as other:
+        await knowledge_base.list_entries(saver, owner)  # the tool reads before it saves
+        await knowledge_base.create(other, owner, title="Other", body="Written meanwhile.")
+        saved = await knowledge_base.create(saver, owner, title="Mine", body="Saved anyway.")
+    assert saved["title"] == "Mine"

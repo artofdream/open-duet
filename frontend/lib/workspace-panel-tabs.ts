@@ -1,7 +1,7 @@
 import type { KeyboardEvent, WheelEvent } from "react";
 import { tabTargetForKey } from "./tab-navigation.ts";
 
-export const WORKSPACE_TABS = ["screen", "routines", "browser", "data"] as const;
+export const WORKSPACE_TABS = ["screen", "routines", "browser", "data", "trace"] as const;
 export type WorkspaceTab = (typeof WORKSPACE_TABS)[number];
 
 export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
@@ -9,6 +9,7 @@ export const WORKSPACE_TAB_LABELS: Record<WorkspaceTab, string> = {
   routines: "Routines",
   browser: "Browser",
   data: "Data",
+  trace: "Steps",
 };
 
 const STORAGE_PREFIX = "od-workspace-tab:";
@@ -94,4 +95,9 @@ export function moveWorkspaceTab(
 export function scrollTabsOnWheel(event: WheelEvent<HTMLElement>): void {
   if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
   event.currentTarget.scrollLeft += event.deltaY;
+}
+
+/** Whether a scrolling tab row has more tabs hidden on the left or the right (1 px of slack for rounding). */
+export function scrollEdges(scrollLeft: number, clientWidth: number, scrollWidth: number): { left: boolean; right: boolean } {
+  return { left: scrollLeft > 1, right: scrollLeft + clientWidth < scrollWidth - 1 };
 }

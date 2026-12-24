@@ -142,6 +142,10 @@ def _full_access(tool, run, arguments):
     return None
 
 
+AUTO_DRAFT_TOOLS = ('mcp__memory__support_ticket_draft_reply', 'mcp__memory__support_ticket_read_thread', 'mcp__memory__support_tickets_list',
+                    'mcp__memory__knowledge_list', 'mcp__memory__knowledge_read')
+
+
 def automatic(tool, mode, run, arguments):
     if getattr(run.ctx, "media_review_only", False):
         return "denied", "media_review_only"
@@ -152,6 +156,15 @@ def automatic(tool, mode, run, arguments):
     scope = getattr(run, "tool_scope", None)
     if scope is not None and not tool_scope_svc.tool_allowed(scope, qualify_tool_name(tool, arguments)):
         return "denied", "tool_scope_denied"
+    if getattr(run, 'auto_draft', None) is not None and tool not in AUTO_DRAFT_TOOLS:
+        # The automatic draft run (support_autodraft.py) may only read, list, look in the knowledge base and save drafts.
+        return 'denied', 'auto_draft_scope'
+    if getattr(run, 'suggest_run', None) is not None:
+        # The suggested-reply run (support_suggestions.py) may only read the thread, list, look in the knowledge base, store a suggestion and read files of
+        # the owner's chosen reference repositories; never the drafts, the settings or anything else.
+        from app.services import reference_guard
+        if reference_guard.suggest_refusal(tool, arguments, run.agent_id) is not None:
+            return 'denied', 'suggest_scope'
     if tool.startswith('mcp__pages__'):
         # Only renders a sandboxed page in the chat (pages_bridge.py); never in a draft-only run (refused above).
         return ('allowed', 'pages_show') if tool in ('mcp__pages__show_page', 'mcp__pages__update_page') else ('denied', 'unknown_pages_tool')
@@ -185,7 +198,40 @@ def automatic(tool, mode, run, arguments):
         return ('denied', 'unknown_data_tool')
     if tool.startswith('mcp__memory__'):
         # Read-only search of the agent's own history (memory_bridge.py).
-        return ('allowed', 'memory_read') if tool in ('mcp__memory__session_search', 'mcp__memory__session_read') else ('denied', 'unknown_memory_tool')
+        if tool in ('mcp__memory__support_ticket_classify', 'mcp__memory__support_ticket_close'):
+            # Records in this app's own ticket list only, never Gmail (support_tickets.run_from_memory); a plan changes nothing.
+            return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_ticket')
+        if tool in ('mcp__memory__support_tickets_list', 'mcp__memory__support_ticket_read_thread'):
+            # Reads only (the thread read goes through the same door as the Tickets screen: grant, share and account checked again).
+            return ('allowed', 'support_ticket_read')
+        if tool == 'mcp__memory__support_ticket_draft_reply':
+            # A Gmail DRAFT (never sent), like gmail_create_draft_reply: the owner decides on a card each time, so no card means no draft
+            # (an unattended sort run is denied at once; a saved rule never applies). A plan changes nothing.
+            if mode == 'plan':
+                return 'denied', 'plan_mode'
+            if getattr(run, 'auto_draft', None) is not None:
+                # The owner switched automatic drafts on: that is the approval (support_autodraft.py); the server still checks the ticket, the cap and the entry.
+                return 'allowed', 'auto_draft_owner_switch'
+            return ('allowed', 'outbound_policy_allow') if getattr(run, 'outbound_policy', 'ask') == 'allow' else None
+        if tool == 'mcp__memory__support_ticket_suggest_reply':
+            # Stores text in this app only (support_suggestions.py); never Gmail, so no card. A plan changes nothing.
+            return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_suggest_reply')
+        if tool == 'mcp__memory__support_request_setting':
+            # Only shows a card; the owner's own click on it changes the setting (setting_request.py), so no approval card of its own. A plan changes nothing.
+            return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_setting_request')
+        if tool == 'mcp__memory__support_knowledge_save':
+            # Saves nothing until the owner said yes in a later message (support_knowledge.py checks that on the server); readable by this agent only.
+            return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_knowledge_save')
+        if tool == 'mcp__memory__support_tickets_sync':
+            # A read-only Gmail sync plus the local sort run; nothing is sent or changed in Gmail. A plan changes nothing.
+            return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_ticket')
+        if tool == 'mcp__memory__support_tickets_settings':
+            # Local owner preferences (sync interval, automatic sorting); reading them needs no change, so a plan may read.
+            return ('allowed', 'support_ticket_read') if not arguments else (('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_ticket'))
+        if tool in ('mcp__memory__support_ticket_update', 'mcp__memory__support_ticket_undo'):
+            # Local ticket records only, never Gmail; the server itself refuses bulk, ignore-sender and merge changes until the owner confirmed (support_ticket_tools.py).
+            return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_ticket')
+        return ('allowed', 'memory_read') if tool in ('mcp__memory__session_search', 'mcp__memory__session_read', 'mcp__memory__knowledge_list', 'mcp__memory__knowledge_read', 'mcp__memory__suggest_profile_change', 'mcp__memory__suggest_lesson') else ('denied', 'unknown_memory_tool')
     if tool.startswith('mcp__team__'):
         if run.ctx.team is None and getattr(run.ctx, 'team_launch', None) is not None:
             solo = teams.TurnTeam(

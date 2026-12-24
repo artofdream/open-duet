@@ -7,7 +7,7 @@ import { RECOMMENDED_START, START_PRESETS, continueText, isSupportWorker, markRe
 import { OFFER_DETAIL, OFFER_QUESTION, OFFER_SHORT, SEARCH_HELP, canOffer, cleanQuery, learnAccountIds } from "@/lib/history-learning";
 import {
   POLL_INTERVAL_MS, accountsOf, appLabel, outcomeFor, pollDeadline, reservePage, supportsShare,
-  type ComposioAccount, type TabWindow,
+  AGENT_APPS, type ComposioAccount, type TabWindow,
 } from "@/lib/connected-apps";
 import type { TranscriptItem } from "@/lib/transcript";
 
@@ -24,6 +24,9 @@ export function AppConnectionCard({ item, threadId, onContinue, sendDisabled = f
 }) {
   const label = appLabel(item.app);
   const who = item.agentName || `Agent ${item.agentId}`;
+  const level = item.level ?? "read";
+  const writing = level === "write";
+  const changes = AGENT_APPS.find((app) => app.slug === item.app)?.write ?? "Also run its actions that change things. You approve each one first.";
   const [accounts, setAccounts] = useState<ComposioAccount[] | null>(null);
   const [granted, setGranted] = useState(false);
   const [connectedId, setConnectedId] = useState<string | null>(null);
@@ -59,7 +62,7 @@ export function AppConnectionCard({ item, threadId, onContinue, sendDisabled = f
   }, [item.app, item.agentId]);
 
   // A card for a second account: sign in again first, then allow the new account (the old one stays as it was).
-  const step = granted ? "continue" : item.another && !connectedId ? "connect" : item.another ? "allow" : stepFor(item.state, accounts, item.state === "ready" ? { [item.app]: "read" } : null, item.app);
+  const step = granted ? "continue" : item.another && !connectedId ? "connect" : item.another ? "allow" : stepFor(item.state, accounts, item.state === "ready" ? { [item.app]: level } : null, item.app, level);
 
   // After the person starts signing in: watch the account until it is active, the link fails or expires.
   const accountId = waiting?.accountId;
@@ -97,7 +100,7 @@ export function AppConnectionCard({ item, threadId, onContinue, sendDisabled = f
     finally { if (live.current) setBusy(null); }
   };
 
-  // Read level only, merged into what the agent already has; an explicit click, never automatic.
+  // The level the card names, merged into what the agent already has; an explicit click, never automatic.
   const allow = async () => {
     setBusy("allow"); setError(null);
     try {
@@ -105,13 +108,16 @@ export function AppConnectionCard({ item, threadId, onContinue, sendDisabled = f
       const agent = agents.find((candidate) => candidate.id === item.agentId);
       if (!agent) throw new Error("That agent is no longer here.");
       if (accountsOf(found, item.app).every((account) => account.status !== "ACTIVE")) throw new Error(`No ${label} account is connected yet.`);
-      await api.updateAgent(agent.id, readGrant(agent, item.app, found, connectedId, startPercent));
+      await api.updateAgent(agent.id, readGrant(agent, item.app, found, connectedId, startPercent, level));
       const query = learn && canOffer(suggested, supportsShare(item.app)) ? cleanQuery(learnQuery) : null;
       if (query !== null) {
         // The access is already saved: a problem here is reported, and never undoes the Allow.
         try { for (const id of learnAccountIds(found, item.app, connectedId)) await api.updateHistoryLearning(agent.id, id, { enabled: true, query }); }
         catch (err) { if (live.current) setError(`Access saved, but learning from your past replies was not turned on: ${fail(err, "try again in the agent's settings.")}`); }
       }
+      // Other conversations of this agent that stopped to ask for this access go on too. Saving already worked,
+      // so a failure here only leaves them waiting for an answer as before.
+      void api.resumeJobsAfterAccess(agent.id, threadId ?? null).catch(() => {});
       if (live.current) { setAccounts(found); setGranted(true); setAuto(true); }
     } catch (err) { if (live.current) setError(fail(err, err instanceof Error ? err.message : "Could not save the access.")); }
     finally { if (live.current) setBusy(null); }
@@ -122,7 +128,7 @@ export function AppConnectionCard({ item, threadId, onContinue, sendDisabled = f
     sending.current = true;
     setBusy("continue"); setError(null);
     try {
-      if (await onContinue(continueText(item.app))) { markResumed(item.requestId, storage); if (live.current) setSent(true); }
+      if (await onContinue(continueText(item.app, level))) { markResumed(item.requestId, storage); if (live.current) setSent(true); }
       else if (live.current) setError("Could not send that now. Press Continue to try again.");
     } finally { sending.current = false; if (live.current) { setBusy(null); setAuto(false); } }
   };
@@ -148,7 +154,10 @@ export function AppConnectionCard({ item, threadId, onContinue, sendDisabled = f
         </button>
       </>}
       {step === "allow" && <>
-        <p>{label} is connected. Let {who} look at it? It can only read; you can change this in the agent&apos;s settings.</p>
+        {writing ? <>
+          <p>Let {who} make changes in {label}? You can lower this again in the agent&apos;s settings.</p>
+          <p className="text-xs leading-5 text-muted">{changes} A routine you set to run uninterrupted does not ask.</p>
+        </> : <p>{label} is connected. Let {who} look at it? It can only read; you can change this in the agent&apos;s settings.</p>}
         {supportsShare(item.app) && (
           <fieldset className="space-y-1">
             <legend className="text-xs font-medium">Start with</legend>
@@ -190,11 +199,11 @@ export function AppConnectionCard({ item, threadId, onContinue, sendDisabled = f
           </fieldset>
         )}
         <button type="button" className={BUTTON} disabled={busy !== null || (learn && canOffer(suggested, supportsShare(item.app)) && cleanQuery(learnQuery) === null)} onClick={() => void allow()}>
-          {busy === "allow" ? "Saving…" : `Allow ${who} to read ${label}${startPercent < 100 && supportsShare(item.app) ? ` (${startPercent}% of mail)` : ""}`}
+          {busy === "allow" ? "Saving…" : `Allow ${who} to ${writing ? `make changes in ${label}` : `read ${label}`}${startPercent < 100 && supportsShare(item.app) ? ` (${startPercent}% of mail)` : ""}`}
         </button>
       </>}
       {step === "continue" && <>
-        <p>{label} is connected and {who} may read it.{sent ? ` ${who} was asked to continue.` : auto && busy === "continue" ? ` Asking ${who} to continue…` : ""}</p>
+        <p>{label} is connected and {who} may {writing ? "make changes there" : "read it"}.{sent ? ` ${who} was asked to continue.` : auto && busy === "continue" ? ` Asking ${who} to continue…` : ""}</p>
         {onContinue && threadId != null && (
           <button type="button" className={BUTTON} disabled={busy !== null || sent || sendDisabled} onClick={() => void proceed()}>
             {sent ? "Continued" : "Continue"}

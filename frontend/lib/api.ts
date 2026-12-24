@@ -11,6 +11,8 @@ import type { AppEventConfig, AppEventStatus, GenericAppEventConfig } from "./ap
 import type { ShadowReport } from "./shadow-report";
 import type { FeedbackBody, FeedbackResult, ShareSuggestion } from "./shadow-feedback";
 import type { UndoResult, WorkerLabels } from "./worker-labels";
+import type { Ticket, TicketChat, TicketList, TicketSettings, TicketSort, TicketSyncResult, TicketThread } from "./support-tickets";
+import type { KnowledgeDraft, KnowledgeEntry, KnowledgeList } from "./knowledge-base";
 import type { AccountUpdate, ForgetResult, HistoryAccount, HistoryLearning, Lesson, Lessons } from "./history-learning";
 import type { MarketplaceCatalog, MarketplaceConnection, MarketplaceSection, MarketplaceTool } from "./marketplace";
 import type { CustomMcpConnection, CustomMcpDraft, CustomMcpTool } from "./custom-mcp";
@@ -162,6 +164,10 @@ export type ShadowFeedbackResult = FeedbackResult;
 export type ShareSuggestionResponse = ShareSuggestion;
 export type WorkerLabelsResponse = WorkerLabels;
 export type WorkerLabelsUndoResponse = UndoResult;
+export type TicketListResponse = TicketList;
+export type TicketSyncResponse = TicketSyncResult;
+export type TicketChatResponse = TicketChat;
+export type TicketResponse = Ticket;
 export type HistoryLearningResponse = HistoryLearning;
 export type HistoryAccountResponse = HistoryAccount;
 export type LessonsResponse = Lessons;
@@ -452,7 +458,7 @@ export function browserDownloadUrl(agentId: number, guid: string, fileName: stri
 }
 
 export type BrowserProfileMode = "persistent" | "guest";
-export type BrowserProfileInfo = { mode: BrowserProfileMode; running: boolean };
+export type BrowserProfileInfo = { mode: BrowserProfileMode; running: boolean; shared: boolean };
 
 export type ComputerKind = "shell" | "desktop";
 
@@ -589,6 +595,8 @@ export type Agent = {
   memory_enabled?: boolean;
   // Off: no notes or earlier conversations are recalled before a turn.
   recall_enabled?: boolean;
+  // Derived by the server: the agent has a Customer support skill. Decides whether the Tickets tab is offered.
+  is_support_worker?: boolean;
   // Connected apps (Composio) the agent may read, {app: "read"}; null for none.
   connector_scopes?: Record<string, string> | null;
   // Exact connected accounts this agent may use, keyed by Composio app slug.
@@ -999,6 +1007,25 @@ export type ThreadTurn = {
 export type ThreadDetail = Thread & {
   turns: ThreadTurn[];
   active_turn_id: number | null;
+};
+
+export type MeetingAction = { text: string; owner: string | null };
+export type Meeting = {
+  stopping: boolean;
+  id: string;
+  thread_id: number;
+  provider: "meet";
+  title: string;
+  url: string;
+  state: "scheduled" | "queued" | "joining" | "authenticating" | "waiting" | "live" | "ended" | "failed" | "cancelled";
+  join_at: string | null;
+  reply_name: string | null;
+  recap_status: "pending" | "running" | "ready" | "failed" | null;
+  transcript_path: string | null;
+  recap: { summary: string; actions: MeetingAction[] } | null;
+  failure: string | null;
+  created_at: string;
+  ended_at: string | null;
 };
 
 // One frame of a thread's stream. Stored events have a seq and a timestamp;
@@ -1569,6 +1596,38 @@ export const api = {
   // The labels a support worker added under Worker/ (counts and names only), and the one-click removal of exactly those.
   getWorkerLabels: (agentId: number) => request<WorkerLabelsResponse>(`/agents/${agentId}/worker-labels`),
   undoWorkerLabels: (agentId: number) => request<WorkerLabelsUndoResponse>(`/agents/${agentId}/worker-labels/undo`, { method: "POST" }),
+  // Support tickets (BL-196): Gmail threads with a status kept in Open Dots only, and a chat about each one.
+  getTickets: (agentId: number) => request<TicketListResponse>(`/agents/${agentId}/tickets`),
+  syncTickets: (agentId: number) => request<TicketSyncResponse>(`/agents/${agentId}/tickets/sync`, { method: "POST" }),
+  getTicketThread: (agentId: number, ticketId: number) => request<TicketThread>(`/agents/${agentId}/tickets/${ticketId}/thread`),
+  getTicketSettings: (agentId: number) => request<TicketSettings>(`/agents/${agentId}/tickets/settings`),
+  setTicketFilter: (agentId: number, filter: string) => request<TicketSettings>(`/agents/${agentId}/tickets/settings`, { method: "PUT", body: JSON.stringify({ filter }) }),
+  setTicketAutoSort: (agentId: number, enabled: boolean, dailyCap?: number) =>
+    request<TicketSettings>(`/agents/${agentId}/tickets/auto-sort`, { method: "PUT", body: JSON.stringify(dailyCap === undefined ? { enabled } : { enabled, daily_cap: dailyCap }) }),
+  setTicketAutoDraft: (agentId: number, enabled: boolean, dailyCap?: number) =>
+    request<TicketSettings>(`/agents/${agentId}/tickets/auto-draft`, { method: "PUT", body: JSON.stringify(dailyCap === undefined ? { enabled } : { enabled, daily_cap: dailyCap }) }),
+  setTicketSuggestReplies: (agentId: number, mode: "on_open" | "on_sort" | "off", dailyCap?: number) =>
+    request<TicketSettings>(`/agents/${agentId}/tickets/suggest-replies`, { method: "PUT", body: JSON.stringify(dailyCap === undefined ? { mode } : { mode, daily_cap: dailyCap }) }),
+  // The suggested reply of a ticket (the agent writes it; nothing is sent). POST starts it when there is none (idempotent; `force` is "Try again"), GET reads it.
+  startTicketSuggestion: (agentId: number, ticketId: number, force = false) =>
+    request<unknown>(`/agents/${agentId}/tickets/${ticketId}/suggestion${force ? "?force=true" : ""}`, { method: "POST" }),
+  getTicketSuggestion: (agentId: number, ticketId: number) => request<unknown>(`/agents/${agentId}/tickets/${ticketId}/suggestion`),
+  dismissTicketSuggestion: (agentId: number, ticketId: number) => request<unknown>(`/agents/${agentId}/tickets/${ticketId}/suggestion/dismiss`, { method: "POST" }),
+  // The owner's click on the "Allow drafts" card: raises this agent's Gmail level to read and change, nothing else.
+  allowGmailDrafts: (agentId: number) => request<Agent>(`/agents/${agentId}/gmail-drafts`, { method: "POST" }),
+  setTicketAutoSync: (agentId: number, minutes: number) =>
+    request<TicketSettings>(`/agents/${agentId}/tickets/auto-sync`, { method: "PUT", body: JSON.stringify({ minutes }) }),
+  allowTicketSender: (agentId: number, sender: string) => request<TicketSettings>(`/agents/${agentId}/tickets/ignored-senders?sender=${encodeURIComponent(sender)}`, { method: "DELETE" }),
+  removeTicketReferenceSource: (agentId: number, repo: string, path?: string | null) =>
+    request<TicketSettings>(`/agents/${agentId}/tickets/reference-sources?repo=${encodeURIComponent(repo)}${path ? `&path=${encodeURIComponent(path)}` : ""}`, { method: "DELETE" }),
+  // The chat box of the Tickets tab: one message to the queue conversation, or (with a ticket id) to that ticket's own one.
+  // With a ticket id the message goes to that ticket's own conversation (created on its first message).
+  ticketsChat: (agentId: number, message: string, ticketId?: number | null) =>
+    request<TicketChatResponse>(`/agents/${agentId}/tickets/chat`, { method: "POST", body: JSON.stringify(ticketId ? { message, ticket_id: ticketId } : { message }) }),
+  getTicketReceipts: (agentId: number) => request<unknown>(`/agents/${agentId}/tickets/receipts`),
+  undoTicketReceipt: (agentId: number, receiptId: string) =>
+    request<{ restored: number; skipped: { id: number; reason: string }[] }>(`/agents/${agentId}/tickets/receipts/${encodeURIComponent(receiptId)}/undo`, { method: "POST" }),
+  sortTickets: (agentId: number) => request<TicketSort>(`/agents/${agentId}/tickets/sort`, { method: "POST" }),
   // Learning from the owner's past replies (BL-174): the opt-in per Gmail account, and the lessons to review.
   getHistoryLearning: (agentId: number) => request<HistoryLearningResponse>(`/agents/${agentId}/history-learning`),
   updateHistoryLearning: (agentId: number, accountId: string, body: AccountUpdate) =>
@@ -1801,6 +1860,50 @@ export const api = {
 
   getThread: (threadId: number) => request<ThreadDetail>(`/threads/${threadId}`),
 
+  createMeeting: (threadId: number, input: { url: string; title?: string; join_at?: string; reply_name?: string }) =>
+    request<Meeting>(`/threads/${threadId}/meetings`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  previewMeetingInvite: (threadId: number, invite: string, time_zone: string) =>
+    request<{ url: string; title: string; join_at: string }>(`/threads/${threadId}/meetings/invite`, {
+      method: "POST",
+      body: JSON.stringify({ invite, time_zone }),
+    }),
+  listMeetings: (threadId: number) =>
+    request<{ meetings: Meeting[] }>(`/threads/${threadId}/meetings`, { signal: AbortSignal.timeout(8000) }),
+  cancelMeeting: (threadId: number, meetingId: string) =>
+    request<Meeting>(`/threads/${threadId}/meetings/${encodeURIComponent(meetingId)}/cancel`, {
+      method: "POST", signal: AbortSignal.timeout(8000),
+    }),
+
+  // What the agent did in one turn (the newest unless one is named), read-only.
+  getThreadTrace: (threadId: number, turnId?: number | null) =>
+    request<import("./run-trace").RunTrace>(`/threads/${threadId}/trace${turnId ? `?turn_id=${turnId}` : ""}`),
+
+  // A reviewable workflow draft from one finished turn. Saves and runs nothing.
+  getWorkflowDraft: (threadId: number, turnId?: number | null) =>
+    request<import("./workflow-draft").WorkflowDraft>(`/threads/${threadId}/workflow-draft${turnId ? `?turn_id=${turnId}` : ""}`),
+
+  // Save the chosen steps of a finished turn as a workflow, switched off. The answer holds the receipt Undo needs.
+  saveWorkflow: (agentId: number, name: string, body: { thread_id: number; turn_id: number; description: string; included: number[]; inputs: import("./workflow-draft").InputChoice[]; reviewed: boolean }) =>
+    request<import("./workflow-draft").SavedWorkflow>(`/agents/${agentId}/workflows/${encodeURIComponent(name)}`, { method: "POST", body: JSON.stringify(body) }),
+  undoWorkflow: (agentId: number, name: string, revision: string) =>
+    request<void>(`/agents/${agentId}/workflows/${encodeURIComponent(name)}/undo`, { method: "POST", body: JSON.stringify({ revision }) }),
+
+  // Saved recordings of an agent ("recorded runs" to people). Switched off when saved; a run is only offered once on.
+  listRecordedRuns: (agentId: number) =>
+    request<import("./recorded-runs").RecordedRunSummary[]>(`/agents/${agentId}/workflows`),
+  getRecordedRun: (agentId: number, name: string) =>
+    request<import("./recorded-runs").RecordedRun>(`/agents/${agentId}/workflows/${encodeURIComponent(name)}`),
+  setRecordedRunEnabled: (agentId: number, name: string, enabled: boolean) =>
+    request<import("./recorded-runs").RecordedRunSummary>(`/agents/${agentId}/workflows/${encodeURIComponent(name)}/enabled`, { method: "PUT", body: JSON.stringify({ enabled }) }),
+  deleteRecordedRun: (agentId: number, name: string) =>
+    request<void>(`/agents/${agentId}/workflows/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  // The latest runs of one recorded run, newest first, each compared with its recording.
+  listRecordedRunHistory: (agentId: number, name: string) =>
+    request<import("./recorded-runs").RunHistoryItem[]>(`/agents/${agentId}/workflows/${encodeURIComponent(name)}/runs`),
+
   markThreadSeen: (threadId: number) =>
     request<void>(`/threads/${threadId}/seen`, { method: "POST" }),
 
@@ -1849,6 +1952,9 @@ export const api = {
   draftAgent: (description: string, provider?: string | null) =>
     request<AgentDraft>("/agents/draft", { method: "POST", body: JSON.stringify({ description, ...(provider ? { provider } : {}) }) }),
 
+  // After the person allowed an app from a card: the agent's other jobs that were waiting for it go on.
+  resumeJobsAfterAccess: (agentId: number, threadId: number | null) =>
+    request<{ continued: number[] }>("/team/jobs/access-granted", { method: "POST", body: JSON.stringify({ agent_id: agentId, thread_id: threadId }) }),
   // Only the fields given change; `archived` archives or restores.
   updateAgent: (agentId: number, change: Partial<AgentInput> & { archived?: boolean }) =>
     request<Agent>(`/agents/${agentId}`, { method: "PATCH", body: JSON.stringify(change) }),
@@ -1967,6 +2073,14 @@ export const api = {
   saveMemorySettings: (change: Partial<MemorySettings>) =>
     request<MemorySettings>("/memory/settings", { method: "PUT", body: JSON.stringify(change) }),
 
+  // The shared knowledge base: entries the owner writes and chooses which agents may read (BL-197).
+  knowledgeBase: () => request<KnowledgeList>("/knowledge-base"),
+  addKnowledgeEntry: (draft: KnowledgeDraft) =>
+    request<KnowledgeEntry>("/knowledge-base", { method: "POST", body: JSON.stringify(draft) }),
+  saveKnowledgeEntry: (id: number, draft: KnowledgeDraft) =>
+    request<KnowledgeEntry>(`/knowledge-base/${id}`, { method: "PUT", body: JSON.stringify(draft) }),
+  deleteKnowledgeEntry: (id: number) => request<void>(`/knowledge-base/${id}`, { method: "DELETE" }),
+
   businessProfile: () => request<BusinessProfile>("/business-profile"),
 
   // `expectedHash` is the hash of the profile that was opened; a stale one is a 409 (code profile_changed).
@@ -2071,7 +2185,7 @@ export const api = {
     }),
   getBrowserProfile: (agentId: number) =>
     request<BrowserProfileInfo>(`/agents/${agentId}/browser/profile`),
-  updateBrowserProfile: (agentId: number, payload: { action: "switch" | "reset"; mode?: BrowserProfileMode }) =>
+  updateBrowserProfile: (agentId: number, payload: { action: "switch" | "reset" | "share" | "unshare"; mode?: BrowserProfileMode }) =>
     request<{ mode: BrowserProfileMode; running?: boolean; cleared?: boolean; restarted?: boolean }>(`/agents/${agentId}/browser/profile`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -2135,7 +2249,9 @@ export const api = {
   // (at most 3); 422 skill_unavailable when one is missing or off.
   // `screenPick`: where the person pointed on their screen (Point and ask). Its `picture` must be one of
   // `attachmentIds`, else 422 invalid_screen_pick.
-  sendTurn: (threadId: number, promptText: string, attachmentIds: string[] = [], skills: string[] = [], screenPick?: ScreenPickPayload) =>
+  // `workflow`: run one of the agent's switched-on recorded runs with this message, with values for its inputs by
+  // name; 422 workflow_disabled / workflow_unavailable / invalid_input_value / input_looks_secret / unknown_input.
+  sendTurn: (threadId: number, promptText: string, attachmentIds: string[] = [], skills: string[] = [], screenPick?: ScreenPickPayload, workflow?: { name: string; inputs: Record<string, string> }) =>
     request<ThreadTurn>(`/threads/${threadId}/turns`, {
       method: "POST",
       body: JSON.stringify({
@@ -2143,6 +2259,7 @@ export const api = {
         ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
         ...(skills.length ? { skills } : {}),
         ...(screenPick ? { screen_pick: screenPick } : {}),
+        ...(workflow ? { workflow } : {}),
       }),
     }),
 

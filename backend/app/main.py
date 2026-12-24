@@ -30,6 +30,7 @@ BACKGROUND_INTERVAL_SECONDS = 30
 # How often the lease sweep looks for turns whose owner stopped. Much shorter
 # than THREAD_LEASE_SECONDS, so a dead turn is noticed soon after its lease ends.
 THREAD_SWEEP_INTERVAL_SECONDS = 15
+SUPPORT_SYNC_TICK_SECONDS = 30   # how often the automatic ticket sync timer looks for an agent that is due
 
 
 configure_logging()
@@ -147,6 +148,10 @@ async def _serving(app: FastAPI):
         asyncio.create_task(run_every(60, per_tenant(_desktop_account_job(_keep_warm_tick)))),
         # Local routines: due occurrences, starts, approvals, run limits, endings.
         asyncio.create_task(run_every(settings.ROUTINE_POLL_SECONDS, per_tenant(routines.tick))),
+        # The owner's optional 'Sync automatically' timer for support workers (off by default; opt-in polling, see the module).
+        asyncio.create_task(run_every(SUPPORT_SYNC_TICK_SECONDS, per_tenant(_desktop_account_job(_support_sync_tick)))),
+        # Dispatch scheduled meetings and recover unfinished meeting recaps.
+        asyncio.create_task(run_every(BACKGROUND_INTERVAL_SECONDS, per_tenant(_desktop_account_job(_meeting_tick)))),
         # Task board auto-dispatch, snoozed follow-up wakes, and lease recovery.
         asyncio.create_task(run_every(settings.ROUTINE_POLL_SECONDS, per_tenant(_desktop_account_job(_work_dispatcher_tick)))),
     ]
@@ -184,6 +189,8 @@ async def _serving(app: FastAPI):
     # The chat channel, before the runtime: no new turn may start from Slack while we stop.
     await slack_service.stop()
     await discord_service.stop()
+    from app.meetings.runtime import shutdown as shutdown_meetings
+    await shutdown_meetings(thread_runtime)
     # Kill this process's provider processes (and their MCP servers, which
     # share their process group) and interrupt its own turns now, rather than
     # leaving them for the lease to expire.
@@ -206,6 +213,20 @@ async def _needs_you_tick() -> None:
     from app.services.thread_runtime import runtime
 
     await service_for(runtime).tick()
+
+
+async def _support_sync_tick() -> None:
+    from app.services import support_sync_scheduler
+
+    # Like the routine scheduler: only the backend holding the scheduler lock (one per database) runs it.
+    if routine_service.scheduler.enabled:
+        await support_sync_scheduler.tick()
+
+
+async def _meeting_tick() -> None:
+    from app.meetings.runtime import recover
+
+    await recover(thread_runtime)
 
 
 async def _work_dispatcher_tick() -> None:

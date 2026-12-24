@@ -93,3 +93,17 @@ test('the connect card keeps the labels level and never offers it', () => {
   assert.equal(readGrant({ ...agent, connector_scopes: { gmail: 'read' } }, 'gmail', [acct('gmail')]).connector_scopes.gmail, 'read');
   assert.equal(readGrant({ ...agent, connector_scopes: { github: 'labels' } }, 'github', [acct('github')]).connector_scopes.github, 'read'); // only Gmail has it
 });
+
+test('a write request raises the level only on that card and keeps the chosen account', () => {
+  assert.equal(parseAppConnection(data).level, 'read');
+  assert.equal(parseAppConnection({ ...data, level: 'write' }).level, 'write');
+  assert.equal(stepFor('needs_access', [acct('github')], { github: 'read' }, 'github', 'write'), 'allow');
+  assert.equal(stepFor('ready', [acct('github')], { github: 'write' }, 'github', 'write'), 'continue');
+  const agent = { provider: 'claude', connector_scopes: { github: 'read' }, connector_account_scopes: { github: ['g1'] } };
+  const accounts = [acct('github', 'ACTIVE', 'g1'), acct('github', 'ACTIVE', 'g2')];
+  const grant = readGrant(agent, 'github', accounts, null, 100, 'write');
+  assert.deepEqual(grant.connector_scopes, { github: 'write' });
+  assert.deepEqual(grant.connector_account_scopes, { github: ['g1'] });
+  assert.equal(readGrant(agent, 'github', accounts).connector_scopes.github, 'read');
+  assert.match(continueText('github', 'write'), /make changes/);
+});

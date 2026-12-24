@@ -105,9 +105,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
       - name: Install audio validation runtime
-        # Bounded: a slow apt mirror used to hold this step for 13+ minutes. Each attempt is capped,
-        # a stalled attempt is retried on a fresh connection, and the whole step fails at 6 minutes.
-        timeout-minutes: 6
+        # apt may need several minutes to fetch ffmpeg and its system libraries on a cold runner.
+        # Keep each attempt bounded and allow all three attempts to finish before failing the step.
+        timeout-minutes: 15
         run: |
           if ! command -v ffprobe >/dev/null; then
             APT="-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=60"
@@ -247,9 +247,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: backend/uv.lock
       - name: Install audio validation runtime
-        # Bounded: a slow apt mirror used to hold this step for 13+ minutes. Each attempt is capped,
-        # a stalled attempt is retried on a fresh connection, and the whole step fails at 6 minutes.
-        timeout-minutes: 6
+        # apt may need several minutes to fetch ffmpeg and its system libraries on a cold runner.
+        # Keep each attempt bounded and allow all three attempts to finish before failing the step.
+        timeout-minutes: 15
         run: |
           if ! command -v ffprobe >/dev/null; then
             APT="-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o DPkg::Lock::Timeout=60"

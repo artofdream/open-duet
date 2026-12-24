@@ -36,7 +36,7 @@ PAGE_LIMIT, AGENT_TOOLKIT_LIMIT, WINDOW_SECONDS = 30, 60, 60.0
 CONFIRM_TTL_SECONDS = 120
 CONFIRM_MAX = 200
 # Tools that record in this app's own database or files rather than at the app: never reachable from a page.
-_NOT_FOR_PAGES = {"triage_mark", "lesson_propose", "sent_replies", "label_apply", "label_list"}
+_NOT_FOR_PAGES = {"triage_mark", "lesson_propose", "sent_replies", "label_apply", "label_list", "ticket_close", "ticket_classify"}
 
 
 class RpcError(Exception):

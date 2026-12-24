@@ -1696,7 +1696,9 @@ async def accept_app_event(
     try:
         if event.get("kind") == "status":
             return await _accept_status_event(db, event, owner_id)
-        return await _accept_mail_event(db, event, now, owner_id)
+        result = await _accept_mail_event(db, event, now, owner_id)
+        _wake_ticket_sync(result)
+        return result
     except Exception:
         await db.rollback()
         key = hashlib.sha256(f"{event.get('trigger_id')}:{event.get('event_id')}".encode()).hexdigest()
@@ -1709,6 +1711,16 @@ async def accept_app_event(
         logger.exception("a new-mail event kept failing and was dropped", route=route_id)
         await _drop_poison(db, event, now, owner_id)
         return {"outcome": "dropped_poison", "run_id": None}
+
+
+def _wake_ticket_sync(result: dict) -> None:
+    """A new-mail event for a support worker also refreshes its tickets (reads only, debounced, failure-safe)."""
+    try:
+        from app.services import support_auto
+        from app.services.thread_runtime import runtime
+        support_auto.on_mail_event(runtime, result.get("agent_id"), result.get("outcome"))
+    except Exception:  # noqa: BLE001  never let the ticket refresh break event handling
+        logger.exception("could not start the ticket refresh")
 
 
 async def _drop_poison(db: AsyncSession, event: dict, now: datetime, owner_id: str | None) -> None:
@@ -1735,8 +1747,10 @@ async def _find_trigger(db: AsyncSession, event: dict, owner_id: str | None) -> 
 async def _accept_mail_event(db: AsyncSession, event: dict, now: datetime, owner_id: str | None) -> dict:
     await begin_write(db)
 
+    seen: dict = {}
+
     def done(outcome: str, run_id: int | None = None) -> dict:
-        return {"outcome": outcome, "run_id": run_id}
+        return {"outcome": outcome, "run_id": run_id, "agent_id": seen.get("agent_id")}
 
     # 1. The trigger. An unknown or removed one has no row to count against: it is only dropped.
     trigger = await _find_trigger(db, event, owner_id)
@@ -1753,6 +1767,7 @@ async def _accept_mail_event(db: AsyncSession, event: dict, now: datetime, owner
         _count(day, "unrouted")
         await db.commit()
         return done("unrouted")
+    seen["agent_id"] = agent.id
     _count(day, "received")
     # 2. De-duplicate by the hash of the event id, remembered for a week. A dropped event is remembered too, so a
     # retry of it is a duplicate and not a second chance.

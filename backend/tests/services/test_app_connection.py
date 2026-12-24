@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import delete, select
 
 from app import composio_tools
-from app.db.models import Event
+from app.db.models import Agent, Event
 from app.db.models.user_credential import UserCredential
 from app.services import agent_store, app_connection, composio_policy
 from app.services.provider_adapter import TurnOutcome
@@ -158,3 +158,16 @@ async def test_the_setting_request_records_a_card_only_for_gmail_agents_and_chan
     async with sessions() as db:
         events = (await db.execute(select(Event).where(Event.type == setting_request.EVENT))).scalars().all()
     assert events == []  # no Gmail access: no card
+
+
+async def test_asking_to_change_needs_the_person_even_when_reading_is_allowed(world, fake, sessions):
+    runtime, engine, agent = world  # the agent may only read github
+    fake.accounts.append(active("github", "ca_h"))
+    async with sessions() as db:
+        await agent_store.update_agent(db, agent.id, connector_scopes={"github": "read"}, connector_account_scopes={"github": ["ca_h"]})
+    seen = await connect(world, {"app": "github", "level": "write"})
+    assert seen["answer"]["state"] == "needs_access" and "make changes" in seen["answer"]["next"]
+    (card,) = await cards(sessions)
+    assert card["level"] == "write"
+    async with sessions() as db:
+        assert (await db.get(Agent, agent.id)).connector_scopes == {"github": "read"}  # asking grants nothing

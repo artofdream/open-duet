@@ -54,6 +54,7 @@ import { AgentEditorFooter } from "./agents/AgentEditorFooter";
 import { ConnectedAppsSection } from "./agents/ConnectedAppsSection";
 import { ShadowResultsPanel } from "./agents/ShadowResultsPanel";
 import { WorkerLabelsPanel } from "./agents/WorkerLabelsPanel";
+import { TicketsPanel } from "./agents/TicketsPanel";
 import { HistoryLearningPanel, LessonsPanel } from "./agents/HistoryLearningPanel";
 import { filterAgents, shouldShowAgentSearch, unavailableEnginesInUse } from "./agents/agent-list";
 import { draftSignature } from "./agents/draft-state";
@@ -1245,6 +1246,7 @@ export function AgentsPanel({
                           setOriginalDraft((current) => current ? { ...current, connector_shares } : current);
                         }}
                       />
+                      <TicketsPanel agentId={draft.id} connectorScopes={draft.connector_scopes} isSupportWorker={agents.find((a) => a.id === draft.id)?.is_support_worker === true} />
                       <WorkerLabelsPanel agentId={draft.id} connectorScopes={draft.connector_scopes} />
                       <HistoryLearningPanel agentId={draft.id} connectorScopes={draft.connector_scopes} />
                       <LessonsPanel agentId={draft.id} connectorScopes={draft.connector_scopes} />

@@ -1,6 +1,6 @@
 {
   "name": "suparagent-desktop",
-  "version": "0.8.15",
+  "version": "0.8.16",
   "private": true,
   "description": "Suparagent desktop app: an Electron window around the local backend. Runs from a source checkout or installed.",
   "main": "main.js",

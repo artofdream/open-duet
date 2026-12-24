@@ -60,11 +60,8 @@ VIEWPORT_PRESETS = {
 
 
 def fill_viewport(panel_w: int, panel_h: int) -> tuple[int, int]:
-    """Scale CSS panel dimensions so width is at least desktop 1280 and height matches aspect ratio."""
-    w = max(1280, min(2560, int(panel_w)))
-    ratio = panel_h / max(1, panel_w)
-    h = max(400, min(2160, round(w * min(2.0, ratio))))
-    return w, h
+    """Use the actual panel size so text remains readable on narrow sidebars."""
+    return max(100, min(3840, int(panel_w))), max(100, min(2160, int(panel_h)))
 
 
 def state_folder(state_root: Path, agent_id: int) -> Path:
@@ -132,13 +129,47 @@ def _record_port(path: Path) -> int | None:
         port, pid = int(record["port"]), int(record["pid"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
+    if pid <= 0 or not 0 < port < 65536:
+        return None
+    if os.name == "nt":
+        return port if windows_pid_alive(pid) else None
     try:
         os.kill(pid, 0)
     except PermissionError:
         pass
     except OSError:
         return None
-    return port if 0 < port < 65536 else None
+    return port
+
+
+def windows_pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        # Windows does not support the POSIX os.kill(pid, 0) existence check;
+        # it raises WinError 87 even for a live process. Verify the recorded
+        # Chrome process through the kernel instead, or the Browser viewer
+        # treats every running instance as stale and gets stuck reconnecting.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # Access denied still means the PID exists.
+        try:
+            exit_code = wintypes.DWORD()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value == 259:
+                return True
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    return False
 
 
 def debug_port(folder: Path) -> int | None:
@@ -149,6 +180,11 @@ def debug_port(folder: Path) -> int | None:
         if port is not None:
             return port
     return None
+
+
+def ui_debug_port(folder: Path) -> int | None:
+    """The persistent browser opened for the person's Browser workspace, if it is running."""
+    return _record_port(folder / "cdp-ui.json")
 
 
 def _page_ws(port: int, target_id: str) -> str | None:
@@ -277,6 +313,10 @@ def translate(message: object, size: tuple[int, int], check_url: Callable[[str],
             buttons = message.get("buttons")
             if isinstance(buttons, int) and not isinstance(buttons, bool) and 0 <= buttons <= 7:
                 params["buttons"] = buttons
+        elif isinstance(message.get("buttons"), int) and 0 <= message["buttons"] <= 7:
+            params["buttons"] = message["buttons"]
+            if message["buttons"]:
+                params["button"] = button
         return "Input.dispatchMouseEvent", params
     if kind == "key":
         key, action, mods = message.get("key"), message.get("a"), message.get("mods", 0)
@@ -291,6 +331,8 @@ def translate(message: object, size: tuple[int, int], check_url: Callable[[str],
             params = {"type": "keyDown" if action == "down" else "keyUp", "key": key, "modifiers": mods}
             if action == "down" and not mods & 6:  # no text for Ctrl or Meta combinations
                 params["text"] = key
+            elif mods & 6 and key.isascii() and key.isalnum():
+                params["windowsVirtualKeyCode"] = ord(key.upper())
             return "Input.dispatchKeyEvent", params
         return None
     if kind == "text":
@@ -378,14 +420,16 @@ class Session:
             w, h = fill_viewport(*self.panel_size)
         else:
             w, h = WIDTH, HEIGHT
+        # Change the CSS viewport, not the pinch scale (which cannot zoom out
+        # on desktop pages). The canvas maps clicks back to these CSS pixels.
+        scale = max(self.zoom, w / 4096, h / 4096)
+        w, h = round(w / scale), round(h / scale)
         await self.command("Emulation.setDeviceMetricsOverride", {
             "width": w,
             "height": h,
             "deviceScaleFactor": 1,
-            "mobile": w < 600,
+            "mobile": False,
         })
-        if self.zoom != 1.0:
-            await self.command("Emulation.setPageScaleFactor", {"pageScaleFactor": self.zoom})
         if (w, h) != self.size:
             self.size = (w, h)
             await self.client.send_text(json.dumps({"t": "size", "w": w, "h": h}))
@@ -404,7 +448,7 @@ class Session:
             if self.download_dir is not None:
                 self.download_dir.mkdir(parents=True, exist_ok=True)
                 prune_folder(self.download_dir, max_age=DOWNLOAD_TTL_SECONDS, max_bytes=DOWNLOAD_MAX_BYTES)
-                await self.command("Page.setDownloadBehavior", {"behavior": "allowAndName", "downloadPath": str(self.download_dir)})
+                await self.command("Browser.setDownloadBehavior", {"behavior": "allowAndName", "downloadPath": str(self.download_dir), "eventsEnabled": True})
 
     async def stop(self) -> None:
         try:
@@ -510,15 +554,15 @@ class Session:
             if isinstance(backend_node_id, int):
                 await self.client.send_text(json.dumps({"t": "fileChooser", "mode": mode, "backendNodeId": backend_node_id}))
             return
-        if method == "Page.downloadWillBegin":
+        if method in ("Page.downloadWillBegin", "Browser.downloadWillBegin"):
             guid = params.get("guid")
             suggested = params.get("suggestedFilename") or "download"
             if isinstance(guid, str):
                 self.downloads_by_guid[guid] = str(suggested)
             return
-        if method == "Page.downloadProgress":
+        if method in ("Page.downloadProgress", "Browser.downloadProgress"):
             guid = params.get("guid")
-            if isinstance(guid, str) and params.get("state") == "completed":
+            if isinstance(guid, str) and guid in self.downloads_by_guid and params.get("state") == "completed":
                 file_name = self.downloads_by_guid.pop(guid, guid)
                 if self.download_dir is not None:  # keep the folder bounded while a long session downloads
                     prune_folder(self.download_dir, max_age=DOWNLOAD_TTL_SECONDS, max_bytes=DOWNLOAD_MAX_BYTES)
@@ -621,8 +665,7 @@ class Session:
             factor = message.get("factor")
             if isinstance(factor, (int, float)) and not isinstance(factor, bool):
                 self.zoom = max(0.25, min(5.0, float(factor)))
-                await self.command("Emulation.setPageScaleFactor", {"pageScaleFactor": self.zoom})
-                await self._send_viewport()
+                await self.apply_viewport()
             return None
         outcome = translate(message, self.size, self.check_url)
         if isinstance(outcome, str):
@@ -641,6 +684,8 @@ async def serve(websocket, port: int, valid: Callable[[], Awaitable[bool]], chec
         send_bytes = staticmethod(websocket.send_bytes)
 
     desired_target_id: list[str | None] = [None]
+    preferences = None
+    last_tabs = None
 
     while True:
         target_id = desired_target_id[0]
@@ -652,15 +697,23 @@ async def serve(websocket, port: int, valid: Callable[[], Awaitable[bool]], chec
         switch_requested = asyncio.Event()
 
         async def emit_tabs() -> None:
+            nonlocal last_tabs
             pages = await list_pages(port)
             if not pages:
                 return
+            # Chrome lists the foreground target first, including popups and
+            # tabs activated by the agent outside the viewer.
+            if not switch_requested.is_set() and pages[0]["id"] != active_id and desired_target_id[0] == active_id:
+                desired_target_id[0] = pages[0]["id"]
+                switch_requested.set()
             current_id = desired_target_id[0] or active_id
             payload = [
                 {**page, "active": (page["id"] == current_id) if current_id else (idx == 0)}
                 for idx, page in enumerate(pages)
             ]
-            await websocket.send_text(json.dumps({"t": "tabs", "tabs": payload}))
+            if payload != last_tabs:
+                await websocket.send_text(json.dumps({"t": "tabs", "tabs": payload}))
+                last_tabs = payload
 
         async def handle_tab(message: dict) -> str | None:
             action = message.get("action")
@@ -704,21 +757,25 @@ async def serve(websocket, port: int, valid: Callable[[], Awaitable[bool]], chec
         async with websockets.connect(url, max_size=8 * 1024 * 1024, open_timeout=5, origin=None, proxy=None) as cdp:
             session = Session(cdp, Client, check_url, view_only=view_only, on_tabs=emit_tabs, on_tab=handle_tab, download_dir=download_dir)
             await session.start()
+            if preferences and not view_only:
+                session.panel_size, session.viewport_setting, session.zoom = preferences
+                await session.apply_viewport()
             await session.enable_extras()
             try:
                 await session.request_nav_history()
             except Exception:  # noqa: BLE001
                 pass
 
-            async def initial_tabs():
-                try:
+            async def follow_tabs():
+                while not switch_requested.is_set():
                     await emit_tabs()
-                except Exception:  # noqa: BLE001
-                    pass
+                    await asyncio.sleep(1)
 
             async def from_chrome():
                 async for raw in cdp:
                     await session.on_chrome(raw)
+                if not switch_requested.is_set():
+                    await emit_tabs()
 
             async def from_client():
                 while True:
@@ -744,7 +801,8 @@ async def serve(websocket, port: int, valid: Callable[[], Awaitable[bool]], chec
             async def wait_switch():
                 await switch_requested.wait()
 
-            tab_task = asyncio.create_task(initial_tabs())
+            desired_target_id[0] = active_id
+            tab_task = asyncio.create_task(follow_tabs())
             tasks = [asyncio.create_task(fn()) for fn in (from_chrome, from_client, revalidate, wait_switch)]
             try:
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -752,6 +810,7 @@ async def serve(websocket, port: int, valid: Callable[[], Awaitable[bool]], chec
                 for task in (*tasks, tab_task):
                     task.cancel()
                 await asyncio.gather(*tasks, tab_task, return_exceptions=True)
+                preferences = session.panel_size, session.viewport_setting, session.zoom
                 await session.stop()
         if not switch_requested.is_set():
             return

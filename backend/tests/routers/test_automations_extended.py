@@ -73,6 +73,15 @@ async def agents(sessions, owner):
         return a1, a2
 
 
+@pytest.fixture
+async def stop_webhook_workers(scheduler, rt):
+    yield
+    # Webhook acceptance kicks the routine scheduler in the background. Stop
+    # its pass and any fake turn before ext_cleanup deletes the routine rows.
+    await scheduler.shutdown(timeout=5)
+    await rt.shutdown()
+
+
 async def test_routine_filters_bulk_pause_duplicate_move_and_cancel(api, agents):
     a1, a2 = agents
     future = (datetime.now(UTC) + timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
@@ -159,7 +168,7 @@ async def test_routine_filters_bulk_pause_duplicate_move_and_cancel(api, agents)
     assert any(ev["routine_id"] == r2["id"] and ev["agent_id"] == a2.id and ev["duration_minutes"] == 60 for ev in cal["events"])
 
 
-async def test_webhook_filters_attempts_and_test_fire(api, agents):
+async def test_webhook_filters_attempts_and_test_fire(api, agents, stop_webhook_workers):
     a1, _ = agents
     r = (
         await api.post(

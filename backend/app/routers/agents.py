@@ -371,11 +371,13 @@ async def _check_connector_scopes(rt: ThreadRuntime, scopes: dict | None, provid
 
 
 async def _check_connector_account_scopes(rt: ThreadRuntime, account_scopes: dict | None,
-                                          app_scopes: dict | None) -> dict[str, list[str]]:
+                                          app_scopes: dict | None, stored: dict | None = None) -> dict[str, list[str]]:
     """Validate exact account IDs against this owner's active Composio links.
 
     Account IDs are the authority; aliases are mutable labels and are never
-    accepted as grants. An empty map denies all accounts.
+    accepted as grants. An empty map denies all accounts. An ID the agent already
+    had (`stored`) that is no longer connected is dropped, not refused: it grants
+    nothing, and refusing it would block every later change to the agent's access.
     """
     from app.services import composio_bridge, composio_service
 
@@ -402,9 +404,15 @@ async def _check_connector_account_scopes(rt: ThreadRuntime, account_scopes: dic
     except composio_service.UserError as exc:
         raise _error(exc.status, exc.code, exc.message) from None
     active = {(account.toolkit, account.id) for account in accounts if account.status == "ACTIVE"}
-    if any((app, account_id) not in active for app, ids in requested.items() for account_id in ids):
+    had = composio_bridge.accounts_for(stored)
+    if any((app, account_id) not in active and account_id not in had.get(app, [])
+           for app, ids in requested.items() for account_id in ids):
         raise bad
-    return dict(sorted(requested.items()))
+    # Only IDs Composio no longer lists go. One that is listed but expired stays: the
+    # person can renew it, and every call checks that it is active anyway.
+    listed = {(account.toolkit, account.id) for account in accounts}
+    kept = {app: [i for i in ids if (app, i) in listed] for app, ids in requested.items()}
+    return {app: ids for app, ids in sorted(kept.items()) if ids}
 
 
 def _settle_connector_shares(agent, changes: dict, seeds: dict | None = None) -> dict:
@@ -611,6 +619,25 @@ async def update_agent(
     return await _apply_update(agent_id, payload, request, rt)
 
 
+@router.post("/{agent_id}/gmail-drafts", response_model=AgentResponse)
+async def allow_gmail_drafts(agent_id: int, request: Request, rt: ThreadRuntime = Depends(get_runtime)):
+    """The owner's click on the "Allow drafts" card in the Tickets chat (setting_request.py, gmail_drafts): raise THIS agent's
+    Gmail level from read (or labels) to write, and nothing else. Only the Gmail entry of `connector_scopes` changes; the
+    accounts, shares and every other app stay as they were, and no other agent is touched. 422 `gmail_not_allowed` when the agent
+    has no Gmail access to raise (it is never granted here). Recorded in the agent's history as a change made in chat.
+    Admin only, like any change to connected-app access."""
+    if _restricted(request):
+        raise _admin_only("Gmail drafts")
+    agent = await _agent_or_404(rt, agent_id)
+    scopes = dict(agent.connector_scopes) if isinstance(agent.connector_scopes, dict) else {}
+    if scopes.get("gmail") not in ("read", "labels", "write"):
+        raise _error(422, "gmail_not_allowed", "This agent has no Gmail access to raise. Allow Gmail for it first.")
+    if scopes["gmail"] != "write":
+        scopes["gmail"] = "write"
+        return await _apply_update(agent_id, AgentUpdateRequest(connector_scopes=scopes), request, rt, revision_source="chat")
+    return (await _with_computers(rt, [agent]))[0]
+
+
 async def _apply_update(
     agent_id: int, payload: AgentUpdateRequest, request: Request, rt: ThreadRuntime,
     *, revision_source: str = "edit", restored_from: int | None = None, share_seeds: dict | None = None,
@@ -699,7 +726,8 @@ async def _apply_update(
         await _check_connector_scopes(rt, agent.connector_scopes, changes["provider"], agent.connector_scopes)
     if account_scopes_submitted:
         changes["connector_account_scopes"] = await _check_connector_account_scopes(
-            rt, changes["connector_account_scopes"], changes.get("connector_scopes", agent.connector_scopes))
+            rt, changes["connector_account_scopes"], changes.get("connector_scopes", agent.connector_scopes),
+            agent.connector_account_scopes)
     changes = _settle_connector_shares(agent, changes, share_seeds)
     if "fallback_provider" in changes and changes["fallback_provider"] != agent.fallback_provider:
         changes.setdefault("fallback_model", None)  # the old fallback's model means nothing to the new one

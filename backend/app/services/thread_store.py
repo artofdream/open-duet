@@ -408,6 +408,22 @@ async def list_events(
     return list((await db.execute(query)).scalars())
 
 
+TRACE_EVENT_TYPES = (
+    "tool.started", "tool.completed", "approval.requested", "approval.resolved",
+    "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted",
+)
+
+
+async def list_trace_events(db: AsyncSession, thread_id: int, turn_id: int) -> list[Event]:
+    """The events a run trace reads for one turn, ascending. Nothing else is loaded."""
+    query = (
+        select(Event)
+        .where(Event.thread_id == thread_id, Event.turn_id == turn_id, Event.type.in_(TRACE_EVENT_TYPES))
+        .order_by(Event.seq)
+    )
+    return list((await db.execute(query)).scalars())
+
+
 async def get_approval(db: AsyncSession, approval_id: str) -> Approval | None:
     return await db.get(Approval, approval_id)
 

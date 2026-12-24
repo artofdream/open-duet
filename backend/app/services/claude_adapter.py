@@ -237,7 +237,7 @@ class ClaudeAdapter:
             )
         # A computer is the agent's sandbox: its turns always have tools, and
         # they are the computer's tools only.
-        host_tools = not getattr(ctx, "draft_only", False) and (app_settings.get("LOCAL_TOOLS_ENABLED") or ctx.computer is not None or ctx.team is not None)
+        host_tools = not getattr(ctx, "draft_only", False) and not getattr(ctx, "no_tools", False) and (app_settings.get("LOCAL_TOOLS_ENABLED") or ctx.computer is not None or ctx.team is not None)
         # The memory search is an MCP tool asked about like any other: the turn
         # then runs with approvals, but with the host's own tools off unless
         # they were on already.
@@ -466,10 +466,12 @@ class ClaudeAdapter:
         if ctx.images:
             extra["images"] = ctx.images
         approval_mode = ctx.approval_mode
-        if approval_mode == "approve_for_me" and any((
+        if approval_mode == "approve_for_me" and (ctx.tickets_only or ctx.builtin_apps_off or any((
             ctx.computer, ctx.browser, ctx.host_motion, ctx.team_launch,
             ctx.composio_launch, ctx.community_launch,
-        )):
+        ))):
+            # A ticket turn too: the memory server's draft tool must reach the owner's card, and the CLI's own reviewer
+            # (`--permission-mode auto`) would answer it without asking this app.
             # These tools have app-level grants and must keep reaching their
             # own approval gates. Claude's native reviewer is for local CLI
             # tools only on this app's supported path.
@@ -551,8 +553,10 @@ class ClaudeAdapter:
             return failed(
                 f"Timed out after {app_settings.get('LOCAL_TASK_TIMEOUT_SECONDS')} seconds", "timeout"
             )
-        if out.output_truncated or n.over_limit:
+        if n.over_limit:
             return failed("Claude produced more output than allowed", "output_too_large")
+        if out.output_truncated:
+            return failed("Claude stopped: its tool output passed the size limit for one run", "output_too_large")
         if final is None:
             if stderr:
                 return failed(stderr, "cli_error")

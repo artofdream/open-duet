@@ -145,7 +145,7 @@ def test_real_headless_browser_does_not_announce_itself_in_header_or_javascript(
     assert seen["user-agent"] == values["ua"]
     assert not any("Headless" in brand for brand in values["brands"])
     header_brands = [part.split(";v=")[0].strip().strip('"') for part in seen["sec-ch-ua"].split(",")]
-    assert header_brands == [brand.split("/")[0] for brand in values["brands"]], "client hints must match navigator.userAgentData"
+    assert header_brands == [brand.rsplit("/", 1)[0] for brand in values["brands"]], "client hints must match navigator.userAgentData"
     assert values["mobile"] is False
 
 

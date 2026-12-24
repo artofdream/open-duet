@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote, urlsplit
@@ -61,6 +62,19 @@ SUPPORT_REFS_SHOWN = 5
 SUPPORT_CACHE = timedelta(minutes=5)
 _BAD_RUN_STATES = frozenset({"failed", "missed", "interrupted"})
 _SETTLED_RUN_STATES = frozenset({"completed", "failed", "missed", "interrupted"})
+
+
+def _failure_title(issue: dict) -> str:
+    """A health-scan issue, led by the tool that failed."""
+    title, tool = issue["title"], issue.get("tool")
+    if not tool:
+        return title
+    # "mcp:memory.support_ticket_draft_reply" and "mcp__composio__gmail_fetch_emails" read as their last part.
+    name = re.split(r"__|[:.]", tool)[-1].replace("_", " ")
+    if "structured error response" in title:
+        # Nothing readable was recovered from the error, so say only what is known.
+        return f"{name} keeps failing"
+    return f"{name}: {title}"
 
 
 @dataclass(frozen=True)
@@ -226,7 +240,7 @@ async def collect(db, owner_id: str, *, now: datetime, engines: list[dict],
     repeated.sort(key=lambda i: (sentinel._SEVERITY_ORDER.get(i.get("severity"), 3), -i.get("count", 0)))
     for issue in repeated[:REPEATED_FAILURES_SHOWN]:
         items.append(Item("repeated_failure", f"repeated_failure:{issue['sig']}",
-                          _clip(issue["title"], 120), f"{issue['count']} times in the last day",
+                          _clip(_failure_title(issue), 120), f"{issue['count']} times in the last day",
                           issue.get("thread_id"), _aware(issue["last_at"])))
 
     items.sort(key=lambda i: (KIND_ORDER[i.kind], -i.at.timestamp()))
@@ -336,7 +350,13 @@ async def collect_providers(db, owner_id: str, lead_id: int | None, *, now: date
         from app.services.composio_bridge import accounts_for
         scopes = agent.connector_scopes if agent and isinstance(agent.connector_scopes, dict) else {}
         account_ids = accounts_for(agent.connector_account_scopes).get(app, []) if agent else []
-        if agent is None or not composio_tools.allows(scopes.get(app), "read") or not account_ids:
+        if agent is None:
+            continue
+        if not composio_tools.allows(scopes.get(app), "read"):
+            sources[source] = "no_access"
+            continue
+        if not account_ids:
+            sources[source] = "no_account"
             continue
         tool = composio_tools.BY_NAME[name]
         if source == "calendar":
@@ -353,8 +373,9 @@ async def collect_providers(db, owner_id: str, lead_id: int | None, *, now: date
             sources[source] = "failed"
             continue
         if result.get("error") or not isinstance(result.get("result"), list):
-            sources[source] = "unavailable" if result.get("code") in {
-                "not_configured", "not_connected", "account_required", "unknown_account"} else "failed"
+            sources[source] = {"not_configured": "unavailable", "not_connected": "disconnected",
+                               "unknown_account": "disconnected", "account_required": "choose_account"
+                               }.get(result.get("code"), "failed")
             continue
         rows = result["result"][:30]
         sources[source] = "partial" if result.get("next_page_token") or result.get("truncated") else "available"
@@ -515,7 +536,8 @@ class NeedsYou:
         key = (self.owner_id, lead_id, json.dumps(scopes, sort_keys=True),
                json.dumps(account_scopes, sort_keys=True), zone.key, local_day(now, zone))
         def unknown(sources):
-            return any(scopes.get(app) in {"read", "labels", "write"} and sources[source] in {"failed", "unavailable", "partial"}
+            return any(scopes.get(app) in {"read", "labels", "write"} and sources[source] in {
+                           "failed", "unavailable", "partial", "no_account", "disconnected", "choose_account"}
                        for source, app in (("gmail", "gmail"), ("calendar", "googlecalendar")))
         cached = self._provider_cache
         if (not force_refresh and cached and cached[0] == key

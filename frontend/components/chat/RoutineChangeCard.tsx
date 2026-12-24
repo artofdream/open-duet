@@ -9,6 +9,7 @@ import { ApiError, api, type Agent, type Routine, type Thread } from "@/lib/api"
 import {
   automationHumanStatus,
   automationSentence,
+  isRunInProgress,
   statusLine,
 } from "@/lib/automations";
 import { cn } from "@/lib/cn";
@@ -71,6 +72,22 @@ export function RoutineChangeCard({
       alive = false;
     };
   }, [item.routineId, item.action, item.paused]);
+
+  // While a run is going, keep the card current, so it shows the run and offers Run now again when it ends.
+  const run = routine?.latest_run;
+  const running = isRunInProgress(run);
+  useEffect(() => {
+    if (!running || !item.routineId) return;
+    let alive = true;
+    const timer = setInterval(() => {
+      if (document.hidden) return;
+      api.getRoutine(item.routineId).then((r) => { if (alive) setRoutine(r); }, () => {});
+    }, 5000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [running, item.routineId]);
 
   useEffect(() => {
     if (!editing || threads.length > 0) return;
@@ -158,7 +175,10 @@ export function RoutineChangeCard({
       setRoutine(updated);
       toast(`Started “${routine.name}”`);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not trigger routine.");
+      // Someone or something started it first: show that run instead of an error.
+      const latest = await api.getRoutine(routine.id).catch(() => null);
+      if (latest && isRunInProgress(latest.latest_run)) setRoutine(latest);
+      else setError(err instanceof ApiError ? err.message : "Could not trigger routine.");
     } finally {
       setBusy(false);
     }
@@ -271,14 +291,20 @@ export function RoutineChangeCard({
           )}
           {routine && (
             <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void runNow()}
-                className={ACTION_BTN}
-              >
-                Run now
-              </button>
+              {running && run?.thread_id ? (
+                <Link href={`/chat?thread=${run.thread_id}`} className={cn(ACTION_BTN, "text-accent")}>
+                  View run
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy || running}
+                  onClick={() => void runNow()}
+                  className={ACTION_BTN}
+                >
+                  Run now
+                </button>
+              )}
               <span aria-hidden="true">·</span>
               <button
                 type="button"

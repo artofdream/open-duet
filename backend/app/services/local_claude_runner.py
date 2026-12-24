@@ -78,15 +78,11 @@ _NOT_FOUND_DESKTOP = (
     "Claude CLI not found. Install Claude Code, or choose its executable in Settings, "
     "then choose Check again."
 )
-
-# stream-json repeats the answer (deltas, snapshots, final result) and adds
-# bookkeeping events, so the raw stream is allowed to be larger than the text
-# it carries. The text itself is capped separately, at LOCAL_MAX_OUTPUT_BYTES.
-RAW_STREAM_SIZE_FACTOR = 8
 # Binary results do not count as answer text, but the wire still has finite
 # limits so an unfinished or repeated image cannot exhaust the backend.
 MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024
 MAX_RAW_STREAM_BYTES = 256 * 1024 * 1024
+MAX_STDERR_BYTES = 8 * 1024 * 1024
 
 
 def _stream_text_bytes(line: bytes) -> int:
@@ -418,7 +414,7 @@ def run_blocking(
             if not chunk:
                 return
             total += len(chunk)
-            if total > max_output_bytes:
+            if total > (max_output_bytes if fatal_on_overflow else min(max_output_bytes, MAX_STDERR_BYTES)):
                 if fatal_on_overflow:
                     state["truncated"] = True
                     _kill_tree(proc)
@@ -704,7 +700,8 @@ def _run_blocking(
         stdin_text=user_message_line(prompt, images) if tools or images else prompt,
         cwd=workspace_dir() if workspace is None else workspace,
         timeout_seconds=app_settings.get("LOCAL_TASK_TIMEOUT_SECONDS"),
-        max_output_bytes=app_settings.get("LOCAL_MAX_OUTPUT_BYTES") * RAW_STREAM_SIZE_FACTOR,
+        # The answer text is capped by the caller's normalizer, not here.
+        max_output_bytes=MAX_RAW_STREAM_BYTES,
         on_stdout_line=on_stdout_line,
         control=control,
         keep_stdin_open=tools if control is not None else None,

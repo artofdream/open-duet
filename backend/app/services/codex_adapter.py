@@ -65,7 +65,7 @@ from app.services.provider_adapter import (
     TurnContext,
     TurnOutcome,
 )
-from app.services.stdio_rpc import RpcClosed, RpcError, StdioRpc
+from app.services.stdio_rpc import TURN_STREAM_LIMIT_BYTES, RpcClosed, RpcError, StdioRpc
 from app.services.thread_store import cap_tool_output
 from app.services.turn_clock import TurnClock
 
@@ -78,8 +78,6 @@ INTERRUPT_GRACE_SECONDS = 3.0
 STEER_TIMEOUT_SECONDS = 10.0
 MODEL_LIST_TIMEOUT_SECONDS = 8.0
 MODEL_CACHE_SECONDS = 600.0
-RAW_STREAM_SIZE_FACTOR = 8
-
 NOT_FOUND = (
     "Codex CLI not found. Install it (npm install -g @openai/codex), run `codex login`, "
     "or set LOCAL_CODEX_CLI_PATH to the full path of the codex executable."
@@ -434,8 +432,8 @@ class _CodexTurn:
     def __post_init__(self) -> None:
         self.computer = self.ctx.computer
         # A computer is the agent's sandbox: its turns always have tools, and they are the computer's.
-        self.tools = bool(app_settings.get("LOCAL_TOOLS_ENABLED")) or self.computer is not None
-        self.mode = self.ctx.approval_mode or "ask"
+        self.tools = not getattr(self.ctx, "no_tools", False) and (bool(app_settings.get("LOCAL_TOOLS_ENABLED")) or self.computer is not None)
+        self.mode = "plan" if getattr(self.ctx, "no_tools", False) else self.ctx.approval_mode or "ask"
         has_gated_mcp = (self.ctx.team_launch is not None or self.ctx.composio_launch is not None
                          or self.ctx.browser is not None or self.ctx.host_motion is not None
                          or self.ctx.community_launch is not None)
@@ -464,7 +462,7 @@ class _CodexTurn:
             self.rpc = await StdioRpc.spawn(
                 [str(self.exe), "app-server"],
                 cwd=str(self.workspace),
-                max_bytes=self.max_text * RAW_STREAM_SIZE_FACTOR,
+                max_bytes=TURN_STREAM_LIMIT_BYTES,
                 sandbox=True,
                 sandbox_writable=turn_sandbox.mailbox_mounts((
                     self.ctx.team_launch, self.ctx.memory_launch, self.ctx.pages_launch, self.ctx.checkback_launch, self.ctx.chrome_launch, self.ctx.composio_launch, self.ctx.community_launch,
@@ -564,6 +562,8 @@ class _CodexTurn:
                 "command": launch.command, "args": list(launch.args), "env": dict(launch.env),
                 # Only the two read-only tools, and Codex does not ask about them (no card).
                 "enabled_tools": list(memory_bridge.TOOLS), "default_tools_approval_mode": "approve",
+                # The one tool that writes to Gmail (a draft) asks the owner on a card each time; the bridge refuses without that card.
+                "tools": {name: {"approval_mode": "prompt"} for name in memory_bridge.CARD_TOOLS},
             }})
             instructions = f"{instructions}\n\n{memory_bridge.TOOL_NOTE}" if instructions else memory_bridge.TOOL_NOTE
         pages = self.ctx.pages_launch
@@ -613,6 +613,16 @@ class _CodexTurn:
             }
             note = self.ctx.host_motion.prompt_note()
             instructions = f"{instructions}\n\n{note}" if instructions else note
+        if self.ctx.builtin_apps_off or getattr(self.ctx, "no_tools", False) or (self.ctx.composio_launch is not None and bool(self.ctx.composio_apps)):
+            # Codex's own app connectors (its built-in Gmail) bypass this app's account choice, share of mail and no-send
+            # rule. A turn that has this app's connected-app tools, and every ticket sort or chat, runs without them
+            # (`features.apps`, codex-cli 0.172); only the attached servers remain. Set after the computer config, which
+            # replaces `config`.
+            common.setdefault("config", {}).setdefault("features", {})["apps"] = False
+        if getattr(self.ctx, "tickets_only", False) or getattr(self.ctx, "no_tools", False):
+            # Codex's own web search could read any GitHub repository (it did, public pages, outside the owner's reference
+            # sources and the guard); a ticket turn reads GitHub only through the guarded connected-apps tools.
+            common.setdefault("config", {})["web_search"] = "disabled"
         if self.ctx.team_launch is not None:
             team_launch = self.ctx.team_launch
             common.setdefault("config", {}).setdefault("mcp_servers", {})["team"] = {
@@ -1037,11 +1047,12 @@ class _CodexTurn:
             and params.get("serverName") == community_mcp_bridge.SERVER
             and self.ctx.community_launch is not None
         )
+        memory_call = kind == "mcp" and params.get("serverName") == memory_bridge.SERVER and self.ctx.memory_launch is not None
         computer_call = kind == "mcp" and params.get("serverName") == COMPUTER_SERVER and self.computer is not None
         browser_call = kind == "mcp" and params.get("serverName") == COMPUTER_SERVER and self.ctx.browser is not None
         motion_call = kind == "mcp" and params.get("serverName") == MOTION_SERVER and self.ctx.host_motion is not None
         # Attached MCP policy decides reads versus mutations with local tools off.
-        if not (team_call or composio_call or community_call or computer_call or browser_call or motion_call) and (not self.tools or self.mode == "plan"):
+        if not (team_call or composio_call or community_call or computer_call or browser_call or motion_call or memory_call) and (not self.tools or self.mode == "plan"):
             self.rpc.respond(rid, payload(False))
             return
 
@@ -1115,6 +1126,14 @@ class _CodexTurn:
                 name, tool_input = found
                 tool = composio_bridge.PREFIX + name
                 approval_kind = "other"
+                summary = summarize_tool(tool, tool_input)
+            elif memory_call:
+                found = self._computer_call(server, text, meta)
+                if found is None or found[0] not in memory_bridge.CARD_TOOLS or self.mode == "plan":
+                    self.rpc.respond(rid, payload(False))
+                    return
+                name, tool_input = found
+                tool, approval_kind = memory_bridge.TOOL_PREFIX + name, "other"
                 summary = summarize_tool(tool, tool_input)
             elif community_call:
                 found = self._computer_call(server, text, meta)
@@ -1216,8 +1235,10 @@ class _CodexTurn:
             return failed("Local run failed unexpectedly", "runner_error")
         if self.timed_out:
             return failed(f"Timed out after {app_settings.get('LOCAL_TASK_TIMEOUT_SECONDS')} seconds", "timeout")
-        if self.over_text or (self.rpc is not None and self.rpc.over_limit):
+        if self.over_text:
             return failed("Codex produced more output than allowed", "output_too_large")
+        if self.rpc is not None and self.rpc.over_limit:
+            return failed("Codex stopped: its tool output passed the size limit for one run", "output_too_large")
         if not self.completed:
             tail = self.rpc.stderr_tail.strip() if self.rpc is not None else ""
             return failed(tail or "Codex ended without finishing the turn.", "cli_error")

@@ -1,0 +1,12 @@
+{
+  "name": "suparagent-meet-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "node setup_browser.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "playwright": "1.64.1"
+  }
+}

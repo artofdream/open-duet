@@ -17,7 +17,7 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.db.models import AgentJob, AgentJobEvent, AgentJobInbox, Event, Thread, Turn, Approval, Agent, Team
 from app.db.transactions import begin_write
-from app.services import thread_store
+from app.services import app_connection, thread_store
 from app.team import fence, service
 
 logger = get_logger(__name__)
@@ -825,6 +825,64 @@ class Jobs:
         for row in rows:
             await self.cancel(row.id)
         return rows[0].current_turn_id or 0 if rows else None
+
+    async def access_granted(self, agent_id, *, except_thread=None):
+        """The person allowed an app from a card: continue this agent's other jobs that stopped to ask
+        for exactly that access. What the agent may now use is read from the database, never from the
+        caller. Returns the ids of the jobs continued."""
+        async with self.rt.session() as db:
+            agent = await db.get(Agent, agent_id)
+            if agent is None or agent.owner_id != self.rt.owner_id or agent.archived_at is not None:
+                return []
+            levels = agent.connector_scopes if isinstance(agent.connector_scopes, dict) else {}
+            accounts = agent.connector_account_scopes if isinstance(agent.connector_account_scopes, dict) else {}
+            parked = list((await db.execute(select(AgentJob).where(
+                AgentJob.owner_id == self.rt.owner_id, AgentJob.assignee_agent_id == agent_id, AgentJob.status == 'needs_input',
+                AgentJob.question.is_not(None), AgentJob.reply != 'wait').order_by(AgentJob.id))).scalars())
+            ready = []
+            for job in parked:
+                if job.assignee_thread_id is None or job.assignee_thread_id == except_thread:
+                    continue  # the card in that conversation continues it itself
+                asked = await db.scalar(select(Event.data).where(Event.thread_id == job.assignee_thread_id,
+                    Event.type == app_connection.EVENT).order_by(Event.id.desc()).limit(1))
+                if not asked or asked.get('state') == 'ready':
+                    continue
+                app, level = asked.get('app'), levels.get(asked.get('app'))
+                if level and accounts.get(app) and (asked.get('level') != 'write' or level == 'write'):
+                    ready.append((job.id, app))
+        return [job_id for job_id, app in ready if await self._continue_parked(job_id, app)]
+
+    async def _continue_parked(self, job_id, app):
+        async with self.rt.session() as db:
+            await begin_write(db)
+            row = await db.get(AgentJob, job_id, with_for_update=True)
+            if row is None or row.status != 'needs_input' or not row.question:
+                return False
+            question, row.question, row.status, row.current_turn_id = row.question, None, 'running', None
+            row.last_activity_at = service.now()
+            event(db, row, 'access_granted', {'app': app})
+            thread_id, mode, origin = row.assignee_thread_id, row.approval_mode, row.origin_kind
+            await db.commit()
+        text = (f'Harness message, not from the person. The person has now allowed the {app} access you asked for. '
+                'This approves nothing else. Continue your job.')
+        try:
+            turn = await self.rt.send_turn(thread_id, text, approval_mode=mode, team_origin=origin, internal=True)
+        except Exception as exc:  # noqa: BLE001  (the thread is busy or the engine is down: leave it asking)
+            logger.warning('parked job could not continue', job_id=job_id, error=exc.__class__.__name__)
+            async with self.rt.session() as db:
+                await begin_write(db)
+                row = await db.get(AgentJob, job_id, with_for_update=True)
+                if row.status == 'running' and row.current_turn_id is None:
+                    row.status, row.question = 'needs_input', question
+                    await db.commit()
+            return False
+        async with self.rt.session() as db:
+            await begin_write(db)
+            row = await db.get(AgentJob, job_id, with_for_update=True)
+            row.current_turn_id = row.assignee_turn_id = turn.id
+            await db.commit()
+        await self._finish_execution(job_id)
+        return True
 
     async def on_person_message(self, thread, turn, text):
         """A person wrote in a job's own thread while it asked a question: that

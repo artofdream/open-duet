@@ -98,13 +98,13 @@ export const AGENT_APPS: { slug: string; label: string; read: string; write: str
   {
     slug: "github", label: "GitHub",
     read: "Read your profile, repositories, issues, pull requests, commits and files, and search.",
-    write: "Also create issues, comment, and close or reopen issues. You approve each change first.",
+    write: "Also create issues, comment, close or reopen issues, start workflows, fork, commit to new campaign/ branches, and open or merge pull requests. You approve each change first.",
   },
   {
     slug: "gmail", label: "Gmail",
     read: "Search messages, read message threads, and see the connected account profile.",
     labels: "Read mail and add its own labels under Worker/. It cannot send, draft, remove, archive or delete anything.",
-    write: "Also create a plain-text draft reply in an existing thread. You approve each draft; it is never sent.",
+    write: "Also create draft replies and send plain-text email to one recipient. You approve each one first.",
   },
   {
     slug: "googlecalendar", label: "Google Calendar",

@@ -461,6 +461,10 @@ def test_ui_chromium_goes_through_the_egress_gate_with_a_minimal_env(ui_browser,
     assert oct((folder / local_browser.UI_CDP_FILE).stat().st_mode & 0o777) == "0o600"
 
 
+def test_meeting_audio_browser_flag_disables_the_web_audio_gesture_gate():
+    assert "--autoplay-policy=no-user-gesture-required" in local_browser.MEETING_AUDIO_BROWSER_FLAGS
+
+
 def test_the_ui_gate_refuses_loopback_and_metadata_targets():
     address = local_browser._UI_GATE.address()
     host, _, port = address.rpartition(":")
@@ -493,3 +497,61 @@ def test_ui_browser_refuses_to_start_when_host_execution_is_disabled(tmp_path, m
     monkeypatch.setattr(host_exec, "disabled", lambda: True)
     with pytest.raises(host_exec.HostExecutionDisabled):
         local_browser._ensure_locked(tmp_path, 9)
+
+
+def test_a_broker_that_dies_at_start_says_why(tmp_path, monkeypatch):
+    broker = tmp_path / "broken-broker"
+    broker.write_text("import a_module_that_is_not_installed\n")
+    monkeypatch.setenv(local_browser.BROKER_ENV, str(broker))
+    monkeypatch.setattr(local_browser.host_exec, "ensure_allowed", lambda *_: None)
+    browser = local_browser.LocalBrowser(tmp_path / "profiles", "agent-1", chrome="/bin/true")
+    with pytest.raises(local_browser.LocalBrowserError, match="a_module_that_is_not_installed"):
+        browser.start()
+    assert browser.runtime is None
+
+
+def test_the_browser_brokers_library_is_installed():
+    import playwright.sync_api  # noqa: F401  (desktop-image/od-browser imports it at start)
+
+
+def test_broker_reads_a_document_that_has_no_body(monkeypatch):
+    """Chrome shows a sitemap with xhtml:link entries without a <body>; waiting for one timed out."""
+    broker = _load_broker()
+    document = "https://example.com/a\n" * 2000
+
+    class NoBody:
+        def count(self):
+            return 0
+
+    class Page:
+        url = "https://example.com/sitemap.xml"
+
+        def locator(self, selector):
+            return NoBody()
+
+        def evaluate(self, script):
+            assert script == broker.DOCUMENT_TEXT
+            return document
+
+        def query_selector_all(self, selector):
+            return []
+
+        def is_closed(self):
+            return False
+
+        def wait_for_timeout(self, ms):
+            pass
+
+    browser = broker.Browser.__new__(broker.Browser)
+    browser.page = Page()
+    browser.page.frames = [browser.page]
+    browser.refs, browser.tabs, browser.dialogs = {}, {}, {}
+    browser.owner = ("turn", 0)
+    monkeypatch.setattr(browser, "start", lambda: None)
+    monkeypatch.setattr(browser, "challenged", lambda: False)
+
+    def call(name, **args):
+        return browser.run({"name": name, "args": args, "owner": "turn", "epoch": 0})["content"][0]["text"]
+
+    assert "https://example.com/a" in call("browser_snapshot")
+    assert call("browser_read", offset=22).split("\n", 1)[1] == document[22:20022]

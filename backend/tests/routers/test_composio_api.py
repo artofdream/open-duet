@@ -8,6 +8,8 @@ import pytest
 from sqlalchemy import delete, select
 
 from app.core.config import settings
+from app.db.models import Agent
+from app.services import agent_store
 from app.db.models.user_credential import UserCredential
 from app.routers import integrations
 from app.routers.agents import get_runtime as agents_runtime
@@ -411,3 +413,26 @@ async def test_connecting_an_app_does_not_give_any_agent_access(app, factory, ow
 async def test_the_catalog_is_owner_only(app, factory, composio, owner_id):
     async with client(app) as anonymous:
         assert (await anonymous.get(f"{PATH}/catalog")).status_code in (401, 403)
+
+
+async def test_disconnect_takes_the_account_out_of_every_agent(admin, composio, factory, owner_id):
+    await admin.put(f"{PATH}/key", json={"api_key": KEY})
+    for name in ("one", "two"):
+        await admin.post(f"{PATH}/connect", json={"toolkit": "gmail", "alias": name})
+    async with factory() as db:
+        both = await agent_store.create_agent(db, owner_id=owner_id, name="Both")
+        only = await agent_store.create_agent(db, owner_id=owner_id, name="Only")
+        both.connector_scopes = only.connector_scopes = {"gmail": "read"}
+        both.connector_account_scopes = {"gmail": ["ca_1", "ca_2"]}
+        only.connector_account_scopes = {"gmail": ["ca_1"]}
+        both.connector_shares = {"gmail": {"ca_1": {"percent": 50, "seed": "ab", "pins": []}}}
+        await db.commit()
+        ids = (both.id, only.id)
+
+    assert (await admin.delete(f"{PATH}/accounts/ca_1")).status_code == 204
+
+    async with factory() as db:
+        both, only = [await db.get(Agent, i) for i in ids]
+        assert both.connector_account_scopes == {"gmail": ["ca_2"]} and only.connector_account_scopes == {}
+        assert both.connector_shares == {}
+        assert only.connector_scopes == {"gmail": "read"}  # the level stays; only the account goes

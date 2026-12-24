@@ -28,6 +28,31 @@ LIST_ACCOUNTS = "list_accounts"
 CONNECT = "request_app_connection"
 SETTING = "request_setting_change"
 TRIAGE_MARK = "gmail_triage_mark"
+# Closing a support ticket with a short summary (BL-196; services/support_tickets.py). The status lives in this app only.
+TICKET_CLOSE = "support_ticket_close"
+# Sorting support mail: the worker says which review tickets need a reply (BL-196). Same local-only rules as TICKET_CLOSE.
+TICKET_CLASSIFY = "support_ticket_classify"
+# The words of the sort, one copy: the tool description, the memory-server tool and the sort prompt all use them.
+VERDICT_HELP = (
+    "needs_reply (a real person asking for help, reporting a problem, asking about the product or service, or a complaint or "
+    "refund request), needs_attention (mail the owner must act on that is NOT a customer asking for help: a vendor's API balance "
+    "or usage paused or low, a failed payment on a service the owner pays for, an account or security alert on the owner's own "
+    "accounts, an expiring domain or certificate, a legal or compliance notice, or a notice of an outage that affects customers), "
+    "waiting_on_customer (the owner already replied and the customer owes an answer) or not_support (receipts for money received, "
+    "newsletters, cold sales pitches, partnership proposals, notifications that need no action, marketing, personal chat)")
+PRIORITY_HELP = (
+    "For needs_reply and needs_attention also give a priority. For needs_reply: urgent = a data-deletion or privacy request, a "
+    "refund, chargeback or unauthorized-charge risk, a cancellation by an upset customer, an outage or a blocked paying customer, "
+    "a legal threat, or a long wait; high = a clear product problem or a paying customer waiting; normal = an ordinary question or "
+    "a request for credit, a grant or a discount; low = minor or nice to have. For needs_attention: urgent = something already "
+    "stopped or an expiry within days; high = will stop soon; normal or low otherwise.")
+READ_RULE = (
+    "If a thread's subject is generic (it starts with Re: or Fwd:, is very short, or is missing) you MUST read the thread with "
+    "gmail_fetch_thread before you give a verdict, and you may not give not_support with a reason that says the subject is unclear. "
+    "If the thread cannot be read, give needs_attention with the reason 'could not read the thread' and never stop to ask the owner.")
+# The same rule for the memory server, which has its own read-only thread tool (the connected-apps server is not mounted in a sort run).
+READ_RULE_MEMORY = READ_RULE.replace("gmail_fetch_thread", "support_ticket_read_thread")
+CLASSIFY_MAX_ITEMS = 25
 # Learning from the owner's past replies (BL-174; services/history_reader.py and services/history_learning.py). Neither
 # tool is a plain Composio call, and both are refused unless the owner turned the learning on for the account.
 SENT_REPLIES = "gmail_read_sent_replies"
@@ -317,6 +342,31 @@ TOOLS: tuple[Tool, ...] = (
                "draft_ref": _text(200, "The notes path of the draft reply you wrote for this thread.", "line"),
                "draft_text": _text(4000, "The text of that draft reply (personal details are removed before it is kept).")},
               ("thread_id", "rank", "category"), special="triage_mark"),
+    # Not a Composio tool: it only marks one support ticket resolved in this app's database and stores the summary
+    # (services/support_tickets.py). It never changes the owner's mailbox. The slug is never sent anywhere.
+    _app_read(TICKET_CLOSE, "gmail", "GMAIL_SUPPORT_TICKET_CLOSE",
+              "Close a support ticket in this app only; it does not touch Gmail (no archive, no label, no read mark). Give the "
+              "thread's ID from a Gmail lookup and a short summary of what the customer needed and how it was settled. Use it "
+              "only when the person asks you to resolve the ticket. The thread must be inside the share of mail you were given.",
+              {"thread_id": MESSAGE_ID,
+               "summary": _text(600, "Two or three sentences: what the customer asked, what was done, anything left open. No names, addresses or order numbers.")},
+              ("thread_id", "summary"), special="ticket_close"),
+    # Not a Composio tool either: it records the worker's verdict on tickets that are waiting for review. Local only.
+    _app_read(TICKET_CLASSIFY, "gmail", "GMAIL_SUPPORT_TICKET_CLASSIFY",
+              "Sort support tickets that are waiting for review, in this app only; it does not touch Gmail. For each thread give a "
+              "verdict: " + VERDICT_HELP + " and a short reason. " + PRIORITY_HELP + " " + READ_RULE +
+              " Call it once per batch of at most 25 threads. Threads outside the share of mail you were given, or not waiting for "
+              "review, are skipped.",
+              {"items": {"type": "array", "maxItems": CLASSIFY_MAX_ITEMS, "description": "One entry per thread.",
+                         "items": {"type": "object", "additionalProperties": False,
+                                   "required": ["thread_id", "verdict", "reason"],
+                                   "properties": {"thread_id": MESSAGE_ID,
+                                                  "verdict": {"type": "string", "enum": ["needs_reply", "needs_attention", "waiting_on_customer", "not_support"], "minLength": 1, "maxLength": 30},
+                                                  "reason": _text(200, "One short sentence on why. No names, addresses or order numbers."),
+                                                  "priority": {"type": "string", "enum": ["urgent", "high", "normal", "low"], "minLength": 1, "maxLength": 10,
+                                                               "description": "Required for needs_reply and needs_attention."},
+                                                  "priority_reason": _text(200, "One short line on why this priority. No names, addresses or order numbers.")}}}},
+              ("items",), special="ticket_classify"),
     # Reads, on the server, the next batch of the owner's past replies in their support mail: short redacted pairs, no ids.
     _app_read(SENT_REPLIES, "gmail", "GMAIL_READ_SENT_REPLIES",
               "Read the next batch (at most 30 threads) of the owner's past replies in their support mail, as short redacted pairs "
@@ -492,19 +542,22 @@ CONNECT_TOOL = {
                     "yourself access. The answer's state is needs_key, needs_connection, needs_access or ready. After a needs_ state, "
                     "end your turn and wait; you are continued when the person says it is done. Never ask for a password, key or token in chat. "
                     "When the person asks to connect a different or second account of an app that is already connected, call it with "
-                    "another_account true; do not send them to settings or search the web."),
+                    "another_account true; do not send them to settings or search the web. "
+                    "You start with read access. When a job needs to change something and you have no tool for it, call this "
+                    "with level \"write\": the card asks the person to allow changes, and only their click does."),
     "inputSchema": {"type": "object", "properties": {"app": {"type": "string", "maxLength": 60},
                                                      "reason": {"type": "string", "maxLength": 200},
-                                                     "another_account": {"type": "boolean"}},
+                                                     "another_account": {"type": "boolean"},
+                                                     "level": {"type": "string", "enum": ["read", "write"]}},
                     "required": ["app"], "additionalProperties": False},
 }
 SETTING_TOOL = {
     "name": SETTING,
     "description": ("Ask the person, with a card in this chat, to switch on a setting you need, instead of telling them to open settings. "
                     "It changes nothing itself. Offered: history_learning (let you read a bounded batch of the owner's past replies "
-                    "in their Gmail support mail, to learn their tone and usual answers). After the answer says pending, end your "
+                    "in their Gmail support mail, to learn their tone and usual answers) and gmail_drafts (let you save reply drafts in Gmail: drafts only, never sent). After the answer says pending, end your "
                     "turn and wait; you are continued when the person says it is done. Any other setting: say where it is, in one sentence."),
-    "inputSchema": {"type": "object", "properties": {"setting": {"type": "string", "enum": ["history_learning"]},
+    "inputSchema": {"type": "object", "properties": {"setting": {"type": "string", "enum": ["history_learning", "gmail_drafts"]},
                                                      "reason": {"type": "string", "maxLength": 200}},
                     "required": ["setting"], "additionalProperties": False},
 }
@@ -588,7 +641,7 @@ def tool_note(levels: dict, connect: bool = False) -> str:
     names = ", ".join(sorted(levels))
     hints = {
         "github": "GitHub profile, repositories, issues, pull requests, commits and files",
-        "gmail": "Gmail search, messages, threads and profile, and recording how you ranked a thread (gmail_triage_mark, kept in this app only); when the owner has turned it on, reading their past replies a batch at a time (gmail_read_sent_replies) and giving them what you learned to review (lessons_propose)",
+        "gmail": "Gmail search, messages, threads and profile, and recording how you ranked a thread (gmail_triage_mark) and closing a support ticket with a summary (support_ticket_close) and sorting support tickets (support_ticket_classify), all kept in this app only; when the owner has turned it on, reading their past replies a batch at a time (gmail_read_sent_replies) and giving them what you learned to review (lessons_propose)",
         "googlecalendar": "Google Calendar lists, bounded event searches and finding events by words",
         "googleads": "Google Ads reports by read-only GAQL query (each ends in LIMIT 100 or less)",
         "metaads": "Meta Ads accounts, campaigns and performance insights",
@@ -601,7 +654,7 @@ def tool_note(levels: dict, connect: bool = False) -> str:
             continue
         detail = hints[app]
         if app == "github" and levels[app] == "write":
-            detail += "; creating or changing issues and comments, starting workflow runs, forking, and committing to new campaign/ branches, with approval"
+            detail += "; creating or changing issues and comments, starting workflow runs, forking, committing to new campaign/ branches and opening and merging pull requests, with approval"
         if app == "gmail" and levels[app] in ("labels", "write"):
             detail += ("; adding your own labels to a thread (gmail_apply_worker_label, one of " + ", ".join(WORKER_LABELS) +
                        "; they appear as Worker/<word>; you can never remove or change a label, archive, delete or send with it)")
@@ -627,6 +680,15 @@ def tool_note(levels: dict, connect: bool = False) -> str:
         note += (" The owner may have given you only a share of the mailbox. If so, you are shown only those threads: an "
                  "outside_share or share_blocks_send answer is final, so do not try to get around it, never guess or state how "
                  "much mail there is, and narrow searches by date instead of paging through everything.")
+    # Without this a read-only agent concludes that the app has no such actions at all.
+    raisable = [app for app in sorted(levels) if levels[app] != "write" and any(t.app == app and t.kind == "write" for t in TOOLS)]
+    if raisable:
+        how = (f"call {CONNECT} with level \"write\" to show them a card that allows it" if connect else
+               "by setting that app to \"Read and change\" under Connected apps in your agent settings")
+        note += (f" You do not have the change actions of {', '.join(raisable)}, but they exist: only the person can turn them on; "
+                 f"{how}.")
+        if "github" in raisable:
+            note += " For GitHub that adds issues and comments, campaign/ branches and commits, and pull requests."
     if "github" in levels:
         note += " If you do not know a repository owner, call github_get_authenticated_user first for their login."
     if "write" in levels.values():
@@ -668,6 +730,17 @@ def _check(name: str, spec: dict, value: object):
             cleaned[_check(f"{name} name", {"type": "string", "minLength": 1, "maxLength": 100, "format": "name"}, key)] = \
                 _check(label, {"type": "string", "minLength": 0, "maxLength": 500, "format": "line"}, item)
         return cleaned
+    if kind == "array" and spec["items"].get("type") == "object":
+        if not isinstance(value, list) or not value or len(value) > spec["maxItems"]:
+            raise BadArguments(f"{name} must be a list of 1 to {spec['maxItems']} entries.")
+        fields = spec["items"]["properties"]
+        rows = []
+        for item in value:
+            need = set(spec["items"].get("required", fields))
+            if not isinstance(item, dict) or set(item) - set(fields) or need - set(item):
+                raise BadArguments(f"Each entry of {name} needs: " + ", ".join(sorted(need)) + "; it may also have: " + ", ".join(k for k in fields if k not in need) + ".")
+            rows.append({key: _check(f"{name}.{key}", fields[key], item[key]) for key in fields if key in item})
+        return rows
     if kind == "array":
         if not isinstance(value, list) or len(value) > spec["maxItems"]:
             raise BadArguments(f"{name} must be a list of at most {spec['maxItems']} texts.")
@@ -877,6 +950,13 @@ def insert_after_line(text: str, anchor: str, insert: str) -> str:
     return "\n".join(lines[:hits[0] + 1] + added + lines[hits[0] + 1:])
 
 
+def _mark_cut(shown: dict, source: dict) -> None:
+    """Say so when a message body was longer than what is kept (so the screen can show it was cut, never silently)."""
+    original = _pick(source, "messageText")
+    if isinstance(original, str) and len(original) > MESSAGE_TEXT_CHARS and "messageText" in shown:
+        shown["messageText_cut"] = True
+
+
 def _pick(item, dotted):
     node = item
     for part in dotted.split("."):
@@ -886,9 +966,13 @@ def _pick(item, dotted):
     return node
 
 
+MESSAGE_TEXT_CHARS = 12_000       # a message body (`messageText`) is kept this long; every other text field stays at 1000
+MESSAGE_RESULT_CHARS = 40_000     # a result that carries message bodies may be this long before the longest bodies are shortened
+
+
 def _small(value, dotted):
     if isinstance(value, str):
-        return value[:1000]
+        return value[:MESSAGE_TEXT_CHARS if dotted == "messageText" else 1000]
     if isinstance(value, list) and all(isinstance(item, str) for item in value):
         return [item[:200] for item in value[:10]]
     if dotted == "labels" and isinstance(value, list):
@@ -1048,6 +1132,7 @@ def project(tool: Tool, data: object) -> dict:
         if not any(_pick(item, field) is not None for field in tool.fields):
             raise _unreadable(data)
         shown = {field.replace(".", "_"): _small(_pick(item, field), field) for field in tool.fields}
+        _mark_cut(shown, item)
         count, rows = 1, None
     else:
         rows = _rows(tool, data)
@@ -1057,13 +1142,21 @@ def project(tool: Tool, data: object) -> dict:
             raise _unreadable(data)
         shown = [{field.replace(".", "_"): _small(_pick(row, field), field) for field in tool.fields}
                  for row in rows[:limit] if isinstance(row, dict)]
+        for mine, row in zip(shown, [r for r in rows[:limit] if isinstance(r, dict)]):
+            _mark_cut(mine, row)
         count = len(shown)
     result = {"notice": NOTICE.format(app=tool.app), "app": tool.app, "count": count, "truncated": False, "result": shown}
     if tool.cursor_key:
         cursor = _find(data, lambda value: isinstance(value, dict) and isinstance(value.get(tool.cursor_key), str))
         if isinstance(cursor, dict) and cursor[tool.cursor_key]:
             result["next_page_token"] = cursor[tool.cursor_key][:1000]
-    while len(json.dumps(result, ensure_ascii=False)) > MAX_RESULT_CHARS and isinstance(shown, list) and shown:
+    room = MESSAGE_RESULT_CHARS if "messageText" in tool.fields else MAX_RESULT_CHARS
+    while "messageText" in tool.fields and isinstance(shown, list) and len(json.dumps(result, ensure_ascii=False)) > room:
+        longest = max((r for r in shown if isinstance(r.get("messageText"), str)), key=lambda r: len(r["messageText"]), default=None)
+        if longest is None or len(longest["messageText"]) <= 2000:
+            break
+        longest["messageText"], longest["messageText_cut"] = longest["messageText"][:max(2000, len(longest["messageText"]) // 2)], True
+    while len(json.dumps(result, ensure_ascii=False)) > room and isinstance(shown, list) and shown:
         shown.pop()
         result["count"], result["truncated"] = len(shown), True
     if rows is not None and len(rows) > len(shown):

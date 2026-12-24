@@ -826,3 +826,10 @@ def test_analytics_properties_list_the_property_ids():
 ])
 def test_search_and_analytics_policy(name, levels, expected):
     assert composio_policy.automatic(composio_policy.PREFIX + name, "ask", levels) == expected
+
+
+def test_a_read_only_agent_is_told_the_change_actions_exist():
+    read = tools.tool_note({"github": "read"})
+    assert "Read and change" in read and "pull requests" in read
+    write = tools.tool_note({"github": "write"})
+    assert "Read and change" not in write and "opening and merging pull requests" in write

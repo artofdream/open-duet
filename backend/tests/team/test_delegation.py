@@ -384,3 +384,31 @@ async def test_person_message_gets_a_note_about_outstanding_work(team, sessions)
     note = await rt.team_jobs.outstanding_note(thread.id)
     assert 'Reviewer' in note and 'Do not assign it again' in note
     await rt.team_jobs.cancel((await root_of(sessions, thread.id)).id)
+
+
+async def test_allowing_an_app_continues_only_jobs_that_asked_for_that_access(team, sessions, owner):
+    rt, engine, lead, one, _two = team
+    async with sessions() as db:
+        thread = await thread_store.create_thread(db, owner_id=owner, agent_id=one.id, provider='claude')
+        asking = await thread_store.create_thread(db, owner_id=owner, agent_id=lead.id, provider='claude')
+        turn = Turn(thread_id=asking.id, seq=1, status='succeeded', prompt_text='x', owner_token='t', owner_instance='t',
+                    engine_phase='preparing', origin='person')
+        db.add(turn)
+        await db.flush()
+        job = AgentJob(owner_id=owner, requester_agent_id=lead.id, requester_thread_id=asking.id, requester_turn_id=turn.id,
+                       assignee_agent_id=one.id, assignee_thread_id=thread.id, brief='audit', brief_hash='h',
+                       reply='resume', status='needs_input', question='allow github')
+        db.add(job)
+        db.add(Event(thread_id=thread.id, seq=1000, type='app.connection.requested',
+                     data={'app': 'github', 'state': 'needs_access', 'level': 'write'}))
+        agent = await db.get(Agent, one.id)
+        agent.connector_scopes, agent.connector_account_scopes = {'github': 'read'}, {'github': ['ca_1']}
+        await db.commit()
+        job_id = job.id
+    assert await rt.team_jobs.access_granted(one.id) == []  # read is not the change access it asked for
+    async with sessions() as db:
+        (await db.get(Agent, one.id)).connector_scopes = {'github': 'write'}
+        await db.commit()
+    assert await rt.team_jobs.access_granted(one.id, except_thread=thread.id) == []
+    assert await rt.team_jobs.access_granted(one.id) == [job_id]
+    assert await rt.team_jobs.access_granted(one.id) == []  # once
