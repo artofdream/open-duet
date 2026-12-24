@@ -89,7 +89,13 @@ async def cancel(rt: ThreadRuntime, meeting):
         if stop is not None:
             stop.set()
         async with rt.session() as db:
-            return await meeting_store.transition(db, rt.owner_id, meeting.id, "cancelled")
+            cancelled = await meeting_store.transition(db, rt.owner_id, meeting.id, "cancelled")
+        # The supervisor may create the stop event while this cancel is waiting
+        # on the database, after the check above already missed it.
+        stop = _stops.get(meeting.id)
+        if stop is not None:
+            stop.set()
+        return cancelled
     if meeting.state not in meeting_store.ACTIVE_STATES:
         raise meeting_store.MeetingConflict("This meeting has already finished.")
     stop = _stops.get(meeting.id)

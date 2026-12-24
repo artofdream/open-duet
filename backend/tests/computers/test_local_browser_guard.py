@@ -149,6 +149,7 @@ def test_tab_cap_refuses_open_and_new_tab_but_not_other_tools(guarded, monkeypat
         permit(guarded, name, args)
         reply = guarded.call(name, args)
         assert reply["isError"] and "at most 2 browser tabs" in reply["content"][0]["text"]
+        assert grants.consume(guarded.grants_dir, name, args)  # not spent
     permit(guarded, "browser_snapshot", {})
     assert "isError" not in guarded.call("browser_snapshot", {})
     permit(guarded, "browser_tabs", {"action": "list"})

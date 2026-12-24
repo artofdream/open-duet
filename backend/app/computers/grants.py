@@ -50,6 +50,25 @@ def issue(folder: Path, tool: str, arguments: object) -> Path:
     return path
 
 
+def available(folder: Path, tool: str, arguments: object, *, now: float | None = None) -> bool:
+    """True if a matching, unexpired permit exists. Does not remove it."""
+    prefix = key(tool, arguments) + "-"
+    now = time.time() if now is None else now
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return False
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        try:
+            if now - (folder / name).stat().st_mtime <= TTL_SECONDS:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def consume(folder: Path, tool: str, arguments: object, *, now: float | None = None) -> bool:
     """Remove one matching, unexpired permit. True if this call took one."""
     prefix = key(tool, arguments) + "-"

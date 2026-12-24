@@ -94,7 +94,12 @@ class LocalServer:
             problem = self.url_check(arguments["url"])
         if problem:
             return _text(problem, error=True)
-        if not grants.consume(self.grants_dir, name, arguments):
+        # Page-opening calls inspect the shared browser only after approval, then
+        # spend the permit once the tab check in run() has allowed the action.
+        if guard.opens_page(name, arguments):
+            if not grants.available(self.grants_dir, name, arguments):
+                return _text(NOT_APPROVED, error=True)
+        elif not grants.consume(self.grants_dir, name, arguments):
             return _text(NOT_APPROVED, error=True)
         return self.run(name, arguments)
 
@@ -130,6 +135,8 @@ class LocalServer:
                 refusal = self.page_refusal()
                 if refusal:
                     return _text(refusal, error=True)
+                if not grants.consume(self.grants_dir, name, args):
+                    return _text(NOT_APPROVED, error=True)
             if name in browser.INPUT_NAMES:
                 if self.screen.actions >= self.screen.max_actions:
                     return _text("This turn reached its screen action limit.", error=True)
