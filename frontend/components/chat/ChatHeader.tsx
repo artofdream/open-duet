@@ -74,7 +74,7 @@ export function ChatHeader({
   if (onFiles) secondary.push({ key: "files", label: t("header.files"), icon: <Folder size={16} />, run: onFiles });
   if (onUsage) secondary.push({ key: "usage", label: t("header.usage"), icon: <BarChart3 size={16} />, run: onUsage, hint: usageHint });
   if (onToday) secondary.push({ key: "today", label: t("header.today"), icon: <CalendarDays size={16} />, run: onToday, hint: t("header.todayHint") });
-  if (workspace) secondary.push({ key: "workspace", label: workspace.open ? "Close workspace" : "Workspace (Screen, Routines, Browser, Data)", icon: <Monitor size={16} />, run: workspace.onClick });
+  if (workspace) secondary.push({ key: "workspace", label: workspace.open ? "Close workspace" : "Workspace (Screen, Routines, Browser, Data, Steps)", icon: <Monitor size={16} />, run: workspace.onClick });
 
   if (onCopyLink) secondary.push({ key: "copyLink", label: t("header.copyLink"), icon: <Link2 size={16} />, run: onCopyLink });
   if (onUndo) secondary.push({ key: "undo", label: t("header.undo"), icon: <Undo2 size={16} />, run: onUndo });
@@ -163,7 +163,7 @@ export function ChatHeader({
         <button
           type="button"
           onClick={workspace.onClick}
-          title={workspace.open ? "Close workspace" : "Workspace (Screen, Routines, Browser, Data)"}
+          title={workspace.open ? "Close workspace" : "Workspace (Screen, Routines, Browser, Data, Steps)"}
           aria-label={workspace.live ? "Workspace, Live" : "Workspace"}
           className={cn(
             "relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-line bg-raised transition-colors duration-(--dur-fast) hover:bg-hover hover:text-ink touch:size-10",

@@ -4,3 +4,6 @@
 .vscode/
 
 .internal/
+__pycache__/
+*.pyc
+.claude/worktrees/

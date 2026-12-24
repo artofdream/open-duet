@@ -18,6 +18,9 @@ from app.services.local_claude_runner import child_env
 from app.core import host_exec
 
 STDERR_TAIL_BYTES = 4000
+# Everything a turn's process may send. Tool results are most of it, so this is
+# not tied to LOCAL_MAX_OUTPUT_BYTES, which bounds only the answer text.
+TURN_STREAM_LIMIT_BYTES = 256 * 1024 * 1024
 # One line can carry a whole command's output.
 LINE_LIMIT_BYTES = 16 * 1024 * 1024
 

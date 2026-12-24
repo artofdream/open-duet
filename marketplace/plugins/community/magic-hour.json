@@ -1,0 +1,15 @@
+{
+  "slug": "magic-hour",
+  "name": "Magic Hour",
+  "version": "1.0.0",
+  "summary": "Hosted MCP server for making videos, images and voiceovers: text and image to video, face swap, lip sync, video translation, image editing and text to speech. Uses a Magic Hour API key. Grant only the individual tools you want.",
+  "publisher": "Magic Hour",
+  "source_repo": "https://github.com/magichourhq/skills",
+  "endpoint": "https://mcp.magichour.ai/",
+  "auth_mode": "bearer_token",
+  "privacy_url": "https://magichour.ai/privacy-policy",
+  "terms_url": "https://magichour.ai/terms-of-service",
+  "license": "MIT (setup guides and skills); proprietary hosted service",
+  "setup_instructions": "Sign in at https://magichour.ai/developer and create an API key. In Suparagent, connect this listing and save the key as its bearer token. Grant only the tools each agent needs, for example generate_image, create_video_from_image and wait_for_video_project. Tools that create or edit media use credits from your Magic Hour account. Do not paste the API key into chat or a tool argument.",
+  "test_instructions": "Grant get_account_info to an agent and call it once. A successful call returns your Magic Hour account details and uses no credits. Do not call generate_image, edit_image or any create tool to test the connection, because those start paid work."
+}

@@ -7,6 +7,10 @@ const SOURCE_STATUS: Record<string, string> = {
   partial: "partial snapshot; more records or unreadable items may exist",
   failed: "check failed; contents unknown",
   unavailable: "unavailable; check the lead’s app access and connected account",
+  no_access: "not checked; the lead has no access to this app",
+  no_account: "not checked; no account is selected in the lead’s app access",
+  disconnected: "not checked; the selected account is no longer connected",
+  choose_account: "not checked; select only one account in the lead’s app access",
 };
 
 // A current Today snapshot, shown in the brief panel and in the lead's chat.

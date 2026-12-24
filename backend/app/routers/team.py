@@ -324,6 +324,18 @@ async def job_detail(job_id: int, rt=Depends(get_runtime)):
                 'approvals': [ApprovalResponse.model_validate(a) for a in approvals], 'usage': usage}
 
 
+class AccessGranted(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    agent_id: int
+    thread_id: int | None = None
+
+
+@router.post('/jobs/access-granted', status_code=202)
+async def access_granted(payload: AccessGranted, rt=Depends(get_runtime)):
+    """Sent by the connect card after the person allowed an app: jobs waiting for that access go on."""
+    return {'continued': await rt.team_jobs.access_granted(payload.agent_id, except_thread=payload.thread_id)}
+
+
 @router.post('/jobs/{job_id}/cancel', status_code=202)
 async def cancel_job(job_id: int, rt=Depends(get_runtime)):
     async with rt.session() as db:

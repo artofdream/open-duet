@@ -1,4 +1,4 @@
-"""A headless Chromium started on this machine for one agent, with no Docker computer.
+"""A per-agent Chromium browser started on this machine, with no Docker computer.
 
 The broker (desktop-image/od-browser) is the same program the desktop container runs. Here it is
 started as a process of its own, in its own session, with its own socket, debug port and profile,
@@ -37,6 +37,7 @@ CDP_FILE = "cdp.json"  # in the state dir: where the app finds this browser's de
 # The agent-tool broker writes CDP_FILE; a Chromium the app starts for the live view writes its own record, so the
 # two never overwrite each other (an overwritten record leaves an untracked orphan nobody can stop).
 UI_CDP_FILE = "cdp-ui.json"
+MEETING_AUDIO_BROWSER_FLAGS = ("--autoplay-policy=no-user-gesture-required",)
 CDP_FILES = (CDP_FILE, UI_CDP_FILE)
 # Only these reach Chromium: it never needs the app's secrets (API keys, tokens) from the server's environment.
 CHROME_ENV_KEYS = frozenset({"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"})
@@ -94,6 +95,9 @@ def find_chrome() -> str | None:
 
 def _runs(binary: str) -> bool:
     """A PATH match can be a wrapper whose app is gone, so ask it for its version."""
+    if sys.platform == "win32":
+        # Chrome's Windows GUI binary can open a regular window even for --version.
+        return os.path.isfile(binary)
     try:
         done = subprocess.run([binary, "--version"], capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
@@ -160,6 +164,7 @@ class LocalBrowser:
         self.process: subprocess.Popen | None = None
         self.runtime: Path | None = None
         self.port = 0
+        self.panel_port: int | None = None
         self.no_sandbox: bool | None = None  # the recorded sandbox decision, once started
 
     @property
@@ -171,6 +176,10 @@ class LocalBrowser:
         return self.process is not None and self.process.poll() is None
 
     def start(self) -> None:
+        shared = shared_panel_port(self.state_dir) if self.state_dir else None
+        if self.panel_port and self.panel_port != shared:
+            self.release()
+            raise LocalBrowserError("Panel access ended. Ask the person to share the browser again.")
         if self.running():
             return
         host_exec.ensure_allowed("a browser")
@@ -181,7 +190,8 @@ class LocalBrowser:
         if not broker.is_file():
             raise LocalBrowserError("The browser broker is missing.")
         self.release()
-        if self.registry and self.max_browsers:
+        self.panel_port = shared
+        if not shared and self.registry and self.max_browsers:
             refusal = guard.make_room(self.registry, self.profile.name, self.max_browsers, held=self.held)
             if refusal:
                 raise LocalBrowserError(refusal)
@@ -189,10 +199,10 @@ class LocalBrowser:
         os.chmod(self.profile, 0o700)
         # A short, private folder: unix socket paths are limited to about 100 characters.
         self.runtime = Path(tempfile.mkdtemp(prefix="odb"))
-        self.port = free_port()
+        self.port = shared or free_port()
         self.no_sandbox = not sandbox_usable()
         env = engine_processes.mark({
-            **{k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"}},
+            **chrome_env(),
             "OD_BROWSER_SOCKET": str(self.socket_path),
             "OD_BROWSER_LOCK": str(self.runtime / "start.lock"),
             "OD_BROWSER_PROFILE": str(self.profile),
@@ -204,11 +214,43 @@ class LocalBrowser:
         })
         if self.proxy_server:
             env["OD_BROWSER_PROXY"] = self.proxy_server
-        self.process = self.popen(
-            [sys.executable, str(broker), "--serve"], env=env, cwd=str(self.runtime),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        if shared or sys.platform == "win32":
+            env["OD_BROWSER_PANEL"] = "1" if shared else "0"
+            ready = self.runtime / "ready"
+            env["OD_BROWSER_READY"] = str(ready)
+            log = open(self.runtime / "broker.log", "wb")
+            self.process = self.popen(
+                [sys.executable, str(broker), "--pipe"], env=env, cwd=str(self.runtime),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                start_new_session=os.name == "posix",
+            )
+            _bookkeeping(engine_processes.record, self.process.pid, "od-browser")
+            deadline = time.monotonic() + START_SECONDS
+            while time.monotonic() < deadline:
+                if ready.is_file():
+                    log.close()
+                    break
+                if not self.running():
+                    why = self._last_error()
+                    log.close()
+                    self.release()
+                    raise LocalBrowserError("The browser broker exited at start." + (f" {why}" if why else ""))
+                time.sleep(.05)
+            else:
+                log.close()
+                self.release()
+                raise LocalBrowserError("The browser broker did not start.")
+            if not shared:
+                self._publish_port()
+            return
+        # Kept so a broker that dies at start can say why. It goes away with the runtime folder.
+        with open(self.runtime / "broker.log", "wb") as log:
+            self.process = self.popen(
+                [sys.executable, str(broker), "--serve"], env=env, cwd=str(self.runtime),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                start_new_session=True,
+            )
         _bookkeeping(engine_processes.record, self.process.pid, "od-browser")
         guard.protect_app(self.process.pid)  # the broker's children (Chromium) inherit the raised score
         if self.registry:
@@ -216,14 +258,23 @@ class LocalBrowser:
         deadline = time.monotonic() + START_SECONDS
         while time.monotonic() < deadline:
             if not self.running():
+                why = self._last_error()
                 self.release()
-                raise LocalBrowserError("The browser broker exited at start.")
+                raise LocalBrowserError("The browser broker exited at start." + (f" {why}" if why else ""))
             if self.socket_path.exists():
                 self._publish_port()
                 return
             time.sleep(.05)
         self.release()
         raise LocalBrowserError("The browser broker did not start.")
+
+    def _last_error(self) -> str:
+        """The last line the broker wrote to its error stream (a Python error names itself there)."""
+        try:
+            lines = (self.runtime / "broker.log").read_bytes()[-2000:].decode("utf-8", "replace").strip().splitlines()
+        except OSError:
+            return ""
+        return lines[-1][:200] if lines else ""
 
     def _publish_port(self) -> None:
         """Tell the app which loopback port Chromium listens on, so the person can watch and take over.
@@ -242,18 +293,29 @@ class LocalBrowser:
     def request(self, payload: dict) -> dict:
         """Send one broker request (name, args, owner, epoch) and return its MCP-shaped result."""
         self.start()
-        if self.registry:
+        if self.registry and not self.panel_port:
             guard.touch(self.registry, self.profile.name, self.process.pid, self.state_dir or self.runtime)
         data = json.dumps(payload).encode() + b"\n"
         if len(data) > 65537:
             raise LocalBrowserError("Browser request too large.")
         try:
-            with socket.socket(socket.AF_UNIX) as connection:
-                connection.settimeout(REQUEST_SECONDS)
-                connection.connect(str(self.socket_path))
-                connection.sendall(data)
-                with connection.makefile("rb") as reply:
-                    raw = reply.readline(MAX_REPLY_BYTES)
+            if self.panel_port or sys.platform == "win32":
+                process = self.process
+                deadline = threading.Timer(REQUEST_SECONDS, process.kill)
+                deadline.start()
+                try:
+                    process.stdin.write(data)
+                    process.stdin.flush()
+                    raw = process.stdout.readline(MAX_REPLY_BYTES)
+                finally:
+                    deadline.cancel()
+            else:
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.settimeout(REQUEST_SECONDS)
+                    connection.connect(str(self.socket_path))
+                    connection.sendall(data)
+                    with connection.makefile("rb") as reply:
+                        raw = reply.readline(MAX_REPLY_BYTES)
         except (OSError, TimeoutError) as exc:
             raise LocalBrowserError("The browser did not answer.") from exc
         try:
@@ -267,6 +329,22 @@ class LocalBrowser:
     def release(self) -> None:
         """End the broker and Chromium together. Safe to call twice."""
         process, self.process = self.process, None
+        shared, self.panel_port = self.panel_port, None
+        if process is not None and (shared or sys.platform == "win32"):
+            try:
+                process.stdin.close()
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                process.kill()
+                process.wait(timeout=2)
+            process.stdout.close()
+            _bookkeeping(engine_processes.forget, process.pid)
+            if not shared:
+                if self.registry:
+                    guard.unregister(self.registry, self.profile.name)
+                if self.state_dir:
+                    (self.state_dir / CDP_FILE).unlink(missing_ok=True)
+            process = None
         if process is not None:
             pid = process.pid
             for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -332,7 +410,15 @@ def _agent_lock(agent_id: int) -> threading.Lock:
 def _cmdline(pid: int) -> str | None:
     """The command line of a live process, or None when it cannot be read."""
     if sys.platform == "win32":
-        return None
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"],
+                capture_output=True, text=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            return result.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            return None
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
     except OSError:
@@ -346,23 +432,22 @@ def _cmdline(pid: int) -> str | None:
 
 def pid_is_ours(pid: int, marker: str | None) -> bool:
     """Whether `pid` is still the process we started. A pid in an old record can have been reused by an
-    unrelated process, and signalling that would kill someone else's program. With no marker (or on
-    Windows, where the command line is not read here) the caller accepts the record as written."""
-    if not marker or sys.platform == "win32":
+    unrelated process, and signalling that would kill someone else's program."""
+    if not marker:
         return True
     line = _cmdline(pid)
-    return line is not None and marker in line
+    return line is not None and re.search(re.escape(marker) + r'(?=["\s]|$)', line) is not None
 
 
 def _terminate_pid(pid: int, marker: str | None = None) -> bool:
     """End a process we started: its whole group (we start them as session leaders), TERM then KILL.
     Refuses a pid that no longer looks like ours. Returns whether it signalled anything."""
     try:
-        if sys.platform == "win32":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=5)
-            return True
         if not pid_is_ours(pid, marker):
             return False
+        if sys.platform == "win32":
+            return subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=5,
+                                  creationflags=subprocess.CREATE_NO_WINDOW).returncode == 0
         try:
             leader = os.getpgid(pid) == pid
         except OSError:
@@ -444,13 +529,14 @@ def _kill_orphans_for_profile(profile: Path) -> None:
     target = str(profile.resolve())
     try:
         if sys.platform == "win32":
-            escaped = target.replace("'", "''")
+            escaped = re.escape(f"--user-data-dir={target}").replace("'", "''")
             ps_script = (
                 "Get-CimInstance Win32_Process | "
-                f"Where-Object {{ ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe') -and $_.CommandLine -like '*{escaped}*' }} | "
+                f"""Where-Object {{ ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe') -and $_.CommandLine -match '{escaped}(?=["\\s]|$)' }} | """
                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
             )
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], capture_output=True, timeout=10)
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], capture_output=True, timeout=10,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
         else:
             subprocess.run(["pkill", "-9", "-f", "--", re.escape(f"--user-data-dir={target}")], capture_output=True, timeout=5)
     except Exception:
@@ -464,7 +550,42 @@ def browser_profile_info(state_dir: Path, agent_id: int) -> dict[str, object]:
     folder = live.state_folder(state_dir, agent_id)
     mode = _read_profile_mode(folder)
     port = live.debug_port(folder)
-    return {"mode": mode, "running": port is not None}
+    return {"mode": mode, "running": port is not None, "shared": shared_panel_port(folder) is not None}
+
+
+def shared_panel_port(folder: Path) -> int | None:
+    """Sharing applies only to this agent's current UI browser, never to the next launch."""
+    from app.computers import local_browser_viewer as live
+
+    try:
+        record = json.loads((folder / UI_CDP_FILE).read_text())
+        if record.get("shared") is True and record.get("proxy"):
+            port = live.ui_debug_port(folder)
+            if port == record["port"] and live.debug_port(folder) == port:
+                return port
+    except (OSError, ValueError, KeyError, AttributeError):
+        pass
+    return None
+
+
+def share_browser(state_dir: Path, agent_id: int, enabled: bool) -> dict[str, object]:
+    from app.computers import local_browser_viewer as live, screen
+
+    folder = live.state_folder(state_dir, agent_id)
+    with _agent_lock(agent_id), screen.driver_lock(folder):
+        path = folder / UI_CDP_FILE
+        port = live.ui_debug_port(folder)
+        if not port or live.debug_port(folder) != port:
+            raise LocalBrowserError("Start the panel browser before sharing it.")
+        record = json.loads(path.read_text())
+        if enabled and record.get("proxy") != _UI_GATE.address():
+            raise LocalBrowserError("Restart the browser before sharing this session.")
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**record, "shared": enabled}))
+        tmp.chmod(0o600)
+        os.replace(tmp, path)
+        screen.write_state(folder / "browser-epoch.json", {"at": time.time_ns()})
+        return browser_profile_info(state_dir, agent_id)
 
 
 def _stop_record(folder: Path, name: str) -> bool:
@@ -512,7 +633,7 @@ def _ensure_locked(
     host_exec.ensure_allowed("a browser")
     folder = live.state_folder(state_dir, agent_id)
     current_mode = _read_profile_mode(folder)
-    desired_mode = _write_profile_mode(folder, profile_mode) if profile_mode in ("persistent", "guest") else current_mode
+    desired_mode = profile_mode if profile_mode in ("persistent", "guest") else current_mode
 
     port = live.debug_port(folder)
     if port is not None:
@@ -541,7 +662,8 @@ def _ensure_locked(
     profile = folder / ("guest-profile" if desired_mode == "guest" else "profile")
     if desired_mode == "guest":
         _kill_orphans_for_profile(profile)
-        shutil.rmtree(profile, ignore_errors=True)
+        if profile.exists():
+            shutil.rmtree(profile)
     profile.mkdir(parents=True, exist_ok=True)
 
     # Every request Chromium makes goes through the egress gate, as for the agent-tool browser: it refuses
@@ -555,13 +677,15 @@ def _ensure_locked(
             chrome,
             f"--remote-debugging-port={assigned_port}",
             f"--user-data-dir={profile}",
+            "--headless=new",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-networking",
             "--disable-sync",
             "--disable-default-apps",
+            # Remote Meet audio is captured through Web Audio outside a gesture.
+            *MEETING_AUDIO_BROWSER_FLAGS,
             "--window-size=1280,800",
-            "--headless=new",
             f"--proxy-server=http://{proxy}",
             # Chrome sends loopback and link-local addresses around a proxy unless told not to.
             "--proxy-bypass-list=<-loopback>",
@@ -585,10 +709,9 @@ def _ensure_locked(
         _bookkeeping(engine_processes.record, proc.pid, "local-browser")
         guard.protect_app(proc.pid)  # same OOM protection the agent-tool browser has
 
-        cdp_record = {"port": assigned_port, "pid": proc.pid, "profile": desired_mode, "profile_dir": str(profile)}
+        cdp_record = {"port": assigned_port, "pid": proc.pid, "profile": desired_mode, "profile_dir": str(profile),
+                      "proxy": proxy, "shared": False}
         ui_record = folder / UI_CDP_FILE
-        ui_record.write_text(json.dumps(cdp_record))
-        ui_record.chmod(0o600)
 
         deadline = time.monotonic() + 10
         ready = False
@@ -609,6 +732,9 @@ def _ensure_locked(
             time.sleep(0.1)
 
         if ready:
+            _write_profile_mode(folder, desired_mode)
+            ui_record.write_text(json.dumps(cdp_record))
+            ui_record.chmod(0o600)
             return assigned_port
 
         _SPAWNED_PIDS.discard(proc.pid)
@@ -651,10 +777,10 @@ def reset_local_browser_profile(state_dir: Path, agent_id: int) -> dict[str, obj
         folder = live.state_folder(state_dir, agent_id)
         mode = _read_profile_mode(folder)
         was_running = _stop_locked(state_dir, agent_id)
-        _kill_orphans_for_profile(folder / "profile")
-        _kill_orphans_for_profile(folder / "guest-profile")
-        shutil.rmtree(folder / "profile", ignore_errors=True)
-        shutil.rmtree(folder / "guest-profile", ignore_errors=True)
+        selected = folder / ("guest-profile" if mode == "guest" else "profile")
+        _kill_orphans_for_profile(selected)
+        if selected.exists():
+            shutil.rmtree(selected)
         if was_running:
             _ensure_locked(state_dir, agent_id, "about:blank", profile_mode=mode)
         return {"mode": mode, "cleared": True, "restarted": was_running}

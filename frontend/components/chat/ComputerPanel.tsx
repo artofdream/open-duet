@@ -228,6 +228,111 @@ function RoutinesQuickCard({ agentId, onOpen }: { agentId: number; onOpen: () =>
   );
 }
 
+function LocalScreenPreview({ agent }: { agent: Agent }) {
+  const [localFrame, setLocalFrame] = useState<string | null>(null);
+  const [localCaptureAttempted, setLocalCaptureAttempted] = useState(false);
+  const [localCaptureError, setLocalCaptureError] = useState<string | null>(null);
+  const [localCaptureTick, setLocalCaptureTick] = useState(0);
+
+  // Live local screen frame capture when viewing "this computer" in the desktop app.
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.suparagent?.screenFrame) {
+      return;
+    }
+    let alive = true;
+    let capturing = false;
+    let needsPermission = false;
+    const capture = async () => {
+      if (capturing || needsPermission || document.visibilityState !== "visible") return;
+      capturing = true;
+      try {
+        const dataUrl = await window.suparagent?.screenFrame?.();
+        if (alive) {
+          setLocalCaptureAttempted(true);
+          setLocalFrame(dataUrl || null);
+          setLocalCaptureError(null);
+        }
+      } catch (err) {
+        if (alive) {
+          setLocalCaptureAttempted(true);
+          const raw = err instanceof Error ? err.message : String(err);
+          setLocalFrame(null);
+          needsPermission = raw.includes("Enable native desktop control");
+          setLocalCaptureError(needsPermission
+            ? "Screen preview requires native desktop access. Enable it below if available."
+            : raw.includes("Screen Recording")
+              ? "Allow Screen Recording for Suparagent in System Settings."
+              : raw.includes("No handler registered")
+                ? "Restart the desktop app to load screen preview."
+                : "Could not capture this screen. Check screen access and try again.");
+        }
+      } finally {
+        capturing = false;
+      }
+    };
+    void capture();
+    const timer = setInterval(() => void capture(), 4000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void capture();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [localCaptureTick]);
+
+  const refresh = () => {
+    setLocalFrame(null);
+    setLocalCaptureError(null);
+    setLocalCaptureAttempted(false);
+    setLocalCaptureTick((tick) => tick + 1);
+  };
+  return (
+    <>
+      <div className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-xl border border-line/60 bg-surface">
+        {localFrame ? (
+          /* eslint-disable-next-line @next/next/no-img-element */
+          <img
+            src={localFrame}
+            alt={`${agent.name}'s screen`}
+            className="h-full w-full bg-black object-contain"
+          />
+        ) : (
+          <div className="flex flex-col items-center gap-2.5 px-6 text-center text-xs text-muted">
+            <Monitor size={22} className="text-muted" aria-hidden="true" />
+            <span>
+              {typeof window !== "undefined" && window.suparagent?.screenFrame
+                ? localCaptureError
+                  ? localCaptureError
+                  : localCaptureAttempted
+                    ? "Screen preview permission or capture unavailable"
+                    : "Connecting to this computer's screen…"
+                : isDesktopApp()
+                  ? "Restart the desktop app to enable live screen capture"
+                  : "Running on this computer · local files & apps"}
+            </span>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {typeof window !== "undefined" && window.suparagent?.screenFrame && (
+                <button
+                  type="button"
+                  onClick={refresh}
+                  className={SMALL}
+                >
+                  <RefreshCw size={12} aria-hidden="true" />
+                  Refresh preview
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+      <NativeComputer agent={agent.id} supported={NATIVE_DESKTOP_PROVIDERS.has(agent.provider)} onAccessChanged={refresh} />
+    </>
+  );
+}
+
 function DockerComputerView({
   agent,
   onChanged,
@@ -245,10 +350,6 @@ function DockerComputerView({
 }) {
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [placeOverride, setPlaceOverride] = useState<WorksOnPlace | null>(null);
-  const [localFrame, setLocalFrame] = useState<string | null>(null);
-  const [localCaptureAttempted, setLocalCaptureAttempted] = useState(false);
-  const [localCaptureError, setLocalCaptureError] = useState<string | null>(null);
-  const [localCaptureTick, setLocalCaptureTick] = useState(0);
   const [limits, setLimits] = useState<Limits | null>(null);
   const [kind, setKind] = useState<ComputerKind>("desktop");
   const [advanced, setAdvanced] = useState(false);
@@ -330,48 +431,6 @@ function DockerComputerView({
   const selectedPlace: WorksOnPlace = placeOverride ?? derivedPlace;
   const showingLocalPreview =
     (selectedPlace === "auto" && !currentComputer) || selectedPlace === "local";
-
-  // Live local screen frame capture when viewing "this computer" in the desktop app.
-  useEffect(() => {
-    if (!showingLocalPreview || typeof window === "undefined" || !window.suparagent?.screenFrame) {
-      return;
-    }
-    let alive = true;
-    const capture = async () => {
-      if (document.visibilityState !== "visible") return;
-      try {
-        const dataUrl = await window.suparagent?.screenFrame?.();
-        if (alive) {
-          setLocalCaptureAttempted(true);
-          if (dataUrl) {
-            setLocalFrame(dataUrl);
-            setLocalCaptureError(null);
-          }
-        }
-      } catch (err) {
-        if (alive) {
-          setLocalCaptureAttempted(true);
-          const raw = err instanceof Error ? err.message : String(err);
-          setLocalCaptureError(
-            raw.includes("No handler registered")
-              ? "Quit Suparagent from the system tray and relaunch to load the new desktop & backend build."
-              : raw,
-          );
-        }
-      }
-    };
-    void capture();
-    const timer = setInterval(() => void capture(), 4000);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void capture();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [showingLocalPreview, localCaptureTick]);
 
   const act = async (action: () => Promise<unknown>) => {
     setBusy(true);
@@ -693,46 +752,7 @@ function DockerComputerView({
             </div>
           )
         ) : showingLocalPreview ? (
-          <div className="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden rounded-xl border border-line/60 bg-surface">
-            {localFrame ? (
-              /* eslint-disable-next-line @next/next/no-img-element */
-              <img
-                src={localFrame}
-                alt={`${agent.name}'s screen`}
-                className="h-full w-full bg-black object-contain"
-              />
-            ) : (
-              <div className="flex flex-col items-center gap-2.5 px-6 text-center text-xs text-muted">
-                <Monitor size={22} className="text-muted" aria-hidden="true" />
-                <span>
-                  {typeof window !== "undefined" && window.suparagent?.screenFrame
-                    ? localCaptureError
-                      ? localCaptureError
-                      : localCaptureAttempted
-                        ? "Screen preview permission or capture unavailable"
-                        : "Connecting to this computer's screen…"
-                    : isDesktopApp()
-                      ? "Restart the desktop app to enable live screen capture"
-                      : "Running on this computer · local files & apps"}
-                </span>
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  {typeof window !== "undefined" && window.suparagent?.screenFrame && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLocalCaptureError(null);
-                        setLocalCaptureTick((n) => n + 1);
-                      }}
-                      className={SMALL}
-                    >
-                      <RefreshCw size={12} aria-hidden="true" />
-                      Refresh preview
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
+          <LocalScreenPreview key={agent.id} agent={agent} />
         ) : selectedPlace === "browser" ? (
           <div className="flex aspect-[16/10] w-full flex-col items-center justify-center gap-2.5 rounded-xl border border-line/60 bg-surface px-6 text-center">
             <Globe size={22} className="text-muted" aria-hidden="true" />
@@ -884,7 +904,6 @@ function DockerComputerView({
                   </span>
                 )}
               </p>
-              <NativeComputer key={agent.id} agent={agent.id} supported={NATIVE_DESKTOP_PROVIDERS.has(agent.provider)} />
               {computer && (
                 <div className="space-y-2 rounded-lg border border-warning/30 bg-warning/10 p-2.5 text-warning">
                   <p className="text-[11px]">

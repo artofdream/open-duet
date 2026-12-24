@@ -66,6 +66,20 @@ async def catalog(db, owner, caller_id, *, engines):
     }
 
 
+async def busy_message(db, agent_id):
+    """Why an agent counted as busy, naming what holds it up."""
+    job = await db.scalar(select(AgentJob).where(
+        (AgentJob.assignee_agent_id == agent_id) | (AgentJob.requester_agent_id == agent_id),
+        AgentJob.status.in_(ACTIVE_JOBS)).order_by((AgentJob.status == 'needs_input').desc(), AgentJob.id).limit(1))
+    if job is None:
+        return 'That agent is working in another conversation. Try again when it is idle.'
+    name = fence.line(job.brief, 60)
+    if job.status == 'needs_input':
+        return (f'That agent has an unfinished job ("{name}") waiting for the person\'s answer in its own conversation. '
+                'Ask them to answer it or stop it, then try again.')
+    return f'That agent has an unfinished job ("{name}"). Try again when it is done.'
+
+
 async def busy(db, agent_id, *, except_thread=None):
     agent = await db.get(Agent, agent_id)
     owner_id = agent.owner_id if agent is not None else None
@@ -172,7 +186,7 @@ async def validate(db, owner, team, caller, plan, *, turn_id, check_engine):
                 raise TeamError('name_taken', 'A live agent already uses that name.')
             names[target.id] = fields.get('name', target.name)
             if target.id != caller.id and await busy(db, target.id):
-                raise TeamError('agent_busy', 'That agent is working right now. Try again when it is idle.')
+                raise TeamError('agent_busy', await busy_message(db, target.id))
             out.append({'op': 'update', 'agent_id': target.id, 'name': target.name, 'current': snapshot(target), 'fields': fields})
         else:
             raise TeamError('invalid_input', 'Operations are create or update.')
@@ -590,7 +604,7 @@ async def prepare_deletion(db, owner, caller_id, turn_id, thread_id, args, *, re
     if target.id == team.lead_agent_id:
         raise TeamError('lead_required', 'The lead cannot be deleted. Choose another lead first.')
     if await busy(db, target.id):
-        raise TeamError('agent_busy', 'That agent is working right now. Try again when it is idle.')
+        raise TeamError('agent_busy', await busy_message(db, target.id))
     return {'agent_id': target.id, 'name': target.name, 'reason': reason, 'team_id': team.id, 'lead_agent_id': caller.id,
             'request_id': request_id or digest([turn_id, 'delete', target.id])[:32], 'turn_id': turn_id, 'thread_id': thread_id}
 

@@ -31,6 +31,24 @@ LOST = "lost"  # this run no longer owns its turn: send nothing, stop
 # Said to the engine when a policy, not a person, refused the call, so its answer to the user is accurate.
 # Only the Claude adapter can carry the text; Codex gets a plain denial.
 DENY_BY_SOURCE = {
+    "needs_approval_unattended": (
+        "This run is unattended and nobody can approve this tool, so the call was not made. Do not retry it and do not "
+        "ask the owner to approve or enable anything: carry on with the tools you were given and record what you can."
+    ),
+    "tickets_turn_no_workspace_tools": (
+        "In the Tickets chat only the ticket tools are available: the shell and file reads and writes are not, so the call was "
+        "not made. Do not retry it and do not write the reply or your findings into notes or workspace files. If a tool you "
+        "need is missing, say so plainly in chat and show the text there."
+    ),
+    "ticket_reference_source": (
+        "This repository is not one of the reference sources the owner chose, so the call was not made. Do not retry it and do not read "
+        "another repository: ask the owner ONE short question, listing the repositories from github_list_my_repositories (at most 8) as "
+        "numbered options, and wait for their answer."
+    ),
+    "suggest_scope": (
+        "This run only prepares a suggested reply, so the call was not made. Do not retry it and do not ask the owner anything: use the thread, the saved "
+        "answers and the owner's chosen reference sources, and put anything you could not find in the suggestion's gaps."
+    ),
     "resource_not_assigned": (
         "This mailbox or number is not assigned to this agent, so the call was not made. "
         "Use only the inbox or number you were given; do not ask the user about it."
@@ -190,6 +208,8 @@ class TurnContext:
     # Confined turns cannot act through alternate tools.
     draft_only: bool = False
     media_review_only: bool = False
+    # The engine only writes text: no shell, file, web or MCP tool is offered to it.
+    no_tools: bool = False
     # Extra instructions from the thread's named agent, for the provider's
     # system prompt (appended, never replacing it), or None. Read fresh each turn.
     instructions: str | None = None
@@ -210,6 +230,14 @@ class TurnContext:
     team_launch: object | None = None
     routine_origin: str = "person"
     routine_config_allowed: bool = True
+    # True for a ticket sort or a ticket chat: an engine that ships its own app connectors (Codex's built-in Gmail)
+    # switches them off for this turn, so only this app's connected-app tools can reach the mailbox.
+    builtin_apps_off: bool = False
+    # A ticket turn (chat, sort, suggestion, automatic draft): only the memory server's ticket tools and the guarded connected-apps
+    # tools may run. no_approval_cards: nobody is there, so a call that needs a card is refused at once. Adapters read these to
+    # skip any engine-side shortcut that would answer a permission request before the approval gate (thread_runtime.py).
+    tickets_only: bool = False
+    no_approval_cards: bool = False
     # The MCP server giving the turn the agent's past-conversation search
     # (memory_bridge.py), when the engine can mount one.
     memory_launch: object | None = None

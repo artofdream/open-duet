@@ -151,6 +151,41 @@ async def test_codex_waits_for_the_exact_routine_connected_app_server(crt, sessi
     assert "call the matching tool before concluding that the app is unavailable" in started["developerInstructions"]
 
 
+async def test_codex_own_app_connectors_are_off_when_this_apps_connected_tools_are_mounted(crt, sessions, codex, monkeypatch):
+    # Codex's built-in Gmail ignores the account choice and the share of mail, so a turn with our own tools runs without it.
+    thread = await crt.create_thread(provider="codex")
+    adapter = crt.adapters["codex"]
+    run_turn = adapter.run_turn
+
+    async def with_gmail(ctx, sink, gate):
+        ctx.composio_launch = SimpleNamespace(command="composio-mcp", args=[], env={})
+        ctx.composio_apps = {"gmail": "read"}
+        return await run_turn(ctx, sink, gate)
+
+    monkeypatch.setattr(adapter, "run_turn", with_gmail)
+    await crt.send_turn(thread.id, "Check my mail.")
+    await finished(sessions, thread.id)
+    started = codex.received("thread/start")[0]["params"]
+    assert started["config"]["features"]["apps"] is False
+    assert "suparagent_composio" in started["config"]["mcp_servers"]
+
+
+async def test_codex_web_search_is_off_in_a_ticket_turn(crt, sessions, codex, monkeypatch):
+    # Its web search read any public GitHub page, around the owner's reference sources and the GitHub guard.
+    thread = await crt.create_thread(provider="codex")
+    adapter = crt.adapters["codex"]
+    run_turn = adapter.run_turn
+
+    async def as_ticket_turn(ctx, sink, gate):
+        ctx.tickets_only = True
+        return await run_turn(ctx, sink, gate)
+
+    monkeypatch.setattr(adapter, "run_turn", as_ticket_turn)
+    await crt.send_turn(thread.id, "Check the ticket.")
+    await finished(sessions, thread.id)
+    assert codex.received("thread/start")[0]["params"]["config"]["web_search"] == "disabled"
+
+
 async def test_a_chat_turn_then_a_resumed_one(crt, sessions, owner, codex):
     thread = await codex_thread(crt, sessions, owner)
     assert thread.session_state == "new"
@@ -466,3 +501,44 @@ def test_codex_usage_carries_the_last_calls_context_size_not_the_thread_sum():
     }}}))
     assert turn.usage["context_tokens"] == 31_000
     assert turn.usage["input_tokens"] == 900_000
+
+
+async def test_codex_asks_on_a_card_for_the_memory_servers_draft_tool_only(crt, sessions, codex, monkeypatch):
+    thread = await crt.create_thread(provider="codex")
+    adapter = crt.adapters["codex"]
+    run_turn = adapter.run_turn
+
+    async def with_memory(ctx, sink, gate):
+        ctx.memory_launch = SimpleNamespace(command="memory-mcp", args=[], env={})
+        return await run_turn(ctx, sink, gate)
+
+    monkeypatch.setattr(adapter, "run_turn", with_memory)
+    await crt.send_turn(thread.id, "Hello.")
+    await finished(sessions, thread.id)
+
+    server = codex.received("thread/start")[0]["params"]["config"]["mcp_servers"]["memory"]
+    assert server["default_tools_approval_mode"] == "approve"
+    assert server["tools"] == {"support_ticket_draft_reply": {"approval_mode": "prompt"}}
+
+
+async def test_tool_output_does_not_count_against_the_answer_limit(crt, sessions, owner, codex, monkeypatch):
+    monkeypatch.setattr(settings, "LOCAL_MAX_OUTPUT_BYTES", 1024)
+    codex.plan({"type": "tool_output", "bytes": 100_000}, {"type": "chat", "text": "y" * 2000})
+    thread = await codex_thread(crt, sessions, owner)
+    await crt.send_turn(thread.id, "read")
+    await finished(sessions, thread.id)
+    await crt.send_turn(thread.id, "talk")
+    await finished(sessions, thread.id, 2)
+    events = await events_of(sessions, thread.id)
+    assert data_of(events, "turn.completed")[0]["result"].strip() == "read it"
+    assert data_of(events, "turn.failed")[0]["error"] == "Codex produced more output than allowed"
+
+
+async def test_a_stream_past_its_own_limit_says_it_was_tool_output(crt, sessions, owner, codex, monkeypatch):
+    monkeypatch.setattr(codex_adapter, "TURN_STREAM_LIMIT_BYTES", 50_000)
+    codex.plan({"type": "tool_output", "bytes": 100_000})
+    thread = await codex_thread(crt, sessions, owner)
+    await crt.send_turn(thread.id, "read")
+    await finished(sessions, thread.id)
+    failed = data_of(await events_of(sessions, thread.id), "turn.failed")[0]
+    assert failed["error_code"] == "output_too_large" and "tool output" in failed["error"]

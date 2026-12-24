@@ -21,7 +21,7 @@ function hostDesktopTitle(platform?: string): string {
   return "This computer — native desktop";
 }
 
-export function NativeComputer({ agent, supported }: { agent: number; supported: boolean }) {
+export function NativeComputer({ agent, supported, onAccessChanged }: { agent: number; supported: boolean; onAccessChanged?: () => void }) {
   const [status, setStatus] = useState<NativeStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -67,13 +67,15 @@ export function NativeComputer({ agent, supported }: { agent: number; supported:
     );
   }
 
-  if (!status?.supported) return null;
+  if (status && !status.supported) return <p className="text-xs text-muted">Native desktop control is unavailable on this installation.</p>;
+  if (!status) return error ? <p role="alert" className="text-xs text-danger">Could not read native desktop permissions.</p> : null;
 
   async function act(method: NativeRequest["method"]) {
     setBusy(true);
     setError(null);
     try {
       await window.suparagent?.nativeControl({ method, agent });
+      if (method === "enable" || method === "disable") onAccessChanged?.();
       const value = await window.suparagent?.nativeControl({ method: "status", agent });
       if (value) setStatus(value as NativeStatus);
     } catch (e) {

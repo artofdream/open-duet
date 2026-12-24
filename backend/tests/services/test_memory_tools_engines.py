@@ -54,13 +54,27 @@ async def test_codex_gets_the_memory_server_for_the_thread_only(crt, sessions, o
     params = codex.received("thread/start")[0]["params"]
     server = params["config"]["mcp_servers"]["memory"]
     assert server["args"][-2] == "--mailbox" and "suparagent-memory-" in server["args"][-1]
-    assert server["enabled_tools"] == ["session_search", "session_read", "suggest_profile_change"]
+    assert server["enabled_tools"] == ["session_search", "session_read", "suggest_profile_change", "suggest_lesson", "knowledge_list", "knowledge_read", "support_ticket_classify", "support_ticket_close", "support_tickets_list", "support_ticket_update", "support_ticket_undo", "support_ticket_read_thread", "support_tickets_sync", "support_tickets_settings", "support_ticket_draft_reply", "support_request_setting", "support_knowledge_save", "support_ticket_suggest_reply"]
     assert server["default_tools_approval_mode"] == "approve"  # the tools only read or leave a draft: no card
     assert params["developerInstructions"].startswith("Be brief.") and memory_bridge.TOOL_NOTE in params["developerInstructions"]
     # A second turn resumes the thread with the same server.
     await crt.send_turn(thread.id, "again")
     await finished(sessions, thread.id, count=2)
     assert "memory" in codex.received("thread/resume")[0]["params"]["config"]["mcp_servers"]
+
+
+async def test_codex_switches_its_own_app_connectors_off_only_for_a_turn_that_asks(crt, sessions, owner, codex):
+    agent = await _agent(sessions, owner, "codex")
+    plain = await crt.create_thread(provider="codex", agent_id=agent.id)
+    await crt.send_turn(plain.id, "hi")
+    await finished(sessions, plain.id)
+    sorting = await crt.create_thread(provider="codex", agent_id=agent.id)
+    await crt.send_turn(sorting.id, "sort", builtin_apps_off=True)
+    await finished(sessions, sorting.id)
+    first, second = (start["params"] for start in codex.received("thread/start"))
+    assert "apps" not in (first["config"].get("features") or {})  # global behaviour is unchanged
+    assert second["config"]["features"]["apps"] is False
+    assert "support_ticket_classify" in second["config"]["mcp_servers"]["memory"]["enabled_tools"]
 
 
 async def test_codex_without_an_agent_or_with_notes_off_mounts_nothing(crt, sessions, owner, codex):

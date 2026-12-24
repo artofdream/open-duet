@@ -54,6 +54,8 @@ import { useToast } from "@/components/ui/Toast";
 import { listSavedApps, saveApp, saveErrorMessage, type SavedApp } from "@/lib/saved-apps";
 import { CONTINUE_TEXT, continuableTurnEndKey } from "@/lib/everyday";
 import { DelegationCard, AgentCreatedCard, TeamNoticeCard, TeamSetupCard } from "./TeamCards";
+import { RecordingPill } from "./RecordingPill";
+import { recordingCount } from "@/lib/run-trace";
 
 const STICK_DISTANCE_PX = 80;
 
@@ -111,6 +113,7 @@ export function Conversation({
   onUndo,
   onBranch,
   onFork,
+  onOpenTrace,
   onReply,
   onAddCitation,
   onOpenDataResult,
@@ -129,6 +132,8 @@ export function Conversation({
 }: {
   // Edit a past message and resend it in a new branch.
   onBranch?: (turnId: number, text: string) => Promise<boolean>;
+  // Open the Steps tab; when given, a running turn shows how many steps it has taken so far.
+  onOpenTrace?: () => void;
   onFork?: (turnId: number, opts: { inclusive: boolean }) => void;
   onReply?: (target: ReplyTarget) => void;
   onAddCitation?: (citation: CitationAttachment) => void;
@@ -468,6 +473,9 @@ export function Conversation({
 
           {transcript.runningTurnId !== null && (working || waitingOnYou) && (
             <WorkingStatus key={transcript.runningTurnId} phase={workingPhase(transcript.items)} turnId={transcript.runningTurnId} />
+          )}
+          {onOpenTrace && transcript.runningTurnId !== null && (
+            <RecordingPill count={recordingCount(transcript.items, transcript.runningTurnId)} onOpen={onOpenTrace} />
           )}
         </div>
       </div>

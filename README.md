@@ -103,6 +103,9 @@ end.
 - **Reuse instructions.** Save skills and start agents from templates. Skills
   are instructions you choose for a message. See [skills](docs/SKILLS.md) and
   [templates](docs/TEMPLATES.md).
+- **Repeat what an agent did (experimental).** See an answer's steps, save them as
+  a recorded run, and ask the agent to repeat them with new values. Off by default.
+  See [recorded runs](docs/RECORDED_RUNS.md).
 - **Use it from your phone.** Pair the phone app with your own server to chat,
   stop an answer, allow or deny a tool call, or create and edit agents and rooms.
   See the [phone app guide](docs/MOBILE.md).
@@ -236,6 +239,7 @@ details](backend/README.md#scheduling) and [environment settings](backend/.env.e
 - [Connected apps](docs/CONNECTED_APPS.md)
 - [App language settings](docs/LOCALIZATION.md)
 - [Skills](docs/SKILLS.md) and [templates](docs/TEMPLATES.md)
+- [Recorded runs](docs/RECORDED_RUNS.md) (experimental)
 - [Agent computers](docs/COMPUTERS.md), [native desktop](docs/NATIVE-DESKTOP.md),
   and [browser tools](docs/BROWSER.md)
 - [Features](docs/FEATURES.md) and [capability matrix](docs/CAPABILITIES.md)

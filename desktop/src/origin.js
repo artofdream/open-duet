@@ -37,11 +37,15 @@ function lockDown(webContents, origin, session) {
   webContents.on("will-redirect", stay);
   webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   webContents.on("will-attach-webview", (event) => event.preventDefault());
-  // Camera, location, notifications and the rest are not something this app asks for. The microphone (audio only,
-  // for dictation and Point and ask) is the one exception, and only for the app's own page.
-  session?.setPermissionRequestHandler((contents, permission, callback, details) => callback(microphoneOnly(permission, details, origin)));
+  // Only the app's own window may expand the panel. Remote pages are canvas pixels.
+  const fullscreen = (contents, permission, url, details) =>
+    permission === "fullscreen" && contents === webContents && details?.isMainFrame !== false && sameOrigin(url, origin);
+  session?.setPermissionRequestHandler((contents, permission, callback, details) =>
+    callback(fullscreen(contents, permission, details?.requestingUrl, details) || microphoneOnly(permission, details, origin)));
   // Electron's check handler reports one `mediaType`; its request handler reports a `mediaTypes` list.
-  session?.setPermissionCheckHandler?.((_contents, permission, requestingOrigin, details) => microphoneOnly(permission, { mediaTypes: [details?.mediaType], requestingUrl: requestingOrigin }, origin));
+  session?.setPermissionCheckHandler?.((contents, permission, requestingOrigin, details) =>
+    fullscreen(contents, permission, requestingOrigin, details) ||
+    microphoneOnly(permission, { mediaTypes: [details?.mediaType], requestingUrl: requestingOrigin }, origin));
 }
 
 function microphoneOnly(permission, details, origin) {

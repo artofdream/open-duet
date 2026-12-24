@@ -33,6 +33,10 @@ platform and release qualification limits.
 - **Skills.** Save or import reviewed Markdown instructions for an agent and
   choose them explicitly for a message. Skills do not execute scripts or grant
   permissions. See [skills](SKILLS.md).
+- **Recorded runs (experimental).** See the steps an agent took in an answer, save
+  them, and ask the agent to repeat them with new values. A repeat is a guided turn:
+  every action still asks for approval, and the result is compared with the
+  recording. Off by default. See [recorded runs](RECORDED_RUNS.md).
 
 ## Engines, approvals and computers
 

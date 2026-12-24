@@ -103,6 +103,10 @@ def unregister(registry: Path, agent: str) -> None:
 
 
 def _alive(pid: int) -> bool:
+    if os.name == "nt":
+        # os.kill(pid, 0) can terminate the process on Windows.
+        from app.computers.local_browser_viewer import windows_pid_alive
+        return windows_pid_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -147,6 +151,10 @@ def make_room(registry: Path, agent: str, cap: int, *, held=lambda state: False,
 
 
 def _kill_group(pid: int) -> None:
+    if os.name == "nt":
+        from app.computers.local_browser import _terminate_pid, broker_path
+        _terminate_pid(pid, str(broker_path()))
+        return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pid, sig)

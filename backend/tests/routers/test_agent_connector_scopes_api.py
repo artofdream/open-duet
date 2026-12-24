@@ -135,6 +135,29 @@ async def test_invalid_or_ungranted_account_ids_are_refused(api, monkeypatch, ap
     assert response.json().get("connector_account_scopes", {}) == {}
 
 
+async def test_a_removed_account_the_agent_still_holds_does_not_block_other_changes(api, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    from app.services import composio_service
+
+    accounts = [SimpleNamespace(id="ca_gmail_old", toolkit="gmail", status="ACTIVE"),
+                SimpleNamespace(id="ca_github", toolkit="github", status="ACTIVE")]
+
+    async def connected_accounts(*_args):
+        return list(accounts)
+
+    monkeypatch.setattr(composio_service, "accounts", connected_accounts)
+    agent = await new_agent(api)
+    url = f"/api/v1/agents/{agent['id']}"
+    await api.patch(url, json={"connector_scopes": {"gmail": "read"},
+                               "connector_account_scopes": {"gmail": ["ca_gmail_old"]}})
+    accounts.pop(0)  # disconnected since
+    saved = await api.patch(url, json={
+        "connector_scopes": {"gmail": "read", "github": "read"},
+        "connector_account_scopes": {"gmail": ["ca_gmail_old"], "github": ["ca_github"]},
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["connector_account_scopes"] == {"github": ["ca_github"]}
+
 # -- apps without curated tools -----------------------------------------------------------------------------------
 
 @pytest.fixture

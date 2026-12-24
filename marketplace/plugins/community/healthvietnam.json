@@ -1,8 +1,8 @@
 {
   "slug": "healthvietnam",
   "name": "Health Vietnam",
-  "version": "1.0.0",
-  "summary": "Hosted read-only Health Vietnam Medical MCP server providing evidence-based multilingual health guides, WHO Asia-Pacific clinical metric calculations, medical knowledge graphs, healthcare salary benchmarks, and medical job search across 15 languages. No authentication required; educational clinical reference only, not medical advice—do not send personal health identifiers (PHI).",
+  "version": "1.2.0",
+  "summary": "Hosted read-only Health Vietnam Medical MCP server (12 tools) providing evidence-based medical guides across 8 live languages (15 directory locales), 60 validated clinical calculators, 52 health quiz methodologies, 134,700+ Vietnam medical facilities & BHYT registries, medical knowledge graphs, and healthcare job/salary benchmarks. No authentication required; educational clinical reference only, not medical advice—do not send personal health identifiers (PHI).",
   "publisher": "Health Vietnam",
   "source_repo": "https://github.com/healthvietnam/healthvietnam.com",
   "endpoint": "https://healthvietnam.com/mcp",
@@ -10,6 +10,6 @@
   "privacy_url": "https://github.com/healthvietnam/healthvietnam.com/blob/main/EDITORIAL-STANDARDS.md",
   "terms_url": "https://github.com/healthvietnam/healthvietnam.com/blob/main/LICENSE",
   "license": "CC-BY-4.0",
-  "setup_instructions": "Connect the zero-auth Streamable HTTP endpoint https://healthvietnam.com/mcp directly in Suparagent (no API key or bearer token required). Discovery manifest: https://healthvietnam.com/.well-known/mcp.json. Available read-only tools: search_medical_guides, get_medical_knowledge_graph, search_medical_hubs, list_health_topics, recommend_clinical_tools, calculate_health_metric, get_clinical_methodology, get_health_quiz_methodology, calculate_vn_salary_benefits, search_healthcare_jobs, and get_career_knowledge_graph. Educational reference only; avoid sending PHI.",
-  "test_instructions": "Grant list_health_topics or calculate_health_metric to an agent. Call list_health_topics with no required filters, or calculate_health_metric for BMI with height_cm=170 and weight_kg=65. A successful call returns structured JSON clinical reference data (WHO Asia-Pacific thresholds) without authentication headers."
+  "setup_instructions": "Connect the zero-auth Streamable HTTP endpoint https://healthvietnam.com/mcp directly in Suparagent (no API key or bearer token required). Discovery manifest: https://healthvietnam.com/.well-known/mcp.json. Available read-only tools (12): search_medical_guides, get_medical_knowledge_graph, search_medical_hubs, list_health_topics, recommend_clinical_tools, calculate_health_metric (60 calculators), get_clinical_methodology, get_health_quiz_methodology (52 quizzes), search_medical_directory (134,700+ Vietnam facilities), calculate_vn_salary_benefits, search_healthcare_jobs, and get_career_knowledge_graph. Educational reference only; avoid sending PHI.",
+  "test_instructions": "Grant list_health_topics or calculate_health_metric to an agent. Call list_health_topics with no required filters, or calculate_health_metric for tool='bmi' with inputs={sex: 'male', age: 30, heightCm: 170, weightKg: 65} and lang='en'. A successful call returns structured JSON clinical reference data (WHO Asia-Pacific thresholds, BMR/TDEE) without authentication headers."
 }

@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app import agent_shares
 from app.schemas.computer import ComputerSummary
+from app.services import agent_skills
 from app.services import tool_scope as tool_scope_svc
 
 ApprovalMode = Literal["ask", "accept_edits", "approve_for_me", "plan", "full_access"]
@@ -408,6 +409,13 @@ class AgentResponse(BaseModel):
     instructions_reviewed_at: datetime | None = None
     computer_id: int | None = None
     computer: ComputerSummary | None = None
+    # Derived, never stored: true when the agent has a Customer support skill (services/agent_skills.is_support_worker).
+    is_support_worker: bool = False
+
+    @model_validator(mode="after")
+    def _support_worker(self):
+        self.is_support_worker = agent_skills.is_support_worker(self.id)
+        return self
 
     @field_validator("connector_shares", mode="before")
     @classmethod

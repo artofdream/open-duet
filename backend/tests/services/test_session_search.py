@@ -144,7 +144,7 @@ async def test_the_mcp_tool_end_to_end_and_disclosure_in_a_room(harness, session
     room = await rt.rooms.create({"name": "Standup", "member_ids": [agent.id], "default_responder_kind": "everyone"})
     await rt.rooms.post(room["id"], "What is up with contracts?")
     await rt.rooms.work(room["id"])
-    assert seen["tools"] == {"session_search", "session_read", "suggest_profile_change"}
+    assert seen["tools"] == {"session_search", "session_read", "suggest_profile_change", "suggest_lesson", "knowledge_list", "knowledge_read", "support_ticket_classify", "support_ticket_close", "support_tickets_list", "support_ticket_update", "support_ticket_undo", "support_ticket_read_thread", "support_tickets_sync", "support_tickets_settings", "support_ticket_draft_reply", "support_request_setting", "support_knowledge_save", "support_ticket_suggest_reply"}
     text = seen["found"]["content"][0]["text"]
     assert "vendor contract renews on 3 March" in text and "private to this person" in text and not seen["found"]["isError"]
     assert "renews on 3 March" in seen["read"]["content"][0]["text"]
