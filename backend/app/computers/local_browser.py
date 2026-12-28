@@ -588,6 +588,55 @@ def share_browser(state_dir: Path, agent_id: int, enabled: bool) -> dict[str, ob
         return browser_profile_info(state_dir, agent_id)
 
 
+SIGN_IN_KEEP_SECONDS = 30 * 24 * 3600
+
+
+def _close_gracefully(port, pid: int, marker: str | None, keep_session: bool = False) -> bool:
+    """Ask Chromium to quit and give it a moment: killing it outright loses the cookies it has not written yet,
+    which is a sign-in the person just made."""
+    import urllib.request
+    from websockets.sync.client import connect
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/json/version", timeout=1) as resp:
+            endpoint = json.load(resp)["webSocketDebuggerUrl"]
+        with connect(endpoint, open_timeout=2, close_timeout=1, max_size=None) as ws:
+            if keep_session:
+                _keep_session_cookies(ws)
+            ws.send(json.dumps({"id": 3, "method": "Browser.close"}))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if os.name == "posix":
+                    os.waitpid(pid, os.WNOHANG)  # reap our own child so it does not linger as a zombie
+            except ChildProcessError:
+                pass
+            if not pid_is_ours(pid, marker):
+                return True
+            time.sleep(0.1)
+    except Exception:  # noqa: BLE001 - the kill that follows ends it anyway
+        pass
+    return False
+
+
+def _keep_session_cookies(ws) -> None:
+    """Many sites sign a person in with a cookie that ends when the browser closes, and the agent's browser is another
+    launch. Give those an end date, so the sign-in just made is still there. The site can still end it at any time."""
+    def call(ident: int, method: str, params: dict) -> dict:
+        ws.send(json.dumps({"id": ident, "method": method, "params": params}))
+        while True:
+            message = json.loads(ws.recv(timeout=2))
+            if message.get("id") == ident:
+                return message.get("result") or {}
+
+    until = time.time() + SIGN_IN_KEEP_SECONDS
+    wanted = ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme", "sourcePort", "partitionKey")
+    kept = [{**{k: c[k] for k in wanted if k in c}, "expires": until}
+            for c in call(1, "Storage.getCookies", {}).get("cookies", []) if c.get("session")]
+    if kept:
+        call(2, "Storage.setCookies", {"cookies": kept})
+
+
 def _stop_record(folder: Path, name: str) -> bool:
     """End the browser one record file describes, if that pid is still ours. Always drops the record."""
     cdp_file = folder / name
@@ -606,7 +655,9 @@ def _stop_record(folder: Path, name: str) -> bool:
         marker = str(broker_path())  # the broker's command line names its program
     cdp_file.unlink(missing_ok=True)
     _SPAWNED_PIDS.discard(pid)
-    ended = _terminate_pid(pid, marker)
+    closed = name == UI_CDP_FILE and pid_is_ours(pid, marker) and _close_gracefully(
+        record.get("port"), pid, marker, keep_session=record.get("profile") == "agent")
+    ended = _terminate_pid(pid, marker) or closed
     _bookkeeping(engine_processes.forget, pid)
     return ended
 
@@ -626,6 +677,7 @@ def _ensure_locked(
     agent_id: int,
     start_url: str = "about:blank",
     profile_mode: str | None = None,
+    agent_profile: bool = False,
 ) -> int:
     import urllib.request
     from app.computers import local_browser_viewer as live
@@ -659,7 +711,10 @@ def _ensure_locked(
     (folder / "downloads").mkdir(parents=True, exist_ok=True)
     (folder / "uploads").mkdir(parents=True, exist_ok=True)
 
-    profile = folder / ("guest-profile" if desired_mode == "guest" else "profile")
+    if agent_profile:
+        profile, desired_mode = _agent_profile(state_dir, agent_id), "agent"
+    else:
+        profile = folder / ("guest-profile" if desired_mode == "guest" else "profile")
     if desired_mode == "guest":
         _kill_orphans_for_profile(profile)
         if profile.exists():
@@ -683,6 +738,8 @@ def _ensure_locked(
             "--disable-background-networking",
             "--disable-sync",
             "--disable-default-apps",
+            # The agent's own browser passes this too: without it, Linux cannot read cookies the other one saved.
+            *(["--password-store=basic"] if agent_profile else []),
             # Remote Meet audio is captured through Web Audio outside a gesture.
             *MEETING_AUDIO_BROWSER_FLAGS,
             "--window-size=1280,800",
@@ -732,7 +789,8 @@ def _ensure_locked(
             time.sleep(0.1)
 
         if ready:
-            _write_profile_mode(folder, desired_mode)
+            if not agent_profile:
+                _write_profile_mode(folder, desired_mode)
             ui_record.write_text(json.dumps(cdp_record))
             ui_record.chmod(0o600)
             return assigned_port
@@ -781,9 +839,47 @@ def reset_local_browser_profile(state_dir: Path, agent_id: int) -> dict[str, obj
         _kill_orphans_for_profile(selected)
         if selected.exists():
             shutil.rmtree(selected)
+        if mode != "guest":
+            # The agent's own browser keeps its sign-ins here, including those made in the sign-in window.
+            own = _agent_profile(state_dir, agent_id)
+            _kill_orphans_for_profile(own)
+            if own.exists():
+                shutil.rmtree(own)
         if was_running:
             _ensure_locked(state_dir, agent_id, "about:blank", profile_mode=mode)
         return {"mode": mode, "cleared": True, "restarted": was_running}
+
+
+def _agent_profile(state_dir: Path, agent_id: int) -> Path:
+    """The profile the agent's own browser uses (service.attach_browser passes the same folder to its server)."""
+    return state_dir / "browser-profiles" / f"agent-{agent_id}"
+
+
+def open_sign_in_browser(state_dir: Path, agent_id: int, url: str) -> int:
+    """A browser on the agent's own profile for the person to sign in with, shown in the Browser panel. The sign-in is
+    then there for the agent's later turns and routines. It is closed when the agent's next turn starts."""
+    from app.computers import local_browser_viewer as live
+
+    with _agent_lock(agent_id):
+        folder = live.state_folder(state_dir, agent_id)
+        if live._record_port(folder / CDP_FILE) is not None:
+            raise LocalBrowserError("The agent is using its browser right now. Try again when it has finished.")
+        _stop_locked(state_dir, agent_id)
+        return _ensure_locked(state_dir, agent_id, url, agent_profile=True)
+
+
+def close_sign_in_browser(state_dir: Path, agent_id: int) -> None:
+    """Free the agent's profile before its own browser needs it. Any other panel browser is left alone."""
+    from app.computers import local_browser_viewer as live
+
+    with _agent_lock(agent_id):
+        folder = live.state_folder(state_dir, agent_id)
+        try:
+            record = json.loads((folder / UI_CDP_FILE).read_text())
+        except (OSError, ValueError):
+            return
+        if record.get("profile") == "agent":
+            _stop_record(folder, UI_CDP_FILE)
 
 
 def stop_local_browser(state_dir: Path, agent_id: int) -> bool:

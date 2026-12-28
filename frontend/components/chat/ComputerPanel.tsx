@@ -96,7 +96,7 @@ const CLOUD_PROVIDERS = {
   muapi: {
     label: "Muapi",
     description:
-      "Muapi cloud containers are shell-only, have internet access, and bill per second while running.",
+      "Muapi cloud computers (shell or desktop) have internet access and bill per second while running.",
     status: () => api.muapiCredentialStatus(),
     save: (key: string) => api.saveMuapiCredential(key),
     remove: () => api.deleteMuapiCredential(),
@@ -639,7 +639,8 @@ function DockerComputerView({
     void act(() =>
       api.createAgentComputer(agent.id, {
         provider: cloudProvider,
-        ...(cloudProvider === "muapi" ? { memory_mb: muapiSize, kind: "shell" } : { kind }),
+        kind,
+        ...(cloudProvider === "muapi" ? { memory_mb: muapiSize } : {}),
         start: true,
       }),
     );
@@ -707,7 +708,7 @@ function DockerComputerView({
               {sleepWakeButton}
             </div>
           ) : computer.kind === "desktop" ? (
-            computer.provider === "boat" ? (
+            computer.provider === "boat" || computer.provider === "muapi" ? (
               <BoatDesktop computer={computer} agentName={agent.name} extraActions={sleepWakeButton} />
             ) : computer.provider === "boxd" ? (
               <DesktopPicture computer={computer} agentName={agent.name} extraActions={sleepWakeButton} />
@@ -1105,7 +1106,7 @@ function DockerComputerView({
                   )}
                 </div>
 
-                {cloudProvider === "muapi" ? (
+                {cloudProvider === "muapi" && (
                   <div className="grid grid-cols-3 gap-1.5">
                     {MUAPI_SIZES.map((size) => (
                       <button
@@ -1122,23 +1123,23 @@ function DockerComputerView({
                       </button>
                     ))}
                   </div>
-                ) : (
-                  <div className="flex gap-2">
-                    {(["desktop", "shell"] as const).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => setKind(mode)}
-                        className={cn(
-                          "flex-1 cursor-pointer rounded-lg border px-2.5 py-1.5 text-xs font-medium",
-                          kind === mode ? "border-accent bg-accent/10 text-ink" : "border-line bg-raised text-muted",
-                        )}
-                      >
-                        {mode === "desktop" ? "Desktop screen" : "Shell only"}
-                      </button>
-                    ))}
-                  </div>
                 )}
+
+                <div className="flex gap-2">
+                  {(["desktop", "shell"] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setKind(mode)}
+                      className={cn(
+                        "flex-1 cursor-pointer rounded-lg border px-2.5 py-1.5 text-xs font-medium",
+                        kind === mode ? "border-accent bg-accent/10 text-ink" : "border-line bg-raised text-muted",
+                      )}
+                    >
+                      {mode === "desktop" ? "Desktop screen" : "Shell only"}
+                    </button>
+                  ))}
+                </div>
 
                 {!createGate.enabled && <p className="text-warning">{createGate.reason}</p>}
                 {hasDockerComputer && (

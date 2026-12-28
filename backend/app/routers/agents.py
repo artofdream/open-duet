@@ -122,6 +122,8 @@ def _guard_create(request: Request, payload: AgentCreateRequest) -> None:
         raise _admin_only("outbound_policy")
     if payload.check_work is not None:
         raise _admin_only("check_work")
+    if payload.coding_tools:
+        raise _admin_only("coding_tools")
 
 
 def _guard_update(request: Request, payload: AgentUpdateRequest, agent) -> None:
@@ -147,6 +149,8 @@ def _guard_update(request: Request, payload: AgentUpdateRequest, agent) -> None:
         raise _admin_only("outbound_policy allow")
     if payload.works_on == "local" and getattr(agent, "works_on", "auto") != "local":
         raise _admin_only("works_on local")
+    if payload.coding_tools and not agent.coding_tools:
+        raise _admin_only("coding_tools")
 
 
 async def _check_work_target(rt: ThreadRuntime, agent_id: int | None, raw: dict | None) -> dict | None:
@@ -504,6 +508,7 @@ async def create_agent(payload: AgentCreateRequest, request: Request, rt: Thread
                 memory_upkeep=payload.memory_upkeep,
                 compaction_summary=payload.compaction_summary,
                 use_helper=payload.use_helper,
+                coding_tools=payload.coding_tools,
                 fallback_provider=payload.fallback_provider,
                 fallback_model=payload.fallback_model,
                 claude_account=payload.claude_account,
@@ -666,6 +671,7 @@ async def _apply_update(
             "memory_upkeep",
             "compaction_summary",
             "use_helper",
+            "coding_tools",
             "fallback_provider",
             "fallback_model",
             "claude_account",

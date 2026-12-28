@@ -143,6 +143,9 @@ async def set_identity(db: AsyncSession, user_id: str | None, *, only_if_unset: 
 async def create_session(
     db: AsyncSession, *, kind: str, label: str, scopes: str, person_id: int | None = None
 ) -> tuple[str, AuthSession]:
+    # A sign-in has already read the owner in this transaction. On SQLite, writing from that older read fails
+    # at once ("database is locked") if anyone else wrote since, so the write starts its own transaction.
+    await begin_write(db)
     token = credentials.new_session_token()
     now = utcnow()
     record = AuthSession(

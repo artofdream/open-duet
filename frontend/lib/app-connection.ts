@@ -95,7 +95,7 @@ export function continueText(app: string, level: "read" | "write" = "read"): str
 }
 
 // A setting an agent asked for with request_setting_change. The card, not the agent, makes the change.
-export const SETTING_NAMES = ["history_learning", "gmail_drafts"] as const;
+export const SETTING_NAMES = ["history_learning", "gmail_drafts", "muapi"] as const;
 export type SettingName = (typeof SETTING_NAMES)[number];
 
 export function parseSettingRequest(data: Record<string, unknown>) {
@@ -106,10 +106,23 @@ export function parseSettingRequest(data: Record<string, unknown>) {
     reason: typeof data.reason === "string" ? data.reason : "",
     agentId: typeof data.agent_id === "number" ? data.agent_id : 0,
     agentName: typeof data.agent_name === "string" ? data.agent_name : "",
+    // The MuAPI card only: what the owner is asked to allow.
+    ...(data.setting === "muapi" ? {
+      needs: Array.isArray(data.needs) ? data.needs.filter((n): n is string => typeof n === "string") : [],
+      tools: Array.isArray(data.tools) ? data.tools.filter((n): n is string => typeof n === "string") : [],
+    } : {}),
   };
 }
+
+// What each kind of MuAPI access lets an agent do, in the owner's words.
+export const MUAPI_NEEDS: Record<string, string> = {
+  data: "Research and lookups. Each paid call asks for your approval in chat.",
+  media: "Make images, video or audio. Each paid call asks for your approval in chat.",
+  posting: "See your connected social accounts and schedule or cancel posts. You approve every post.",
+};
 
 export const settingContinueText = (setting: SettingName): string =>
   setting === "history_learning" ? "I turned on learning from my past replies. Please continue."
     : setting === "gmail_drafts" ? "I allowed Gmail drafts. Please save the draft now."
+    : setting === "muapi" ? "I connected MuAPI and allowed you to use it. Please continue."
     : "I changed the setting. Please continue.";

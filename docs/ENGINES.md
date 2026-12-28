@@ -174,13 +174,13 @@ defaults (no capabilities, any model, a probe derived from `status()`).
 | Feature / Capability | Claude | Codex | Gemini CLI | Antigravity | Cursor | OpenCode (opt-in) | Generic ACP | OpenAI-compatible | OpenRouter |
 |---|---|---|---|---|---|---|---|---|---|
 | **Adapter kind** | native CLI | native CLI | ACP preset | ACP managed | ACP preset | ACP preset | ACP generic | API chat | API preset |
-| **Tools & function calling** | yes | yes | yes | yes | yes | yes | yes | no | no |
-| **Approval gate** | yes (Ask, Accept edits, Auto) | yes (Ask, Accept edits, Auto) | yes (Ask, Accept edits) | yes (Ask, Accept edits) | yes (Ask, Accept edits, Auto) | yes (Ask, Accept edits) | yes (allow_once) | no | no |
-| **App-mounted MCP** | yes (team, memory, computer) | yes (team, memory, Docker computer) | memory search only | memory search only | memory search only | memory search only | memory search only | no | no |
+| **Tools & function calling** | yes | yes | yes | yes | yes | yes | yes | yes, when the model supports function calling | yes, when the model supports function calling |
+| **Approval gate** | yes (Ask, Accept edits, Auto) | yes (Ask, Accept edits, Auto) | yes (Ask, Accept edits) | yes (Ask, Accept edits) | yes (Ask, Accept edits, Auto) | yes (Ask, Accept edits) | yes (allow_once) | yes (the app's own gate) | yes (the app's own gate) |
+| **App-mounted MCP** | yes (team, memory, computer) | yes (team, memory, Docker computer) | memory search only | memory search only | memory search only | memory search only | memory search only | yes (team, memory, pages, data, connected apps) | yes (team, memory, pages, data, connected apps) |
 | **Vision / Images** | yes (stream-json content) | no | no | no | no | no | no | no | no |
 | **Resume & session state** | yes (`--resume`) | yes (`thread/resume`) | yes (or folded history) | yes (or folded history) | yes (or folded history) | yes (or folded history) | yes (`session/load` or history) | stored history (24k cap) | stored history (24k cap) |
 | **Computers & browser** | Docker, browser, Mac desktop | Docker, browser | no | no | no | no | no | no | no |
-| **Connected apps (Composio)** | yes (GitHub, Gmail, Calendar) | yes (GitHub, Gmail, Calendar) | no | no | no | no | no | no | no |
+| **Connected apps (Composio)** | yes (GitHub, Gmail, Calendar) | yes (GitHub, Gmail, Calendar) | no | no | no | no | no | yes | yes |
 | **Reasoning effort selection** | no | yes (metadata supported) | yes (`thought_level`/`effort`) | yes (account catalog) | no | no | no | yes (reasoning models) | yes (reasoning models) |
 | **Mid-turn live steering** | no (queued) | yes (`turn/steer`) | no (queued) | no (queued) | no (queued) | no (queued) | no (queued) | no (queued) | no (queued) |
 | **Specialized routines** | Gmail draft routine | no | no | no | no | no | no | no | no |
@@ -321,12 +321,36 @@ gate; only an `allow_once` option approves (never `allow_always`), Deny picks
 
 ## OpenAI-compatible endpoint
 
-Chat only. `base_url`, optional default `model` and optional key are saved
+`base_url`, optional default `model` and optional key are saved
 encrypted (one `user_credential` row, `engine:openai_compat`). The key is sent
 only as `Authorization: Bearer` to that address, is kept for the same address
 only, and is never returned, logged or stored in events or the decision log;
 endpoint errors have it removed. Each turn sends the stored history (newest
 kept, 120,000 characters) with the agent's instructions as the system message.
+
+### Tools
+
+When the model supports function calling, the app runs the tool loop itself
+(`openai_chat_adapter.py`, `chat_tools.py`): it offers the tools, puts every
+call to the same approval gate as the other engines, runs it and sends the
+result back. The tools are:
+
+- the app's MCP servers mounted for the turn (team, memory, pages, check-backs,
+  Chrome, Data, connected apps, marketplace);
+- `Read`, `Write`, `Edit`, `Glob`, `Grep` and `Bash` in the agent's workspace.
+  These are off when **Allow tools on this computer** is off, on a server with
+  host execution disabled, with the turn sandbox on, and in draft-only, ticket
+  and no-tools turns. Plan only offers the three reading tools. The shell gets
+  no environment variable whose name looks like a credential.
+
+A turn stops after 64 model requests, 200 calls, or the same call failing three
+times. If the server answers that it has no tool support, the turn continues as
+a plain chat. A local model that writes a call as `<tool_call>` text is still
+understood. Earlier turns' tool results are not sent again. There is no agent
+computer or browser and no image input. Small local models often choose tools
+badly.
+
+Checked against a mock endpoint; no turn has yet been run with a real model.
 
 ## OpenRouter
 
@@ -345,7 +369,7 @@ differences:
   malformed key check reports unavailable without displaying its body.
 - Model ids use `vendor/model` with an optional variant such as `:free`.
   Refresh lists up to 600 models from `GET /models`, labels free models, and
-  puts free models supporting tools first (this engine remains chat only).
+  puts free models supporting tools first (tools work only on models that support them).
   A free-tier key with no chosen model uses the first available free model.
   Other keys require a chosen model; the app does not select a paid model.
 - Requests to openrouter.ai also carry OpenRouter's optional app-attribution
@@ -353,7 +377,7 @@ differences:
   `X-Title: Suparagent`. They tell OpenRouter that this account's traffic comes
   from Suparagent (OpenRouter uses them for its public app rankings), and they
   are sent only to openrouter.ai.
-- Chat only, like any OpenAI-compatible endpoint: no tools, images or
+- Tools work as for any OpenAI-compatible endpoint; no images or
   computers. HTTP 402 is a credit limit. A `free-models-per-day` refusal is a
   usage limit; a general 429 is a rate limit. No reset time is guessed.
 
@@ -391,7 +415,8 @@ differences:
   **not recorded in any spend ledger and does not count toward spending limits**,
   and is billed by MuAPI to the account that owns the key. The app has no
   per-token price for these models, so it does not estimate one.
-- Chat only, like any OpenAI-compatible endpoint: no tools, approvals, images or
+- Tools work as for any OpenAI-compatible endpoint, on models that support
+  function calling, with at most 64 tools a request. No images or
   computers.
 
 Tested with a mock endpoint (model order, the key and host rules, a refused or

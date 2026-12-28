@@ -92,6 +92,7 @@ export function BrowserPanel({
   const [showProfiles, setShowProfiles] = useState(false);
   const [profileMode, setProfileMode] = useState<BrowserProfileMode>("persistent");
   const [profileBusy, setProfileBusy] = useState(false);
+  const [shared, setShared] = useState(false);
 
   const pipAgentId = useBrowserPictureInPicture();
   const pipSupported = supportsBrowserPictureInPicture();
@@ -139,12 +140,12 @@ export function BrowserPanel({
   useEffect(() => {
     let active = true;
     void api.getBrowserProfile(agentId).then((info) => {
-      if (active) setProfileMode(info.mode);
+      if (active) { setProfileMode(info.mode); setShared(info.shared); }
     }).catch(() => {});
     return () => {
       active = false;
     };
-  }, [agentId]);
+  }, [agentId, showProfiles]);
 
   useEffect(() => {
     if (showProfiles) profilesDialogRef.current?.showModal();
@@ -812,10 +813,25 @@ export function BrowserPanel({
     try {
       await api.updateBrowserProfile(agentId, { action: "switch", mode: nextMode });
       setProfileMode(nextMode);
+      setShared(false);
       setShowProfiles(false);
       reconnect();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not switch browser profile.");
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const toggleShared = async (next: boolean) => {
+    if (next && !window.confirm(`Let ${agentName} use every tab and signed-in site in this browser session?`)) return;
+    setProfileBusy(true);
+    setError(null);
+    try {
+      await api.updateBrowserProfile(agentId, { action: next ? "share" : "unshare" });
+      setShared(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not change sharing.");
     } finally {
       setProfileBusy(false);
     }
@@ -1212,6 +1228,23 @@ export function BrowserPanel({
               </div>
             </label>
           </div>
+
+          <label className="flex cursor-pointer items-start gap-2.5 border-t border-line pt-3">
+            <input
+              type="checkbox"
+              disabled={profileBusy}
+              checked={shared}
+              onChange={(event) => void toggleShared(event.target.checked)}
+              className="mt-0.5"
+            />
+            <span>
+              <span className="block font-medium text-ink">Let {agentName} use this browser session</span>
+              <span className="block text-[11px] text-muted">
+                Gives it every tab and site you signed in to in this panel. Ends when the browser restarts or you switch profiles.
+              </span>
+              {error && <span role="alert" className="block text-[11px] text-danger">{error}</span>}
+            </span>
+          </label>
 
           <div className="flex items-center justify-between border-t border-line pt-3">
             <span className="text-[11px] text-muted">Need a fresh sign-in?</span>

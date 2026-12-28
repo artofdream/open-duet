@@ -17,7 +17,7 @@ import asyncio
 import html
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -28,7 +28,7 @@ from app.db.models import Agent, SupportTicket, Thread
 from app.db.models.support_ticket import TICKET_STATUSES
 from app.db.transactions import begin_write
 from app.support_ticket_spec import REFERENCE_RULES, SUGGEST_RULES, reference_line
-from app.services import agent_memory, composio_bridge, composio_service, support_links, support_settings, support_ticket_receipts, support_ticket_threads
+from app.services import agent_memory, composio_bridge, composio_service, knowledge_base, support_links, support_settings, support_ticket_receipts, support_ticket_threads
 from app.services.shadow_report import address_of, when_of
 
 logger = get_logger(__name__)
@@ -1231,8 +1231,62 @@ async def set_auto_sync(rt, agent_id: int, minutes: int) -> dict | None:
     return support_settings.set_auto_sync(agent_id, minutes)
 
 
+REPOSITORY_PAGES = 5   # at most 150 repositories are offered in the picker, most recently pushed first
+
+
+async def add_reference_source(rt, agent_id: int, repo: str, path: str | None = None) -> dict | None:
+    """The owner's Add on a reference source (the chat can add one too). {"error","code"} when refused; None: not this owner's agent."""
+    async with rt.session() as db:
+        if await _agent(db, rt, agent_id) is None:
+            return None
+    found, why = support_settings.add_reference(agent_id, repo, path)
+    return found if found is not None else {"error": why, "code": "bad_source"}
+
+
+async def saved_answers(rt, agent_id: int) -> dict | None:
+    """The titles of the knowledge base entries this agent may read. None: not this owner's agent."""
+    async with rt.session() as db:
+        if await _agent(db, rt, agent_id) is None:
+            return None
+        entries = await knowledge_base.visible_to(db, rt.owner_id, agent_id)
+        return {"saved_answers": [e.title for e in entries]}
+
+
+async def reference_repositories(rt, agent_id: int) -> dict | None:
+    """Repository names to offer as reference sources, read with the agent's own GitHub grant. `error` says why there are none.
+    None: not this owner's agent."""
+    listing = composio_tools.BY_NAME["github_list_my_repositories"]
+    page = {"type": "integer", "minimum": 1, "maximum": REPOSITORY_PAGES, "description": "Page"}
+    listing = replace(listing, properties={**listing.properties, "page": page}, fields=("full_name",), defaults=(("sort", "pushed"),))
+    async with rt.session() as db:
+        agent = await _agent(db, rt, agent_id)
+        if agent is None:
+            return None
+        accounts = composio_bridge.accounts_for(agent.connector_account_scopes).get("github", [])
+        if composio_bridge.apps_for(agent.connector_scopes).get("github") not in composio_tools.LEVELS or not accounts:
+            return {"repositories": [], "error": "This agent has no GitHub access. Give it access in the agent's connected apps."}
+        names, error = [], None
+        for account in accounts:
+            for number in range(1, REPOSITORY_PAGES + 1):
+                sent, _ = composio_tools.clean_arguments(listing, {"per_page": composio_tools.MAX_ITEMS, "page": number})
+                try:
+                    result = await composio_service.run_tool(db, rt.owner_id, lambda key: composio_bridge.make_client(key), listing, sent,
+                                                             None, account_id=account, allowed_account_ids=accounts, shares=agent.connector_shares or {})
+                except Exception:  # noqa: BLE001  the picker is a convenience: a name can still be typed
+                    result = {"error": "GitHub could not be read."}
+                rows = result.get("repositories")
+                if not isinstance(rows, list):
+                    error = "Your repositories could not be listed. You can still type one."
+                    break
+                names += [r["full_name"] for r in rows if isinstance(r, dict) and isinstance(r.get("full_name"), str)]
+                if len(rows) < composio_tools.MAX_ITEMS:
+                    break
+    names = list(dict.fromkeys(names))
+    return {"repositories": names, "error": None if names else error}
+
+
 async def remove_reference_source(rt, agent_id: int, repo: str, path: str | None = None) -> dict | None:
-    """The owner's Remove on a reference source (adding is done by chat). {"error","code"} when no such source; None: not this owner's agent."""
+    """The owner's Remove on a reference source. {"error","code"} when no such source; None: not this owner's agent."""
     async with rt.session() as db:
         if await _agent(db, rt, agent_id) is None:
             return None

@@ -80,7 +80,6 @@ export function ChooseTeam({
   const [goals, setGoals] = useState<SuggestGoal[]>([]);
   const [pickedGoals, setPickedGoals] = useState<string[]>([]);
   const [about, setAbout] = useState("");
-  const [quickOnly, setQuickOnly] = useState(false);
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const [helpNote, setHelpNote] = useState<string | null>(null);
   const [profileDone, setProfileDone] = useState(false);
@@ -131,7 +130,7 @@ export function ChooseTeam({
     setBusy(true);
     setHelpNote(null);
     try {
-      const { suggestions } = await api.suggestTemplates(pickedGoals, about.trim(), quickOnly ? "express" : "guided");
+      const { suggestions } = await api.suggestTemplates(pickedGoals, about.trim(), "guided");
       const ids = preTick(suggestions, catalog?.templates ?? []);
       setChosen(ids);
       setReasons(suggestionReasons(suggestions.filter((s) => ids.includes(s.template_id))));
@@ -340,10 +339,6 @@ Chat with your team lead instead
               onChange={(event) => setAbout(event.target.value)}
               className="w-full rounded-md border border-line bg-transparent px-2 py-1 text-xs"
             />
-          </label>
-          <label className="flex cursor-pointer items-center gap-2 text-xs">
-            <input type="checkbox" checked={quickOnly} onChange={() => setQuickOnly((v) => !v)} />
-            <span>Only workers that start with no questions</span>
           </label>
           <div className="flex flex-wrap items-center gap-2">
             <button

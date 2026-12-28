@@ -130,6 +130,7 @@ function makeDraft(agent: Agent) {
     fallback_provider: agent.fallback_provider ?? null,
     fallback_model: agent.fallback_model ?? null,
     use_helper: agent.use_helper !== false,
+    coding_tools: agent.coding_tools === true,
     cache_keep_warm: agent.cache_keep_warm ?? null,
     check_work: (agent.check_work ?? null) as CheckWorkConfig,
     workspace_path: agent.workspace_path ?? "",
@@ -304,6 +305,7 @@ export function AgentSettingsAccordion({
         memory_upkeep: target.memory_upkeep,
         compaction_summary: target.compaction_summary,
         use_helper: target.use_helper,
+        coding_tools: target.coding_tools,
         cache_keep_warm: target.cache_keep_warm,
         tools_off: target.tools_off,
         section: target.section.trim() || null,
@@ -835,6 +837,19 @@ export function AgentSettingsAccordion({
                   onChange={() => applyImmediate({ use_helper: !draft.use_helper })}
                 />
                 Use fast helper model for summaries and titles
+              </label>
+              <label className="flex cursor-pointer items-start gap-2 text-ink">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={draft.coding_tools}
+                  disabled={busy}
+                  onChange={() => applyImmediate({ coding_tools: !draft.coding_tools })}
+                />
+                <span>
+                  Coding tools: web search, subagents, skills and a to-do list. Commands still follow your approval mode.
+                  Web access together with a shell lets a hostile page try to leak data, so avoid Full access with it.
+                </span>
               </label>
             </div>
           </div>

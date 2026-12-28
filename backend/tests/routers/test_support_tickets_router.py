@@ -185,6 +185,64 @@ async def test_reference_sources_are_listed_with_the_settings_and_removed_by_an_
     assert required_scope("DELETE", "/agents/12/tickets/reference-sources") == "admin"
 
 
+async def test_reference_sources_can_be_added_by_an_admin_only_and_saved_answers_listed(client, rt, cli):
+    from fastapi import FastAPI
+    from app.auth.policy import required_scope
+    from app.services import knowledge_base, support_settings
+    from tests.routers.test_agents_manage_api import PHONE, AsPrincipal
+
+    agent = await made(client)
+    base = f"/api/v1/agents/{agent['id']}/tickets"
+    added = await client.post(f"{base}/reference-sources", json={"repo": "https://github.com/acme/docs", "path": "help"})
+    assert added.status_code == 200 and added.json()["reference_sources"][0]["repo"] == "acme/docs"
+    twice = await client.post(f"{base}/reference-sources", json={"repo": "acme/docs", "path": "help"})
+    assert twice.status_code == 422 and twice.json()["detail"]["error_code"] == "bad_source"
+    assert (await client.post(f"{base}/reference-sources", json={"repo": "not a repo"})).status_code == 422
+    assert (await client.post("/api/v1/agents/987654/tickets/reference-sources", json={"repo": "acme/faq"})).status_code == 404
+
+    listed = (await client.get(f"{base}/reference-repositories")).json()
+    assert listed["repositories"] == [] and "no GitHub access" in listed["error"]
+
+    async with rt.session() as db:
+        await knowledge_base.create(db, rt.owner_id, title="Refunds", body="No refunds.")
+        await knowledge_base.create(db, rt.owner_id, title="Hidden", body="Other agents.", all_agents=False, agent_ids=[])
+    assert (await client.get(f"{base}/saved-answers")).json() == {"saved_answers": ["Refunds"]}
+
+    app = FastAPI()
+    app.include_router(agents_router, prefix="/api/v1")
+    app.include_router(tickets_router, prefix="/api/v1")
+    app.dependency_overrides[agents_runtime] = lambda: rt
+    app.add_middleware(AsPrincipal, principal=PHONE)
+    async with client_for(app) as phone:
+        assert (await phone.post(f"{base}/reference-sources", json={"repo": "acme/faq"})).status_code == 403
+        assert (await phone.get(f"{base}/reference-repositories")).status_code == 403
+    assert [s["repo"] for s in support_settings.load(agent["id"])["reference_sources"]] == ["acme/docs"]
+    assert required_scope("POST", "/agents/12/tickets/reference-sources") == "admin"
+
+
+async def test_repositories_are_read_page_by_page_with_the_agents_github_grant(client, rt, cli, monkeypatch):
+    from app.db.models import Agent
+    from app.services import composio_service
+
+    agent = await made(client)
+    async with rt.session() as db:
+        row = await db.get(Agent, agent["id"])
+        row.connector_scopes = {"github": "read"}
+        row.connector_account_scopes = {"github": ["gh1"]}
+        await db.commit()
+    pages = []
+
+    async def run_tool(db, owner_id, make_client, tool, arguments, alias, **more):
+        assert more["account_id"] == "gh1" and tool.name == "github_list_my_repositories"
+        pages.append(arguments["page"])
+        count = 30 if arguments["page"] == 1 else 1
+        return {"repositories": [{"full_name": f"acme/r{arguments['page']}-{n}"} for n in range(count)]}
+
+    monkeypatch.setattr(composio_service, "run_tool", run_tool)
+    listed = (await client.get(f"/api/v1/agents/{agent['id']}/tickets/reference-repositories")).json()
+    assert pages == [1, 2] and len(listed["repositories"]) == 31 and listed["error"] is None
+
+
 # -- suggested replies ---------------------------------------------------------------------------------------------------
 
 SUGGESTION_SHAPE = {"state", "text", "sources", "gaps", "generated_at", "based_on_customer_at", "edits_count", "stale", "reason", "busy"}

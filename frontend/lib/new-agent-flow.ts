@@ -30,11 +30,22 @@ export function fallbackFields(description: string): WizardFields {
   return { name: "New agent", title: "", description: text, instructions: text ? `You help with this job: ${text}` : "", approval_mode: "ask" };
 }
 
-// The templates offered on step 1: every bundled worker (featuredShortlist already caps the list at MAX_HIRE).
-// Four hid the later ones, such as Customer support, which is seventh.
-export const WIZARD_TEMPLATES = 8;
-export function wizardTemplates(templates: AgentTemplate[], featured: (templates: AgentTemplate[]) => AgentTemplate[]): AgentTemplate[] {
-  return featured(templates).filter((template) => template.available).slice(0, WIZARD_TEMPLATES);
+// The templates offered on step 1: every one that can be added, the most widely useful first (a chosen order, not
+// usage figures). One is picked here, so there is no cap; a cap hid the later ones. One not listed goes to the end.
+export const WIZARD_ORDER = [
+  "engineering-coding",
+  "support-customer-satisfaction",
+  "sales-sales",
+  "marketing-seo",
+  "marketing-social-media",
+  "assistant-web",
+  "growth-gtm-engineer",
+  "marketing-ad-manager",
+  "marketing-motion-graphics",
+];
+export function wizardTemplates(templates: AgentTemplate[]): AgentTemplate[] {
+  const rank = (template: AgentTemplate) => { const at = WIZARD_ORDER.indexOf(template.id); return at < 0 ? WIZARD_ORDER.length : at; };
+  return templates.filter((template) => template.available).sort((a, b) => rank(a) - rank(b));
 }
 
 // An approval mode the flow does not offer (for example from a saved default) is shown as the safe choice.

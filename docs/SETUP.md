@@ -240,7 +240,7 @@ What to know:
 - **One backend process for the live parts.** The typing preview and a live Allow or Deny answer are handled in the memory of the process running the turn. With several backend processes, stored events still reach every stream within about a second, and an answer recorded by another process is noticed within about a second.
 - **Databases.** SQLite and PostgreSQL are covered by the current backend test suite and CI. The local live checks recorded here do not cover every engine/database/platform combination.
 - The heartbeat and expiry times (`THREAD_HEARTBEAT_SECONDS`, default 10, and `THREAD_LEASE_SECONDS`, default 60) are internal tuning values; you should not need to change them.
-- A turn whose engine does nothing (no event, no typing) for `TURN_STALL_SECONDS` (default 600) while not waiting on an approval is stopped and fails with `engine_stalled`; set `0` to turn this off, or raise it for long silent tool runs. Only one backend can use a SQLite database at a time: a second one refuses to start and names the process using it. See [RELIABILITY.md](RELIABILITY.md).
+- A turn whose engine does nothing (no event, no typing) for `TURN_STALL_SECONDS` (default 600) while not waiting on an approval is stopped and fails with `engine_stalled` (six times as long while a tool call is running); set `0` to turn this off, or raise it for long silent tool runs. Only one backend can use a SQLite database at a time: a second one refuses to start and names the process using it. See [RELIABILITY.md](RELIABILITY.md).
 - Current CI covers SQLite and PostgreSQL; focused live engine checks cover Claude and Codex on macOS. This is not a compatibility claim for every supported engine or platform.
 
 ## Desktop app (from a source checkout, experimental)

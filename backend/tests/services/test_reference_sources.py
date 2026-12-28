@@ -89,6 +89,8 @@ def test_the_guard_does_nothing_without_sources_then_limits_github_to_the_listed
     assert "ask the owner" in refused("github_list_commits", {"owner": "acme", "repo": "product"})
     assert refused("github_list_my_repositories", {}) is None and refused("github_get_authenticated_user", {}) is None
     assert refused("github_search_issues", {"q": "repo:acme/docs refund"}) is None
+    assert refused("github_search_code", {"owner": "acme", "repo": "docs", "query": "refund"}) is None
+    assert refused("github_search_code", {"owner": "acme", "repo": "product", "query": "refund"})
     assert refused("github_search_issues", {"q": "refund"}) and refused("github_search_issues", {"q": "repo:acme/docs repo:acme/product x"})
     assert refused("github_search_issues", {"q": "repo:acme/docs org:acme"})
     assert refused("app_run_action", {"app": "github", "action": "GITHUB_GET_REPOSITORY_CONTENT", "arguments": {}})

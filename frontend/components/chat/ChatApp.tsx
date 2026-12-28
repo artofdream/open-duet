@@ -1691,7 +1691,7 @@ export function ChatApp() {
           <LanguageSelect compact />
           {ready && fullAccess ? (
             <NotificationBell
-              elevated={routinesOpen || panel === "usage"}
+              elevated={routinesOpen}
               onOpen={() => {
                 setRoutinesOpen(false);
                 if (panel === "usage") setPanel(null);
@@ -2036,7 +2036,7 @@ export function ChatApp() {
       )}
       {plannerOpen && agents !== null && <PlannerPanel key={params.get("task")} taskId={parseThreadId(params.get("task"))} agents={agents} threads={threads ?? []} onClose={() => setPlannerOpen(false)} onOpenRoutines={() => { setPlannerOpen(false); setRoutinesOpen(true); }} />}
       {workflowsOpen && agents !== null && (
-        <WorkflowsPanel agents={agents} engines={engines ?? []} onClose={() => setWorkflowsOpen(false)} />
+        <WorkflowsPanel agents={agents} engines={engines ?? []} />
       )}
       {agentsOpen && agents !== null && (
         <AgentsPanel
@@ -2098,6 +2098,7 @@ export function ChatApp() {
               answering={answering}
               approvalErrors={approvalErrors}
               onAnswer={answer}
+              onOpenSignIn={(place) => { setWorkspaceTab(place === "browser" ? "browser" : "screen"); setPanel("computer"); }}
               onReactionReply={sendReactionReply}
               sendingReactionReplyDisabled={sendingReactionReplyDisabled || sending}
               remembered={remembered}

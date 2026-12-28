@@ -22,6 +22,8 @@ Session rules (verified against Claude Code 2.1.232):
 
 import asyncio
 import json
+import re
+import threading
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -71,6 +73,10 @@ _KINDS = {
     "Read": "file_read",
     "Glob": "file_read",
     "Grep": "file_read",
+    "WebSearch": "file_read",
+    "WebFetch": "file_read",
+    "Task": "delegate",
+    "Agent": "delegate",
     COMPUTER_TOOL_PREFIX + "exec": "command",
     COMPUTER_TOOL_PREFIX + "exec_status": "file_read",
     COMPUTER_TOOL_PREFIX + "write_file": "file_write",
@@ -123,6 +129,69 @@ class _Attempt:
         )
 
 
+# The first CLI seen to echo stdin messages reliably enough to tell whether one is still waiting.
+STEERING_MIN_VERSION = (2, 1, 282)
+# How long a turn waits, silent, for the CLI to start on a message sent just before its result.
+STEER_WAIT_SECONDS = 30.0
+
+
+def _can_steer(version: str | None) -> bool:
+    found = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", version or "")
+    return found is not None and tuple(map(int, found.groups())) >= STEERING_MIN_VERSION
+
+
+class _Steering:
+    """Messages sent into one run. The lock makes "send" and "end the turn"
+    exclusive, so a message is either run by this process or refused."""
+
+    def __init__(self, control: local_claude_runner.RunControl, sink: EventSink) -> None:
+        self.sink = sink
+        self._control = control
+        self._lock = threading.Lock()
+        self._pending: set[str] = set()
+        self._closed = False
+        self._timer: threading.Timer | None = None
+
+    def send(self, text: str) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            message_id = str(uuid4())
+            if not self._control.send(local_claude_runner.user_message_line(text, uuid=message_id)):
+                return False
+            self._pending.add(message_id)
+            return True
+
+    def line_read(self, replayed: list[str]) -> None:
+        with self._lock:
+            self._pending.difference_update(replayed)
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+    def end_turn(self) -> bool:
+        """At a result: close stdin unless a message is still waiting to run."""
+        with self._lock:
+            if not self._pending:
+                self._close_locked()
+                return True
+            self._timer = threading.Timer(STEER_WAIT_SECONDS, self.close)
+            self._timer.daemon = True
+            self._timer.start()
+            return False
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        self._closed = True
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self._control.close_stdin()
+
+
 def _issue_permit(ctx: TurnContext, handle: ApprovalHandle, tool_input: dict, native_epoch: int | None = None) -> bool:
     """For an allowed computer call, the one-use permit the computer's MCP
     server must find before it runs the call. Other calls need none."""
@@ -160,7 +229,8 @@ class ClaudeAdapter:
     # Tools with approvals (the CLI asks over stdio), the computer's MCP server,
     # `--resume`, agent computers, and images as stream-json content blocks.
     capabilities = Capabilities(
-        tools=True, approvals=True, mcp=True, images=True, resume=True, computers=True, native_desktop=True, connected_apps=True
+        tools=True, approvals=True, mcp=True, images=True, resume=True, computers=True, native_desktop=True, connected_apps=True,
+        steering=True,
     )
     # The CLI's own aliases; any model id the CLI accepts also works.
     models = [
@@ -171,11 +241,23 @@ class ClaudeAdapter:
     custom_models = True
     needs_config = False
 
+    def __init__(self) -> None:
+        # Set by status(): whether the installed CLI can take messages mid-turn.
+        self._steerable_cli = False
+        self._steering: dict[int, _Steering] = {}
+
+    async def steer_turn(self, turn_id: int, text: str) -> str:
+        run = self._steering.get(turn_id)
+        if run is None or not await asyncio.to_thread(run.send, text):
+            return "refused"
+        return "steered" if await run.sink.emit("turn.steered", {"text": text}) else "indeterminate"
+
     def new_session_id(self) -> str:
         return str(uuid4())
 
     async def status(self) -> ProviderStatus:
         cli = await local_claude_runner.get_status()
+        self._steerable_cli = _can_steer(cli.version)
         ready = cli.installed and cli.signed_in is True
         return ProviderStatus(
             ready=ready,
@@ -268,6 +350,8 @@ class ClaudeAdapter:
             control.pause_deadline()
             return control.resume_deadline
         ctx.hold_clock = hold_clock
+        # Only a tools run keeps stdin open, so only it can be steered.
+        steering = _Steering(control, sink) if tools and self._steerable_cli else None
         queue: asyncio.Queue = asyncio.Queue()
         answering: set[asyncio.Task] = set()
         tools_by_request: dict[str, str] = {}
@@ -280,10 +364,16 @@ class ClaudeAdapter:
             items: list = [("delta", chunk) for chunk in normalizer.feed(line)]
             items += [("message", text) for text in normalizer.take_messages()]
             tool_events = normalizer.take_tool_events()
+            replayed = normalizer.take_replayed()
+            if steering is not None:
+                steering.line_read(replayed)
             if tools:
                 items += [("tool", event) for event in tool_events]
                 if normalizer.final is not None:
-                    control.close_stdin()  # the turn is over; let the CLI exit
+                    if steering is None:
+                        control.close_stdin()  # the turn is over; let the CLI exit
+                    elif not steering.end_turn():
+                        normalizer.hold_result()  # a message sent during the turn runs next
             if items:
                 loop.call_soon_threadsafe(_put_all, queue, items)
             return normalizer.over_limit
@@ -409,6 +499,8 @@ class ClaudeAdapter:
                     logger.exception("could not record a Claude event", thread_id=ctx.thread_id)
 
         pump_task = asyncio.create_task(pump())
+        if steering is not None:
+            self._steering[ctx.turn_id] = steering
         # Only what the thread's agent or request set is passed on, so a plain
         # thread launches exactly as before.
         extra = {}
@@ -465,6 +557,8 @@ class ClaudeAdapter:
             extra["system_prompt"] = "\n\n".join(notes)
         if ctx.images:
             extra["images"] = ctx.images
+        if ctx.coding_tools and host_tools and ctx.computer is None:
+            extra["coding"] = True
         approval_mode = ctx.approval_mode
         if approval_mode == "approve_for_me" and (ctx.tickets_only or ctx.builtin_apps_off or any((
             ctx.computer, ctx.browser, ctx.host_motion, ctx.team_launch,
@@ -490,6 +584,7 @@ class ClaudeAdapter:
                 approval_mode=approval_mode,
                 # A removed account raises here; a turn never falls back to another login.
                 config_dir=claude_accounts.config_dir(ctx.claude_account),
+                **({"replay": True} if steering is not None else {}),
                 **extra,
             )
         except Exception as exc:  # noqa: BLE001
@@ -497,6 +592,10 @@ class ClaudeAdapter:
                 logger.exception("Claude run crashed", thread_id=ctx.thread_id)
             attempt.error = exc
         finally:
+            if steering is not None:
+                self._steering.pop(ctx.turn_id, None)
+                steering.close()
+            normalizer.settle()
             queue.put_nowait(("end", None))
             await pump_task
             for task in list(answering):

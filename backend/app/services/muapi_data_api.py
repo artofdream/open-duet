@@ -142,6 +142,7 @@ SOCIAL_TOOL_DEFINITIONS = (
             "media_url": {"type": "string", "maxLength": 2000, "description": "Public https URL of the image or video."},
             "title": {"type": "string", "maxLength": 150},
             "tags": {"type": "array", "maxItems": 30, "items": {"type": "string", "maxLength": 50}},
+            "ai_generated": {"type": "boolean", "description": "Set true when the image, video or audio was made with AI, so the post is sent marked as AI-generated."},
         }},
     },
     {
@@ -154,6 +155,9 @@ SOCIAL_TOOL_DEFINITIONS = (
 # MuAPI's public catalog lists a price for each publish model ("instagram-publish" ...). It is a listed price, not a
 # measured charge: queuing and cancelling cost nothing, and what a published post costs was not observed.
 _PRICE_TTL = 3600.0
+# The publish field that asks the platform to label a post as AI-generated. ASSUMED: MuAPI's published docs list no
+# such field, so this is not confirmed to label anything. Change the name here once MuAPI documents it.
+AI_LABEL_FIELD = "is_ai_generated"
 _listed: dict[str, tuple[float, float | None]] = {}  # network -> (fetched at, listed USD price)
 _account_network: dict[int, str] = {}  # account id -> network, learned when the accounts were last listed
 DEFAULT_LISTED_PRICE = 0.02
@@ -170,6 +174,12 @@ def listed_price_note(account_id: object) -> str:
 PUBLIC_POSTING_TOOLS = frozenset({"muapi_social_schedule", "muapi_social_cancel"})
 TOOL_DEFINITIONS = TOOL_DEFINITIONS + SOCIAL_TOOL_DEFINITIONS
 TOOL_BY_NAME = {tool["name"]: tool for tool in TOOL_DEFINITIONS}
+# What an agent can ask for on the chat's Connect MuAPI card (setting_request.py). The owner's click grants them.
+TOOL_GROUPS = {
+    "data": ("muapi_data_api_search", "muapi_data_api_inspect", "muapi_data_api_estimate", "muapi_data_api_call", "muapi_predict_result"),
+    "media": ("muapi_media_search", "muapi_media_generate", "muapi_predict_result"),
+    "posting": ("muapi_social_accounts", "muapi_social_posts", "muapi_social_schedule", "muapi_social_cancel"),
+}
 _lock = asyncio.Lock()
 
 
@@ -615,10 +625,11 @@ class MuapiDataApi:
         when = _future_time(arguments.get("scheduled_at"))
         caption, media = arguments.get("caption", ""), arguments.get("media_url", "")
         title, tags = arguments.get("title", ""), arguments.get("tags", [])
+        ai_generated = arguments.get("ai_generated", False)
         if (isinstance(account, bool) or not isinstance(account, int) or account < 1
                 or not isinstance(caption, str) or len(caption) > 2200 or not isinstance(title, str) or len(title) > 150
                 or not isinstance(media, str) or len(media) > 2000 or not (caption.strip() or media.strip())
-                or not isinstance(tags, list) or len(tags) > 30
+                or not isinstance(tags, list) or len(tags) > 30 or not isinstance(ai_generated, bool)
                 or any(not isinstance(tag, str) or len(tag) > 50 for tag in tags)):
             raise MuapiError("bad_arguments", "Give an account id and a caption or media link within the size limits.",
                              422, not_run=True)
@@ -633,7 +644,7 @@ class MuapiDataApi:
                              "That account is not connected on MuAPI. List the accounts and use one of those ids.", 422,
                              not_run=True)
         payload = _clean_input({"account_id": account, "scheduled_at": when, "caption": caption, "media_url": media.strip(),
-                                "title": title, "tags": tags})
+                                "title": title, "tags": tags, **({AI_LABEL_FIELD: True} if ai_generated else {})})
         queued = await self._request("POST", "publish", body=payload, timeout=90.0, root=SOCIAL_ROOT)
         if not isinstance(queued, dict) or queued.get("status") != "scheduled" or not isinstance(queued.get("id"), int):
             # MuAPI answered without confirming the post was queued; it may have been.

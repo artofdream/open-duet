@@ -1,0 +1,15 @@
+{
+  "slug": "martllm",
+  "name": "MartLLM",
+  "version": "1.2.0",
+  "summary": "Hosted MCP server for making videos, pictures, music and speech from one API key: text and image to video, image generation and editing, music and text to speech across many models, with a free quote tool that prices a request before it starts. Uses a MartLLM API key. Grant only the individual tools you want.",
+  "publisher": "MartLLM",
+  "source_repo": "https://github.com/AL-Global-Org/martllm",
+  "endpoint": "https://api.martllm.com/mcp",
+  "auth_mode": "bearer_token",
+  "privacy_url": "https://martllm.com/privacy",
+  "terms_url": "https://martllm.com/terms",
+  "license": "MIT (client and docs repo); proprietary hosted service",
+  "setup_instructions": "Create an API key at https://martllm.com/signup?ref=agent:suparagent&next=/dashboard/keys. In Suparagent, connect this listing and save the key as its bearer token. Grant only the tools each agent needs, for example list_models, get_model, quote, generate_image, start_video and wait_job. quote, list_models, get_model and balance are free. Tools that create media (generate_image, edit_image, start_video, image_to_video, start_music, make_speech) spend your prepaid MartLLM balance; quote a request first to see its price. A request that fails costs nothing. Grant meta_ads_*, publish_to and studio_* tools only if you mean the agent to use them. Do not paste the API key into chat or a tool argument. Setup guide: https://martllm.com/docs/mcp?ref=agent:suparagent",
+  "test_instructions": "Grant balance to an agent and call it once. A successful call returns your MartLLM balance and spends nothing. You can also grant quote and ask it to price one image request; it returns the price without starting any work. Do not call generate_image, start_video or any other create tool to test the connection, because those start paid work."
+}

@@ -176,6 +176,10 @@ def main() -> int:
             assert len(owner.get("/api/v1/threads").json()) >= 3
 
         restart()
+    except BaseException:
+        # The reason for a 500 is only in the server's own log, which is deleted with the scratch folder.
+        print(f"--- backend log (last part) ---\n{b.log()[-8000:]}\n--- end of backend log ---", flush=True)
+        raise
     finally:
         if owner is not None:
             owner.close()

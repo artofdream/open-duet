@@ -65,3 +65,10 @@ test('automatic drafts are off by default and the switch text is the owner-appro
   assert.match(autoDraftText(on, 'read'), /may only read Gmail/);
   assert.match(autoDraftText(on, 'write'), /2 of 3 saved today\. Nothing is sent/);
 });
+
+test('a MuAPI request carries what it needs and the tools to allow', () => {
+  const parsed = parseSettingRequest({ request_id: 'setting-1-muapi', setting: 'muapi', needs: ['media', 4], tools: ['muapi_media_search'], agent_id: 3 });
+  assert.deepEqual([parsed.needs, parsed.tools, parsed.agentId], [['media'], ['muapi_media_search'], 3]);
+  assert.equal(settingContinueText('muapi'), 'I connected MuAPI and allowed you to use it. Please continue.');
+  assert.equal(parseSettingRequest({ request_id: 'r', setting: 'gmail_drafts' }).tools, undefined);
+});

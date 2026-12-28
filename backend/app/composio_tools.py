@@ -233,6 +233,11 @@ TOOLS: tuple[Tool, ...] = (
           "Search issues and pull requests with GitHub's search words, for example \"repo:octocat/hello-world is:open label:bug\".",
           {"q": _text(256, "The search text.", "line"), "per_page": PER_PAGE}, ("q",),
           list_key="*", fields=("number", "title", "state", "user.login", "created_at", "updated_at", "html_url", "body")),
+    _read("github_search_code", "GITHUB_SEARCH_CODE",
+          "Search the files of one repository (default branch) for words, for example \"refund policy\". It returns matching file paths; "
+          "read them with github_get_file. Plain words only.",
+          {"owner": OWNER, "repo": REPO, "query": _text(120, "One to four plain words, without qualifiers, quotes or OR.", "line"), "per_page": PER_PAGE},
+          ("owner", "repo", "query"), list_key="*", fields=("name", "path")),
     _read("github_list_workflow_runs", "GITHUB_LIST_WORKFLOW_RUNS_FOR_A_REPOSITORY",
           "List recent GitHub Actions workflow runs of a repository, newest first: their status and outcome. Use it to see whether a run you started has finished.",
           {"owner": OWNER, "repo": REPO, "per_page": PER_PAGE,
@@ -555,9 +560,13 @@ SETTING_TOOL = {
     "name": SETTING,
     "description": ("Ask the person, with a card in this chat, to switch on a setting you need, instead of telling them to open settings. "
                     "It changes nothing itself. Offered: history_learning (let you read a bounded batch of the owner's past replies "
-                    "in their Gmail support mail, to learn their tone and usual answers) and gmail_drafts (let you save reply drafts in Gmail: drafts only, never sent). After the answer says pending, end your "
+                    "in their Gmail support mail, to learn their tone and usual answers), gmail_drafts (let you save reply drafts in Gmail: drafts only, never sent) "
+                    "and muapi (connect MuAPI and give you its tools: needs lists data for research and lookups, media for making images, video or audio, "
+                    "posting for scheduling social posts). After the answer says pending, end your "
                     "turn and wait; you are continued when the person says it is done. Any other setting: say where it is, in one sentence."),
-    "inputSchema": {"type": "object", "properties": {"setting": {"type": "string", "enum": ["history_learning", "gmail_drafts"]},
+    "inputSchema": {"type": "object", "properties": {"setting": {"type": "string", "enum": ["history_learning", "gmail_drafts", "muapi"]},
+                                                     "needs": {"type": "array", "items": {"type": "string", "enum": ["data", "media", "posting"]},
+                                                               "description": "For muapi only: the kinds of tool this job needs."},
                                                      "reason": {"type": "string", "maxLength": 200}},
                     "required": ["setting"], "additionalProperties": False},
 }
@@ -570,9 +579,12 @@ CONNECT_NOTE = ("If a job needs an app you have no tools for (Gmail, GitHub, a c
                 "Questions about this app's own settings are answered from here, never by searching the web or reading another "
                 "product's docs: connected accounts and what an agent may do with them are under the agent's settings, tab "
                 "Connected apps; its engine and model under Model & behavior; how much it may do without asking under Permissions & "
-                "safety; its saved notes under the notes tab; engines under Settings > Engines; MuAPI under Settings > Integrations; "
+                "safety; its saved notes under the notes tab; engines under Settings > Engines; "
                 "Composio and other apps on the Apps page. Say where the setting is in one sentence, and never change access for yourself. "
-                "To switch on learning from their past replies, call request_setting_change with history_learning so a card does it.")
+                "To switch on learning from their past replies, call request_setting_change with history_learning so a card does it. "
+                "If a job needs MuAPI (research lookups, making images, video or audio, scheduling social posts) and you have no MuAPI "
+                "tool for it, call request_setting_change with muapi and what you need, then end your turn: the card connects MuAPI "
+                "and allows the tools. Do not use request_app_connection for MuAPI.")
 ACCOUNTS_TOOL = {
     "name": LIST_ACCOUNTS,
     "description": "List the apps you can use here and the accounts connected for each (names only).",
@@ -618,8 +630,7 @@ def mcp_tools(levels: dict, *, routine_tools: bool = False, uninterrupted: bool 
     shown = [ACCOUNTS_TOOL] if levels or not connect else []
     if connect:
         shown.append(CONNECT_TOOL)
-        if "gmail" in levels:  # the only setting offered today concerns Gmail mail
-            shown.append(SETTING_TOOL)
+        shown.append(SETTING_TOOL)  # MuAPI can be asked for by any agent; the Gmail settings check Gmail themselves
     for tool in TOOLS:
         if tool.name == "gmail_prepare_checked_reply" and not routine_tools:
             continue
@@ -842,6 +853,12 @@ def clean_arguments(tool: Tool, arguments: object) -> tuple[dict, str | None]:
     account = arguments.get("account")
     if account is not None and not (isinstance(account, str) and _ALIAS.match(account)):
         raise BadArguments("account is not a valid account name.")
+    if tool.name == "github_search_code":
+        # The repository limit is written here, never by the agent, so a search cannot reach past the repository the guards checked.
+        words = sent.pop("query")
+        if any(mark in words for mark in (":", '"', "(", ")", "\\")) or {"OR", "AND", "NOT"} & set(words.split()):
+            raise BadArguments("Search with plain words only: no qualifiers, quotes, brackets or OR.")
+        sent["q"] = f"{words} repo:{sent.pop('owner')}/{sent.pop('repo')}"
     if tool.name == "github_dispatch_workflow" and "inputs" in sent:
         # Composio's action takes the workflow inputs as one JSON text, not an object.
         if sent["inputs"]:

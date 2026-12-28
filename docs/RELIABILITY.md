@@ -252,9 +252,9 @@ Compared with what a larger agent host does for the same problems, still open:
 - **Hand-off notes.** A turn that ends at a time or step limit leaves no
   summary of the work done for the next turn to continue from.
 - **Watchdog scope.** The watchdog watches events, not the process: an engine
-  that keeps printing without making progress is not caught, and a long
-  silent tool run longer than `TURN_STALL_SECONDS` is stopped. Raise the
-  setting for such work.
+  that keeps printing without making progress is not caught. While a tool call
+  is open the turn may stay silent six times as long (an hour by default);
+  raise `TURN_STALL_SECONDS` for longer silent work.
 - **Scripted behaviour scenarios.** The fake engines replay fixed steps in
   tests; there is no catalogue of scenario files with expected traces, no
   golden-trace replay of real conversations, and no opt-in live-model tier.

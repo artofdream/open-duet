@@ -11,7 +11,10 @@ POST /api/v1/agents/{id}/tickets/{ticket}/resolve        open that conversation 
 GET/PUT /api/v1/agents/{id}/tickets/settings             the support mail filter and the ignored senders
 POST /api/v1/agents/{id}/tickets/{ticket}/ignore-sender  move this sender's tickets to Not support (local only)
 DELETE /api/v1/agents/{id}/tickets/ignored-senders?sender=  stop ignoring a sender
-DELETE /api/v1/agents/{id}/tickets/reference-sources?repo=&path=  remove a reference source (admin only; adding is done by chat)
+DELETE /api/v1/agents/{id}/tickets/reference-sources?repo=&path=  remove a reference source (admin only)
+POST /api/v1/agents/{id}/tickets/reference-sources         add a reference source (admin only; the chat can add one too)
+GET  /api/v1/agents/{id}/tickets/reference-repositories    repository names to pick from (admin only)
+GET  /api/v1/agents/{id}/tickets/saved-answers             titles of the knowledge base entries this agent may read
 PUT  /api/v1/agents/{id}/tickets/{ticket}/priority       the owner's own priority (never changes the status)
 PUT  /api/v1/agents/{id}/tickets/auto-sort               'Sort new tickets automatically' (on by default) and its daily cap
 PUT  /api/v1/agents/{id}/tickets/auto-draft              'Save a draft reply when a new ticket closely matches a saved answer' (off by default) and its daily cap
@@ -34,7 +37,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.auth.middleware import principal_of
 from app.routers.agents import get_runtime
-from app.schemas.support_tickets import TicketChat, TicketChatMessage, TicketCleanup, TicketReceipts, TicketUndone, TicketList, TicketResponse, TicketFilterRequest, TicketIgnoreSender, TicketMerged, TicketMoved, TicketPriorityRequest, TicketAutoDraftRequest, TicketAutoSortRequest, TicketAutoSyncRequest, TicketSettings, TicketSort, TicketSuggestion, TicketSuggestRepliesRequest, TicketStatusRequest, TicketSync, TicketThread
+from app.schemas.support_tickets import TicketChat, TicketChatMessage, TicketCleanup, TicketReceipts, TicketUndone, TicketList, TicketResponse, TicketFilterRequest, TicketIgnoreSender, TicketMerged, TicketMoved, TicketPriorityRequest, TicketAutoDraftRequest, TicketAutoSortRequest, TicketAutoSyncRequest, TicketSettings, TicketSort, TicketSuggestion, TicketSuggestRepliesRequest, TicketReferenceSourceRequest, TicketReferenceRepositories, TicketSavedAnswers, TicketStatusRequest, TicketSync, TicketThread
 from app.services import support_auto, support_engine, support_suggestions, support_ticket_tools, support_tickets
 from app.services import thread_store as store
 from app.services.local_access_policy import require_local_access
@@ -209,14 +212,46 @@ async def put_ticket_settings(agent_id: int, body: TicketFilterRequest, rt: Thre
     return found
 
 
-@router.delete("/{agent_id}/tickets/reference-sources", response_model=TicketSettings)
-async def remove_reference_source(agent_id: int, request: Request, repo: str = Query(..., max_length=200), path: str | None = Query(None, max_length=200),
-                                  rt: ThreadRuntime = Depends(get_runtime)):
-    """Remove one reference source the owner chose. Like the other switches that widen or narrow what the agent reads, a paired phone
-    without admin access cannot change it."""
+def _sources_admin(request: Request) -> None:
+    """Like the other switches that widen or narrow what the agent reads, a paired phone without admin access cannot change them."""
     principal = principal_of(request.scope)
     if principal is not None and not principal.is_admin:
         raise HTTPException(status_code=403, detail={"error_code": "reference_sources_require_admin", "message": "Reference sources can only be changed from the web app."})
+
+
+@router.post("/{agent_id}/tickets/reference-sources", response_model=TicketSettings)
+async def add_reference_source(agent_id: int, body: TicketReferenceSourceRequest, request: Request, rt: ThreadRuntime = Depends(get_runtime)):
+    _sources_admin(request)
+    found = await support_tickets.add_reference_source(rt, agent_id, body.repo, body.path)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    if "error" in found:
+        raise HTTPException(status_code=422, detail={"error_code": found["code"], "message": found["error"]})
+    return found
+
+
+@router.get("/{agent_id}/tickets/reference-repositories", response_model=TicketReferenceRepositories)
+async def list_reference_repositories(agent_id: int, request: Request, rt: ThreadRuntime = Depends(get_runtime)):
+    _sources_admin(request)
+    found = await support_tickets.reference_repositories(rt, agent_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return found
+
+
+@router.get("/{agent_id}/tickets/saved-answers", response_model=TicketSavedAnswers)
+async def list_saved_answers(agent_id: int, rt: ThreadRuntime = Depends(get_runtime)):
+    found = await support_tickets.saved_answers(rt, agent_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return found
+
+
+@router.delete("/{agent_id}/tickets/reference-sources", response_model=TicketSettings)
+async def remove_reference_source(agent_id: int, request: Request, repo: str = Query(..., max_length=200), path: str | None = Query(None, max_length=200),
+                                  rt: ThreadRuntime = Depends(get_runtime)):
+    """Remove one reference source the owner chose."""
+    _sources_admin(request)
     found = await support_tickets.remove_reference_source(rt, agent_id, repo, path)
     if found is None:
         raise HTTPException(status_code=404, detail="Agent not found")

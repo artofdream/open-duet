@@ -72,6 +72,11 @@ def summarize_tool(name: str, tool_input: dict) -> str:
         "Edit": "file_path",
         "Glob": "pattern",
         "Grep": "pattern",
+        "WebSearch": "query",
+        "WebFetch": "url",
+        "Task": "description",
+        "Agent": "description",
+        "Skill": "skill",
     }.get(name)
     value = tool_input.get(key) if key else None
     return _clip(value, SUMMARY_CHARS) if isinstance(value, str) else name
@@ -147,6 +152,11 @@ class StreamNormalizer:
     _snapshot_seen: dict[str, str] = field(default_factory=dict)
     _tool_events: list[ToolEvent] = field(default_factory=list)
     _tools_started: set[str] = field(default_factory=set)
+    # Ids of stdin messages the CLI has echoed back: a model call has taken them in.
+    _replayed: list[str] = field(default_factory=list)
+    # A result set aside because a message sent during the turn still has to run.
+    _held: FinalResult | None = None
+    _held_usage: dict | None = None
 
     @property
     def text(self) -> str:
@@ -162,6 +172,19 @@ class StreamNormalizer:
         order. A message with no text (a tool call alone) is not listed."""
         messages, self._messages = self._messages, []
         return messages
+
+    def take_replayed(self) -> list[str]:
+        replayed, self._replayed = self._replayed, []
+        return replayed
+
+    def hold_result(self) -> None:
+        """The CLI goes on to a message sent during the turn: this result is not the last."""
+        self._held, self._held_usage, self.final = self.final, self.usage, None
+
+    def settle(self) -> None:
+        """The run is over. A held result stands if no later one arrived."""
+        if self.final is None and self._held is not None:
+            self.final = self._held
 
     def take_tool_events(self) -> list[ToolEvent]:
         """Tool activity and approval requests seen since the last call."""
@@ -194,6 +217,10 @@ class StreamNormalizer:
             self._complete_message(event)
             return chunks
         if kind == "user":
+            if event.get("isReplay") is True:
+                if isinstance(event.get("uuid"), str):
+                    self._replayed.append(event["uuid"])
+                return []
             self._tool_results(event)
         elif kind == "control_request":
             self._control_request(event)
@@ -432,6 +459,13 @@ class StreamNormalizer:
             # starts our prompt. It is not the answer to this turn, so it must not end it.
             return
         self.usage = _usage_of(event)
+        if self._held_usage:
+            # Token counts are per result; the cost is already the run's total.
+            usage = self.usage or {}
+            for key, value in self._held_usage.items():
+                if key.endswith("_tokens") and key != "context_tokens":
+                    usage[key] = usage.get(key, 0) + value
+            self.usage = usage or None
         if self.last_context_tokens and self.usage is not None:
             self.usage["context_tokens"] = self.last_context_tokens
         text = event.get("result")
@@ -441,7 +475,8 @@ class StreamNormalizer:
             # `is_error` can be false even when an action was refused, so the
             # denial list counts as a failure too.
             is_error=bool(event.get("is_error")),
-            permission_denied=bool(denials) if isinstance(denials, list) else False,
+            permission_denied=(bool(denials) if isinstance(denials, list) else False)
+            or bool(self._held and self._held.permission_denied),
         )
 
     def _append(self, chunk: str) -> list[str]:

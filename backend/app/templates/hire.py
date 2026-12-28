@@ -113,7 +113,8 @@ def _forget_files(agent_ids: list[int]) -> None:
 
 
 async def hire(
-    rt: ThreadRuntime, template_ids: list[str], *, provider: str = "claude", model: str | None = None
+    rt: ThreadRuntime, template_ids: list[str], *, provider: str = "claude", model: str | None = None,
+    allow_coding_tools: bool = True,
 ) -> list[HiredWorker]:
     """Create one agent per template, with its skills, notes and paused routines, or nothing."""
     try:
@@ -141,6 +142,7 @@ async def hire(
                     provider=provider,
                     model=model,
                     approval_mode="ask",
+                    coding_tools=template.coding_tools and allow_coding_tools,
                     created_at=now,
                     updated_at=now,
                 )
@@ -171,6 +173,7 @@ async def hire(
                             "schedule_spec": {},
                             "paused": True,
                             "approval_mode": "ask",
+                            "never_wait": True,
                         },
                         commit=False,
                     )

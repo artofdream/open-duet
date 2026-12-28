@@ -104,6 +104,21 @@ export function workspaceRelativePath(path: string, workspacePath: string | null
 
 const VIDEO_PATH = /\.(mp4|webm|mov)$/i;
 
+export type RemoteMediaKind = "image" | "video";
+
+// Which preview a web link can have, judged by the file name in its path. Secure links only.
+export function remoteMediaKind(href: string): RemoteMediaKind | null {
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  if (/\.(png|jpe?g|gif|webp)$/i.test(url.pathname)) return "image";
+  return /\.(mp4|webm|mov)$/i.test(url.pathname) ? "video" : null;
+}
+
 export function isVideoPath(path: string): boolean {
   return VIDEO_PATH.test(path);
 }

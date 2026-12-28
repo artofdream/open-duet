@@ -365,10 +365,10 @@ async def boat_desktop_url(computer_id: int, request: Request, rt: ThreadRuntime
     if not isinstance(lease_id, str) or not rt.computers.control.owns(computer_id, lease_id):
         raise HTTPException(status_code=409, detail={"error_code": "lease_lost", "message": "Take control first."})
     computer = await _computer_or_404(rt.computers, computer_id)
-    if computer.provider != "boat" or computer.kind != "desktop":
+    if computer.provider not in ("boat", "muapi") or computer.kind != "desktop":
         raise HTTPException(status_code=409, detail={"error_code": "not_a_cloud_desktop"})
     try:
-        url = await rt.computers._call(rt.computers.provider("boat").desktop_url, rt.computers.spec(computer))
+        url = await rt.computers._call(rt.computers.provider(computer.provider).desktop_url, rt.computers.spec(computer))
     except ComputerError as exc:
         raise _refused(exc) from None
     return JSONResponse({"url": url}, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})

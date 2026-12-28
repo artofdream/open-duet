@@ -2,6 +2,97 @@
 
 ## Unreleased
 
+### Added
+
+- A message sent while a local Claude agent is working now goes into the running turn, as with Codex, when the turn has tools and the Claude CLI is 2.1.282 or newer. Otherwise it is queued for the next turn.
+
+### Fixed
+
+- The notification bell no longer covers the close button of the Usage panel.
+- A turn is no longer stopped after 10 silent minutes while a command or other tool call is still running. It now gets up to an hour.
+- Signing in no longer fails with "database is locked" when something else writes to the database at the same moment.
+
+## 0.8.21 - 2026-12-27
+
+Desktop 0.8.21 lets MuAPI chat models, including its abliterated ones, use tools. Installed apps pick it up from Settings → App updates.
+
+### Changed
+
+- MuAPI chat models that support function calling, including its abliterated models, can now use tools, with at most 64 tools a request. Models without that support stay a plain chat. Checked against a mock endpoint only.
+
+## 0.8.20 - 2026-12-27
+
+Desktop 0.8.20 lets agents on your own model (Ollama, LM Studio, vLLM) or OpenRouter use tools. Installed apps pick it up from Settings → App updates.
+
+### Added
+
+- Agents on an OpenAI-compatible endpoint (Ollama, LM Studio, vLLM) or OpenRouter can use tools when the model supports function calling: files and shell commands in their workspace, team, memory, pages, data and connected apps, each behind the same approvals as other engines. Checked against a mock endpoint only. MuAPI chat stays chat only.
+
+## 0.8.19 - 2026-12-26
+
+Desktop 0.8.19 adds a Coding helper, lets Customer support search a copy of your repositories, and adds a Web assistant. Installed apps pick it up from Settings → App updates.
+
+### Added
+
+- Templates: **Coding**, which fixes bugs, builds small features, reviews pull requests, checks failed builds and sorts issues in a local clone you choose. It opens draft pull requests and never merges.
+- A per-agent **Coding tools** setting, off by default: web search, subagents, skills and a to-do list in Claude Code; web search and sandbox network access in Codex.
+- Support tickets: agents search and read their own up-to-date copy of your reference repositories. The download through a connected GitHub account is new and has not been tried against a live account; if it fails, the agent uses GitHub search as before.
+- Routines: **Never wait for me**, on by default for new routines. A run does the safe work and refuses anything that would need your approval, so it can finish.
+- Any agent in a chat you started can ask you to connect MuAPI with a card.
+- Templates: Social media can make images and short videos, with your approval at each paid step, and schedule posts you approve.
+- Sign-in requests: when a site asks for a login in a chat you started, the agent shows a card so you can sign in yourself and then carry on. With the local browser, the sign-in is kept in the agent's own browser profile, so later runs and routines stay signed in. The browser panel's profile settings can also let an agent use the session you signed in to there.
+- Templates: **Web assistant**, which watches prices, new listings and page changes, compares options, and fills in bookings up to the final button, which you press.
+- Muapi cloud computers can have a desktop screen, like Boat: the agent works it by screenshot, click and typing, and you can take control of it. This needs a Muapi server with desktop support.
+
+### Changed
+
+- Templates: the Operations analyst and Web developer roles are gone; SEO takes over the broken link check and draft pull requests.
+
+### Fixed
+
+- Desktop: an update that fails or stalls after shutdown now says so and can restart the app.
+- Templates: GTM engineer works from a company list you paste instead of expecting one it cannot build, and Social media asks for a pasted article draft instead of reading the SEO worker's notes. Customer support's ticket instructions are split into sections and no longer appear to forbid its own notes, and its shared rules allow the triage updates it is told to make. Agents you already added keep their old text.
+
+## 0.8.18 - 2026-12-26
+
+Desktop 0.8.18 lets suggested replies search your reference repositories, and lets you manage those sources from the Tickets tab. Installed apps pick it up from Settings → App updates.
+
+### Added
+
+- Support tickets: **Knowledge sources** in the Tickets settings shows the saved answers the agent can read and lets you add or remove GitHub repositories, with an optional folder. Adding and removing is for admins only.
+- Support tickets: **Suggest again** prepares a new suggested reply on demand. If another ticket's suggestion is running, yours waits for it.
+- Agents with GitHub read access can search the code of one repository.
+- MartLLM is listed under Community in the marketplace.
+
+### Changed
+
+- Support tickets: suggested replies answer each question in the conversation, search beyond the docs folder and may read more files. They take longer and use more of your engine credit than before. GitHub limits how often code can be searched, so some searches in a busy run may be refused.
+
+### Fixed
+
+- Support tickets: a suggestion that took longer than 90 seconds no longer stays on "Preparing a suggestion".
+
+## 0.8.17 - 2026-12-24
+
+Desktop 0.8.17 fixes reference sources in the support Tickets chat, long browsing turns and the local browser, and adds lesson suggestions from agents and Google Meet notes. Installed apps pick it up from Settings → App updates.
+
+### Added
+
+- Google Meet notes: join or schedule a meeting from a conversation, get a transcript, a recap and action items, with optional chat replies. It needs a one-time meeting-browser setup from a source checkout or a self-hosted server with local execution; it has not been checked in the desktop installers. See [docs/EVERYDAY.md](docs/EVERYDAY.md#google-meet-notes).
+- Agents can suggest a lesson when they hit a problem and find a way around it, and a routine run stopped by a time or size limit gets a note. Both wait in the **Proposed** tab until you accept them.
+- An agent with read-only access to a connected app can ask for change access with a card in the chat. Only your click grants it.
+- Magic Hour is listed under Community in the marketplace.
+
+### Fixed
+
+- Support tickets: reference sources now work in the Tickets chat. The read-only GitHub tool was not available there, so the agent used web search instead.
+- Support tickets: the support mail search is filled in for you, and **Turn on** stays off until the search is valid.
+- A long turn that reads many pages no longer fails with "produced more output than allowed".
+- The local browser starts again: a missing dependency made its helper stop. The browser can also read XML pages that have no body.
+- Fixes to screen previews, routine history, browser uploads, data queries, the embedded browser panel and handing the browser to an agent.
+- A job waiting for your answer no longer leaves the agent stuck, and a disconnected account no longer blocks changes to an agent's app access.
+- The Today card explains its app and health messages, and the routine card opens the run in progress.
+
 ## 0.8.16 - 2026-12-22
 
 Desktop 0.8.16 adds support tickets with draft and suggested replies, a shared knowledge base and Recorded runs (experimental, off by default). Installed apps pick it up from Settings → App updates.

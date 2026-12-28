@@ -176,7 +176,7 @@ const ENVIRONMENT_LABELS: Record<ComputeEnvironmentOption, { label: string; badg
   muapi: {
     label: "Muapi cloud",
     badge: "Cloud",
-    description: "Cloud execution container.",
+    description: "Managed cloud sandbox.",
   },
 };
 

@@ -6,7 +6,7 @@ import {
   parseTicketSync, parseTicketThread, plural, refreshedText, searchTickets, showTicketsTab, sortTickets, STATUS_LABEL, syncText,
   STATUS_HINT, ticketAgents, titleOf, visibleTickets,
   chipStatuses, parseConversations, boxThreadFor, withConversation, ownConversationLine, openConversationsText, relativeAge, syncedShort, contextPrefix, withContext, displayPrompt, examplePrompts, parseReceipts, freshReceipt, receiptText, undoResultText, chatLines,
-  EXAMPLES_QUEUE, EXAMPLES_TICKET, parseReferenceSources, referenceSourceText, referenceSourcesText, REFERENCE_HELP, REFERENCE_MAX,
+  EXAMPLES_QUEUE, EXAMPLES_TICKET, connectedLine, parseNames, savedAnswersText, suggestAgainProblem, parseReferenceSources, referenceSourceText, referenceSourcesText, REFERENCE_HELP, REFERENCE_MAX,
 } from './support-tickets.ts';
 
 const ticket = (over = {}) => ({
@@ -466,9 +466,9 @@ test('reference sources: only well-formed github entries, no duplicates, at most
 test('reference source rows and the settings section text', () => {
   assert.equal(referenceSourceText({ kind: 'github', repo: 'acme/docs', path: 'help', label: 'Help' }), 'Help · acme/docs · help/');
   assert.equal(referenceSourceText({ kind: 'github', repo: 'acme/docs', path: null, label: null }), 'acme/docs');
-  assert.match(referenceSourcesText([]), /agent will ask you which one/);
+  assert.match(referenceSourcesText([]), /only your saved answers and the conversation/);
   assert.equal(referenceSourcesText([{ kind: 'github', repo: 'a/b', path: null, label: null }]), '1 of 10 reference sources chosen.');
-  assert.match(REFERENCE_HELP, /asks you first/);
+  assert.match(REFERENCE_HELP, /reads only these/);
   assert.match(REFERENCE_HELP, /use acme\/docs as the reference/);
 });
 
@@ -619,4 +619,18 @@ test('the muted line and the open-conversations count', () => {
   assert.equal(openConversationsText(0), 'No ticket has an open conversation.');
   assert.equal(openConversationsText(1), '1 ticket has an open conversation.');
   assert.equal(openConversationsText(3), '3 tickets have an open conversation.');
+});
+
+test('knowledge sources: what is connected, and why Suggest again started nothing', () => {
+  assert.deepEqual(parseNames(['a/b', '', 3, null]), ['a/b']);
+  assert.equal(savedAnswersText(0), 'No saved answers are shared with this agent.');
+  assert.equal(savedAnswersText(1), 'This agent can read 1 saved answer.');
+  assert.equal(connectedLine(3, []), 'Connected now: 3 saved answers, no GitHub repository.');
+  assert.equal(connectedLine(1, [{ kind: 'github', repo: 'a/b', path: 'docs', label: null }, { kind: 'github', repo: 'a/b', path: null, label: null }]), 'Connected now: 1 saved answer, a/b.');
+  assert.equal(connectedLine(null, []), null);
+  const base = { state: 'ready', reason: null, busy: false };
+  assert.equal(suggestAgainProblem({ ...base, state: 'working' }), null);
+  assert.match(suggestAgainProblem({ ...base, reason: 'limit' }), /limit/);
+  assert.equal(suggestAgainProblem({ ...base, busy: true }), null);   // it waits its turn instead
+  assert.match(suggestAgainProblem(null), /could not be started/);
 });

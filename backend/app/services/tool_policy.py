@@ -142,6 +142,11 @@ def _full_access(tool, run, arguments):
     return None
 
 
+def workspace_edit(tool, run, arguments) -> bool:
+    """Whether this is a file write that stays inside the agent's workspace."""
+    return (tool == "apply_patch" or tool in FILE_WRITE_TOOLS) and _full_access(tool, run, arguments) is not None
+
+
 AUTO_DRAFT_TOOLS = ('mcp__memory__support_ticket_draft_reply', 'mcp__memory__support_ticket_read_thread', 'mcp__memory__support_tickets_list',
                     'mcp__memory__knowledge_list', 'mcp__memory__knowledge_read')
 
@@ -201,7 +206,8 @@ def automatic(tool, mode, run, arguments):
         if tool in ('mcp__memory__support_ticket_classify', 'mcp__memory__support_ticket_close'):
             # Records in this app's own ticket list only, never Gmail (support_tickets.run_from_memory); a plan changes nothing.
             return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_ticket')
-        if tool in ('mcp__memory__support_tickets_list', 'mcp__memory__support_ticket_read_thread'):
+        if tool in ('mcp__memory__support_tickets_list', 'mcp__memory__support_ticket_read_thread',
+                    'mcp__memory__support_reference_search', 'mcp__memory__support_reference_read'):
             # Reads only (the thread read goes through the same door as the Tickets screen: grant, share and account checked again).
             return ('allowed', 'support_ticket_read')
         if tool == 'mcp__memory__support_ticket_draft_reply':
@@ -216,6 +222,9 @@ def automatic(tool, mode, run, arguments):
         if tool == 'mcp__memory__support_ticket_suggest_reply':
             # Stores text in this app only (support_suggestions.py); never Gmail, so no card. A plan changes nothing.
             return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_suggest_reply')
+        if tool == 'mcp__memory__request_sign_in':
+            # Only shows a card asking the person to sign in themselves (sign_in_request.py). A plan asks for nothing.
+            return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'sign_in_request')
         if tool == 'mcp__memory__support_request_setting':
             # Only shows a card; the owner's own click on it changes the setting (setting_request.py), so no approval card of its own. A plan changes nothing.
             return ('denied', 'plan_mode') if mode == 'plan' else ('allowed', 'support_setting_request')

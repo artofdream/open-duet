@@ -13,8 +13,8 @@ or model subscription.
 **[Desktop downloads](https://github.com/Anil-matcha/suparagent/releases) · [Self-hosting](docs/SELF-HOSTING.md) · [Hosted app](https://suparagent.ai) · [Watch the demo](https://youtu.be/vtFy94DfETE) · [Discord](https://discord.com/invite/zpnuBRXhKg)**
 
 
-<p align="center"><a href="https://youtu.be/vtFy94DfETE"><img src="https://i.ytimg.com/vi/vtFy94DfETE/maxresdefault.jpg" width="720"></a></p>
-<p align="center"><a href="https://youtu.be/vtFy94DfETE"><b>▶ Watch: Free Unlimited Grok Bot Alternative: Open-Source, Any Model, No Restrictions </b></a></p>
+<p align="center"><a href="https://youtu.be/Ak2X5R_5OBk"><img src="https://i.ytimg.com/vi/Ak2X5R_5OBk/maxresdefault.jpg" width="720"></a></p>
+<p align="center"><a href="https://youtu.be/Ak2X5R_5OBk"><b>▶ Watch: How To use Free Uncensored Grok Bot Alternative: 800+ Video, Image and LLM Tools (How to Get Them) </b></a></p>
 
 > **Status:** Suparagent is in active development. Desktop releases, self-hosting,
 > agent computers, and newer team features are still evolving. Review

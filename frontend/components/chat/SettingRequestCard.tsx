@@ -6,6 +6,7 @@ import { markResumed, settingContinueText, wasResumed } from "@/lib/app-connecti
 import { OFFER_DETAIL, OFFER_SHORT, SEARCH_HELP, cleanQuery } from "@/lib/history-learning";
 import type { TranscriptItem } from "@/lib/transcript";
 import { GmailDraftsCard } from "./GmailDraftsCard";
+import { MuapiConnectCard } from "./MuapiConnectCard";
 
 const BUTTON = "cursor-pointer rounded-md border border-line px-2 py-1 text-[11px] font-medium hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50";
 const fail = (err: unknown, fallback: string) => (err instanceof ApiError ? err.message : fallback);
@@ -91,6 +92,10 @@ export function SettingRequestCard(props: Parameters<typeof HistoryLearningCard>
   if (item.setting === "gmail_drafts") {
     return <GmailDraftsCard requestId={item.requestId} agentId={item.agentId} agentName={item.agentName} reason={item.reason}
       onContinue={onContinue} sendDisabled={sendDisabled} canContinue={threadId != null} />;
+  }
+  if (item.setting === "muapi") {
+    return <MuapiConnectCard requestId={item.requestId} agentId={item.agentId} agentName={item.agentName} reason={item.reason}
+      needs={item.needs ?? []} tools={item.tools ?? []} onContinue={onContinue} sendDisabled={sendDisabled} canContinue={threadId != null} />;
   }
   return <HistoryLearningCard {...props} />;
 }

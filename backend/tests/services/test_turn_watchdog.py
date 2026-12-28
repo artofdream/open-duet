@@ -162,3 +162,38 @@ async def test_an_engine_process_that_dies_ends_its_turn_at_once(rt, sessions, c
     assert done.status == "failed"
     assert done.error_code and done.error_code != "engine_stalled"
     assert done.error
+
+
+class LongToolAdapter:
+    """Starts a tool, then says nothing while it runs: longer than the stall time."""
+
+    key = "longtool"
+    label = "Long tool"
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+
+    def new_session_id(self):
+        return None
+
+    async def status(self):
+        return ProviderStatus(ready=True, version="1")
+
+    async def run_turn(self, ctx, sink, gate):
+        await sink.emit("tool.started", {"call_id": "c1", "name": "Bash", "summary": "build", "input": {}})
+        await asyncio.sleep(self.seconds)
+        await sink.emit("tool.completed", {"call_id": "c1", "ok": True, "output": "", "truncated": False})
+        return TurnOutcome("succeeded", result="done")
+
+
+@pytest.mark.parametrize(("seconds", "status"), [(1.5, "succeeded"), (60, "failed")])
+async def test_a_running_tool_may_stay_silent_longer_but_not_for_ever(
+    rt, sessions, owner, stall, seconds, status
+):
+    rt.adapters["longtool"] = LongToolAdapter(seconds)
+    thread = await new_thread(sessions, owner, provider="longtool", provider_session_id=None)
+    turn = await rt.send_turn(thread.id, "build it")
+    await finished(sessions, thread.id)
+    done = await reload(sessions, Turn, turn.id)
+    assert done.status == status
+    assert done.error_code == (None if status == "succeeded" else "engine_stalled")

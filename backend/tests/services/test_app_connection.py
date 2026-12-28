@@ -123,7 +123,7 @@ async def test_an_engine_without_connected_apps_gets_no_server(world, fake, sess
 
 
 def test_the_tool_list_and_note():
-    assert [t["name"] for t in composio_tools.mcp_tools({}, connect=True)] == [composio_tools.CONNECT]
+    assert [t["name"] for t in composio_tools.mcp_tools({}, connect=True)] == [composio_tools.CONNECT, composio_tools.SETTING]
     assert [t["name"] for t in composio_tools.mcp_tools({})] == ["list_accounts"]  # the old listing-only shape is unchanged
     assert composio_tools.CONNECT in [t["name"] for t in composio_tools.mcp_tools({"github": "read"}, connect=True)]
     assert composio_tools.CONNECT not in [t["name"] for t in composio_tools.mcp_tools({"github": "read"})]
@@ -141,7 +141,7 @@ def test_the_setting_tool_is_listed_only_for_a_person_chat_with_gmail_and_is_all
     names = lambda levels, connect: [t["name"] for t in composio_tools.mcp_tools(levels, connect=connect)]
     assert composio_tools.SETTING in names({"gmail": "read"}, True)
     assert composio_tools.SETTING not in names({"gmail": "read"}, False)
-    assert composio_tools.SETTING not in names({"github": "read"}, True) and composio_tools.SETTING not in names({}, True)
+    assert composio_tools.SETTING in names({"github": "read"}, True) and composio_tools.SETTING in names({}, True)  # for MuAPI
     assert composio_policy.automatic(composio_policy.PREFIX + composio_tools.SETTING, "ask", {}) == ("allowed", "composio_setting_request")
 
 
@@ -171,3 +171,24 @@ async def test_asking_to_change_needs_the_person_even_when_reading_is_allowed(wo
     assert card["level"] == "write"
     async with sessions() as db:
         assert (await db.get(Agent, agent.id)).connector_scopes == {"github": "read"}  # asking grants nothing
+
+
+async def test_any_agent_can_ask_for_muapi_and_the_card_grants_nothing(world, fake, sessions):
+    from app.db.models import MuapiToolGrant
+    from app.services import muapi_data_api, setting_request
+    seen = {}
+    async def handler(ctx, sink, gate):
+        seen["card"] = await ask(ctx, gate, composio_tools.SETTING, {"setting": "muapi", "needs": ["posting", "media"]})
+        seen["bad"] = await ask(ctx, gate, composio_tools.SETTING, {"setting": "muapi", "needs": ["everything"]})
+        seen["stray"] = await ask(ctx, gate, composio_tools.SETTING, {"setting": "gmail_drafts", "needs": ["data"]})
+        return TurnOutcome("succeeded", result="ok")
+    await one_turn(world, handler)
+    assert seen["card"]["state"] == "pending"
+    assert seen["bad"]["code"] == seen["stray"]["code"] == "invalid_input"
+    async with sessions() as db:
+        (event,) = (await db.execute(select(Event).where(Event.type == setting_request.EVENT))).scalars().all()
+        assert (await db.execute(select(MuapiToolGrant))).scalars().all() == []  # asking grants nothing
+    data = event.data
+    assert data["needs"] == ["media", "posting"] and data["needs_key"] is True
+    assert data["tools"] == list(dict.fromkeys(muapi_data_api.TOOL_GROUPS["media"] + muapi_data_api.TOOL_GROUPS["posting"]))
+    assert set(data["tools"]) <= set(muapi_data_api.TOOL_BY_NAME)

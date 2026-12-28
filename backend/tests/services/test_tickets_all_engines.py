@@ -83,9 +83,10 @@ def test_the_engines_that_mount_the_memory_server_are_the_ones_that_can_run_the_
     from app.services.codex_adapter import CodexAdapter
     from app.services.openai_chat_adapter import MuapiChatAdapter, OpenAIChatAdapter, OpenRouterAdapter
 
-    for adapter in (ClaudeAdapter, CodexAdapter, AcpAdapter, GeminiAdapter, MistralVibeAdapter, AntigravityAdapter):
+    for adapter in (ClaudeAdapter, CodexAdapter, AcpAdapter, GeminiAdapter, MistralVibeAdapter, AntigravityAdapter,
+                    OpenAIChatAdapter, OpenRouterAdapter, MuapiChatAdapter):
         assert adapter.capabilities.can_search_history, adapter
-    for adapter in (OpenAIChatAdapter, OpenRouterAdapter, MuapiChatAdapter, BoatClaudeAdapter):
+    for adapter in (BoatClaudeAdapter,):
         assert not adapter.capabilities.can_search_history, adapter
 
 

@@ -121,6 +121,21 @@ if kind == "chat":
     say(text)
     finish(text)
 
+elif kind == "steered":
+    # A message arrives on stdin during the turn. "late": it is taken in only
+    # after the first result, as the CLI's next turn; else before that result.
+    say("Working on it.", "m1")
+    log(event="waiting")
+    sent = json.loads(sys.stdin.readline())
+    echo = {**sent, "isReplay": True}
+    if step.get("late"):
+        emit({"type": "result", "is_error": False, "result": "Working on it.",
+              "usage": {"input_tokens": 3, "output_tokens": 2}, "total_cost_usd": 0.001})
+        emit({"type": "system", "subtype": "init", "session_id": sid, "model": "fake-model"})
+    emit(echo)
+    say("Also did: " + sent["message"]["content"], "m2")
+    finish("Also did: " + sent["message"]["content"])
+
 elif kind == "two_messages":
     say("Let me look.", "m1")
     say("All done.", "m2")

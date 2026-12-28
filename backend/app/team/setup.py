@@ -21,7 +21,7 @@ EDITABLE = ('name', 'title', 'description', 'instructions', 'provider', 'model')
 CREATE_KEYS = set(EDITABLE) | {'op', 'share_workspace', 'first_task'}
 UPDATE_KEYS = {'op', 'agent_id', 'fields', 'expected_revision'}
 HASHED = EDITABLE + ('team_id', 'archived_at', 'approval_mode', 'workspace_path', 'delegation_enabled',
-                    'memory_enabled', 'recall_enabled', 'memory_upkeep', 'compaction_summary', 'use_helper',
+                    'memory_enabled', 'recall_enabled', 'memory_upkeep', 'compaction_summary', 'use_helper', 'coding_tools',
                     'fallback_provider', 'fallback_model', 'pinned')
 ACTIVE_JOBS = ('queued', 'running', 'needs_input', 'waiting', 'resume')
 

@@ -31,8 +31,13 @@ test('step 2 starts from a draft, or the sentence alone', () => {
   assert.equal(fallbackFields('   ').instructions, '');
 });
 
-test('step 1 offers at most eight available templates, so the seventh worker is shown', () => {
+test('step 1 offers every available template, with no cap', () => {
   const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
   const all = ids.map((id) => template(id, id !== 'b'));
-  assert.deepEqual(wizardTemplates(all, (x) => x).map((t) => t.id), ['a', 'c', 'd', 'e', 'f', 'g', 'h', 'i']);
+  assert.deepEqual(wizardTemplates(all).map((t) => t.id), ['a', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']);
+});
+
+test('step 1 puts the most useful templates first and unknown ones last', () => {
+  const all = ['x', 'marketing-motion-graphics', 'sales-sales', 'engineering-coding'].map((id) => template(id));
+  assert.deepEqual(wizardTemplates(all).map((t) => t.id), ['engineering-coding', 'sales-sales', 'marketing-motion-graphics', 'x']);
 });

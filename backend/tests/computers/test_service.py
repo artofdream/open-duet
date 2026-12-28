@@ -289,11 +289,14 @@ async def test_muapi_size_is_stored_as_memory_and_cpu(service, agent, muapi_read
     assert computer.memory_mb == (memory_mb or 8192) and computer.cpu_millis == cpu_millis
 
 
-async def test_muapi_rejects_unknown_size_and_desktop(service, agent, muapi_ready):  # noqa: F811
+async def test_muapi_rejects_unknown_size(service, agent, muapi_ready):  # noqa: F811
     with pytest.raises(ValueError, match="4096, 8192 or 16384"):
         await service.create_for_agent(agent, workspace=None, provider="muapi", memory_mb=5000)
-    with pytest.raises(ValueError, match="shell-only"):
-        await service.create_for_agent(agent, workspace=None, provider="muapi", kind="desktop")
+
+
+async def test_muapi_desktop_can_be_created(service, agent, muapi_ready):  # noqa: F811
+    computer, created = await service.create_for_agent(agent, workspace=None, provider="muapi", kind="desktop")
+    assert created and computer.kind == "desktop" and computer.memory_mb == 8192
 
 
 async def test_boat_still_refuses_resource_settings(service, agent, monkeypatch):  # noqa: F811

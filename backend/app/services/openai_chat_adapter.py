@@ -2,10 +2,13 @@
 streamed) as a thread engine: a local Ollama, LM Studio or vLLM server, or a
 hosted API that speaks the same protocol.
 
-Chat only. No tools, so no approvals and no computer; the engine keeps no
+A model that can call functions can use tools: this module runs the loop
+(ask the model, put each call to the approval gate, run it, send the result
+back) over the tools in chat_tools.py. A server that says it has no tool
+support gets a plain chat instead. There is no computer. The engine keeps no
 session, so each turn sends the conversation's stored history (user and
-assistant messages, newest kept within a size limit) with the agent's
-instructions as the system message.
+assistant messages, newest kept within a size limit; earlier turns' tool calls
+are not replayed) with the agent's instructions as the system message.
 
 The endpoint's address and key are saved through the encrypted engine
 configuration (app/services/engine_config.py). The key goes only into the
@@ -20,17 +23,26 @@ headers (sent to openrouter.ai only).
 
 import asyncio
 import json
+import re
+from uuid import uuid4
 from urllib.parse import urlsplit
 
 import httpx
 
 from app.core import app_settings
 from app.core.logging import get_logger
+from app import composio_tools
+from app.services import chat_tools, checkback_bridge, chrome_bridge, memory_bridge, pages_bridge
+from app.services.claude_adapter import _KINDS
+from app.services.local_claude_stream import summarize_tool
+from app.services.thread_store import cap_tool_output
 from app.services.provider_adapter import (
     Capabilities,
     EngineProbe,
     ModelOption,
     ProviderStatus,
+    ALLOW,
+    LOST,
     ReplayAborted,
     TurnContext,
     TurnOutcome,
@@ -43,6 +55,18 @@ CONNECT_TIMEOUT_SECONDS = 15.0
 HISTORY_CHARS = 120_000
 MAX_ERROR_CHARS = 500
 MAX_MODELS = 200
+# One turn's limits, so a model that keeps calling tools cannot run for ever.
+MAX_ROUNDS = 64
+MAX_CALLS = 200
+MAX_SAME_FAILURES = 3
+MAX_REVIEWABLE_INPUT_CHARS = 100_000
+# What a server says when the model or the server has no function calling.
+NO_TOOLS = re.compile(
+    r"does not support (?:tools|tool calling|function calling)|(?:tools|tool calling|function calling) (?:is|are) not supported"
+    r"|(?:unsupported|unknown|unrecognized) (?:parameter|field):?\s*['\"]?tools", re.IGNORECASE)
+UNREADABLE_CALL = ("Your last tool call could not be read, so nothing ran. Call the tool again with valid JSON "
+                   "arguments, using only the tools you were given.")
+DENIED = "The person did not allow this call. Do not try it again; say what you could not do."
 
 NOT_CONFIGURED = "Set the endpoint's address (and key, if it needs one) in Settings → Engines."
 
@@ -109,14 +133,19 @@ class OpenAIChatAdapter:
     ]
     setup = {
         "credential": "api_key",
-        "notes": ["Changing the address drops the saved key unless you enter it again. Chat only."],
+        "notes": ["Changing the address drops the saved key unless you enter it again.",
+                  "Agents can use tools when the model supports function calling."],
     }
     key = "openai_compat"
     label = "OpenAI-compatible"
     kind = "api"
     capabilities = Capabilities(
-        tools=False, approvals=False, mcp=False, images=False, resume=True, computers=False
+        tools=True, approvals=True, mcp=True, images=False, resume=True, computers=False, connected_apps=True
     )
+    # The most tools one request may carry, for a service that limits them.
+    max_tools: int | None = None
+    # A turn marked no_tools is offered none, so it is safe for words of people who are not the owner.
+    honors_no_tools = True
     models: list[ModelOption] = []
     custom_models = True
     needs_config = True
@@ -309,81 +338,39 @@ class OpenAIChatAdapter:
             )
         secret = config.get("api_key")
         try:
-            messages = chat_messages(await ctx.history(), ctx.instructions)
+            history = await ctx.history()
         except ReplayAborted:
             return TurnOutcome(
                 "failed", error="The run was stopped because it no longer owns its turn.", error_code="lost", model=model
             )
-        if not messages or messages[-1].get("role") != "user":
-            messages.append({"role": "user", "content": ctx.prompt})
-        else:
+        loop = asyncio.get_running_loop()
+        toolbox = chat_tools.Toolbox()
+        state = {"text": "", "usage": {}, "error": None, "code": None}
+
+        async def converse() -> str | None:
+            servers, notes = self._tool_servers(ctx) if self.capabilities.tools else ({}, [])
+            if self.capabilities.tools and not ctx.no_tools:
+                await toolbox.open(ctx, servers)
+            if toolbox.workspace is not None:
+                notes.append(f"Your workspace folder is {toolbox.workspace}. Relative paths start there.")
+            system = "\n\n".join(part for part in [ctx.instructions, *(notes if toolbox.specs else [])] if part)
+            messages = chat_messages(history, system or None)
             # The stored message is what the person typed; the engine gets the
             # turn's prompt (attached text files, recalled passages).
-            messages[-1] = {"role": "user", "content": ctx.prompt}
-        loop = asyncio.get_running_loop()
-        state = {"text": "", "usage": None, "finish": None, "error": None, "code": None}
-        max_text = app_settings.get("LOCAL_MAX_OUTPUT_BYTES")
+            if not messages or messages[-1].get("role") != "user":
+                messages.append({"role": "user", "content": ctx.prompt})
+            else:
+                messages[-1] = {"role": "user", "content": ctx.prompt}
+            return await self._loop(ctx, sink, gate, config, model, messages, toolbox, state)
 
-        async def stream() -> None:
-            body = {"model": model, "messages": messages, "stream": True, "stream_options": {"include_usage": True}}
-            if ctx.effort:
-                body["reasoning_effort"] = ctx.effort.lower()
-            task_timeout = app_settings.get("LOCAL_TASK_TIMEOUT_SECONDS")
-            timeout = httpx.Timeout(task_timeout or None, connect=CONNECT_TIMEOUT_SECONDS)
-            async with self._client(timeout) as client:
-                async with client.stream(
-                    "POST", f"{base}/chat/completions", headers=self._headers(config), json=body
-                ) as response:
-                    if response.status_code != 200:
-                        raw = (await response.aread())[:4000].decode("utf-8", errors="replace")
-                        state["error"] = _error_text(response.status_code, raw, secret)
-                        state["code"] = "endpoint_refused" if response.status_code in (401, 403) else "endpoint_error"
-                        return
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data)
-                        except ValueError:
-                            continue
-                        if isinstance(chunk.get("error"), (dict, str)):
-                            err = chunk["error"]
-                            message = err.get("message") if isinstance(err, dict) else err
-                            state["error"] = redact(str(message), secret)[:MAX_ERROR_CHARS]
-                            state["code"] = "endpoint_error"
-                            return
-                        usage = chunk.get("usage")
-                        if isinstance(usage, dict):
-                            state["usage"] = {
-                                ours: usage[theirs]
-                                for theirs, ours in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"))
-                                if isinstance(usage.get(theirs), int)
-                            } or None
-                        for choice in chunk.get("choices") or []:
-                            if not isinstance(choice, dict):
-                                continue
-                            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
-                            piece = delta.get("content")
-                            if isinstance(piece, str) and piece:
-                                state["text"] += piece
-                                if len(state["text"].encode("utf-8")) > max_text:
-                                    state["error"] = "The endpoint produced more output than allowed"
-                                    state["code"] = "output_too_large"
-                                    return
-                                if not sink.lost:
-                                    sink.delta(piece)
-                            if choice.get("finish_reason"):
-                                state["finish"] = choice["finish_reason"]
-
-        task = asyncio.create_task(stream())
+        task = asyncio.create_task(converse())
         ctx.on_abort(lambda: loop.call_soon_threadsafe(task.cancel))
+        result = None
         try:
-            await task
+            result = await task
         except asyncio.CancelledError:
             if not ctx.aborted:
+                task.cancel()
                 raise
         except httpx.TimeoutException:
             state["error"], state["code"] = (
@@ -392,27 +379,249 @@ class OpenAIChatAdapter:
         except httpx.HTTPError as exc:
             state["error"] = f"The endpoint could not be reached ({exc.__class__.__name__})."
             state["code"] = "endpoint_unreachable"
+        finally:
+            await toolbox.close()
 
         partial = state["text"] or None
-        if ctx.aborted:
+        usage = state["usage"] or None
+        if ctx.aborted or state["code"] == "lost":
             return TurnOutcome(
                 "failed", error="The run was stopped because it no longer owns its turn.", error_code="lost",
-                model=model, usage=state["usage"], partial_text=partial,
+                model=model, usage=usage, partial_text=partial,
             )
         if state["error"]:
             return TurnOutcome(
                 "failed", error=state["error"], error_code=state["code"], model=model,
-                usage=state["usage"], partial_text=partial,
+                usage=usage, partial_text=partial,
             )
-        text = state["text"]
-        if text.strip():
-            await sink.emit("assistant.message", {"text": text})
-        if state["finish"] == "length":
-            return TurnOutcome(
-                "failed", error="The answer was cut off at the model's length limit.", error_code="length",
-                model=model, usage=state["usage"],
-            )
-        return TurnOutcome("succeeded", result=text, model=model, usage=state["usage"])
+        return TurnOutcome("succeeded", result=result, model=model, usage=usage)
+
+    def _tool_servers(self, ctx: TurnContext) -> tuple[dict, list[str]]:
+        """The app's MCP servers this turn was given, and what the model is told about them."""
+        servers, notes = {}, []
+        for name, launch, note in (
+            ("team", ctx.team_launch, None),
+            ("memory", ctx.memory_launch, memory_bridge.TOOL_NOTE),
+            ("pages", ctx.pages_launch, pages_bridge.TOOL_NOTE),
+            ("checkback", ctx.checkback_launch, checkback_bridge.TOOL_NOTE),
+            (chrome_bridge.SERVER, ctx.chrome_launch, chrome_bridge.TOOL_NOTE),
+            ("data", ctx.data_launch, ctx.data_prompt_note),
+            ("composio", ctx.composio_launch,
+             composio_tools.tool_note(ctx.composio_apps or {}, ctx.composio_connect) if ctx.composio_launch else None),
+            ("community", ctx.community_launch, ctx.community_prompt_note),
+        ):
+            if launch is not None:
+                servers[name] = launch
+                if note:
+                    notes.append(note)
+        return servers, notes
+
+    async def _ask_model(self, ctx, sink, config, body: dict, state: dict) -> dict:
+        """One streamed request. Returns {text, calls, finish}; a failure is
+        left in `state`, with `no_tools` when the server refused the tools."""
+        base, secret = config["base_url"], config.get("api_key")
+        max_text = app_settings.get("LOCAL_MAX_OUTPUT_BYTES")
+        task_timeout = app_settings.get("LOCAL_TASK_TIMEOUT_SECONDS")
+        timeout = httpx.Timeout(task_timeout or None, connect=CONNECT_TIMEOUT_SECONDS)
+        reply = {"text": "", "calls": {}, "finish": None, "no_tools": False}
+        shown = 0
+
+        def show(final: bool = False) -> None:
+            # A call written as text is held back, not typed out to the person.
+            nonlocal shown
+            text, end = reply["text"], len(reply["text"])
+            if "tools" in body and not final:
+                marker = text.find("<tool_call>")
+                if text.lstrip().startswith(("{", "```json")):
+                    end = 0
+                elif marker != -1:
+                    end = marker
+                else:
+                    end -= next((n for n in range(10, 0, -1) if text.endswith("<tool_call>"[:n])), 0)
+            if end > shown and not sink.lost:
+                sink.delta(text[shown:end])
+                shown = end
+
+        async with self._client(timeout) as client:
+            async with client.stream(
+                "POST", f"{base}/chat/completions", headers=self._headers(config), json=body
+            ) as response:
+                if response.status_code != 200:
+                    raw = (await response.aread())[:4000].decode("utf-8", errors="replace")
+                    if "tools" in body and response.status_code in (400, 422) and NO_TOOLS.search(raw):
+                        reply["no_tools"] = True
+                        return reply
+                    state["error"] = _error_text(response.status_code, raw, secret)
+                    state["code"] = "endpoint_refused" if response.status_code in (401, 403) else "endpoint_error"
+                    return reply
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        continue
+                    if isinstance(chunk.get("error"), (dict, str)):
+                        err = chunk["error"]
+                        message = err.get("message") if isinstance(err, dict) else err
+                        state["error"] = redact(str(message), secret)[:MAX_ERROR_CHARS]
+                        state["code"] = "endpoint_error"
+                        return reply
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        for theirs, ours in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
+                            if isinstance(usage.get(theirs), int):
+                                state["usage"][ours] = state["usage"].get(ours, 0) + usage[theirs]
+                    for choice in chunk.get("choices") or []:
+                        if not isinstance(choice, dict):
+                            continue
+                        delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                        piece = delta.get("content")
+                        if isinstance(piece, str) and piece:
+                            reply["text"] += piece
+                            state["text"] = reply["text"]
+                            if len(reply["text"].encode("utf-8")) > max_text:
+                                state["error"] = "The endpoint produced more output than allowed"
+                                state["code"] = "output_too_large"
+                                return reply
+                            show()
+                        _collect_calls(reply["calls"], delta.get("tool_calls"))
+                        if choice.get("finish_reason"):
+                            reply["finish"] = choice["finish_reason"]
+        calls = [reply["calls"][k] for k in sorted(reply["calls"])]
+        # A reply cut off at the length limit may hold half a call, which must not run.
+        if not calls and "tools" in body and reply["finish"] != "length":
+            names = {spec["function"]["name"] for spec in body["tools"]}
+            calls, said = chat_tools.text_tool_calls(reply["text"], names)
+            if calls:
+                reply["text"] = said
+        reply["calls"] = calls
+        if not calls:
+            show(final=True)
+        return reply
+
+    async def _loop(self, ctx, sink, gate, config, model, messages, toolbox, state) -> str | None:
+        # The workspace tools come first, so a limit drops app tools before them.
+        specs = toolbox.specs[: self.max_tools]
+        seen: set[str] = set()
+        failures: dict[tuple[str, str], int] = {}
+        asked_again = False
+        made = 0
+
+        def fail(error: str, code: str) -> None:
+            state["error"], state["code"] = error, code
+
+        for _ in range(MAX_ROUNDS):
+            body = {"model": model, "messages": messages, "stream": True, "stream_options": {"include_usage": True}}
+            if ctx.effort:
+                body["reasoning_effort"] = ctx.effort.lower()
+            if specs:
+                body["tools"] = specs
+            state["text"] = ""
+            reply = await self._ask_model(ctx, sink, config, body, state)
+            if reply["no_tools"]:
+                specs = []  # nothing ran: the server refused the whole request
+                continue
+            if state["error"]:
+                return None
+            text, calls, finish = reply["text"], reply["calls"], reply["finish"]
+            state["text"] = ""
+            if text.strip():
+                await sink.emit("assistant.message", {"text": text})
+            if finish == "length":
+                state["text"] = ""
+                return fail("The answer was cut off at the model's length limit.", "length")
+            if not calls:
+                if specs and "<tool_call>" in text and not asked_again:
+                    asked_again = True
+                    messages += [{"role": "assistant", "content": text}, {"role": "user", "content": UNREADABLE_CALL}]
+                    continue
+                return text
+            made += len(calls)
+            if made > MAX_CALLS:
+                return fail(f"Stopped after {MAX_CALLS} tool calls. The earlier steps already ran.", "tool_limit")
+            for call in calls:
+                if not call["id"] or call["id"] in seen:
+                    call["id"] = f"call_{uuid4().hex}"
+                seen.add(call["id"])
+            messages.append({"role": "assistant", "content": text or None, "tool_calls": calls})
+            for call in calls:
+                name = call["function"]["name"]
+                key = (name, call["function"]["arguments"])
+                outcome = await self._run_call(ctx, sink, gate, toolbox, call, config.get("api_key"))
+                if outcome is None:
+                    return fail("The run was stopped because it no longer owns its turn.", "lost")
+                output, ok = outcome
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": output})
+                failures[key] = 0 if ok else failures.get(key, 0) + 1
+                if failures[key] >= MAX_SAME_FAILURES:
+                    return fail(f"Stopped: the model repeated a failing {name} call {MAX_SAME_FAILURES} times.", "tool_error")
+        return fail(f"Stopped after {MAX_ROUNDS} steps. The earlier steps already ran.", "tool_limit")
+
+    async def _run_call(self, ctx, sink, gate, toolbox, call: dict, secret) -> tuple[str, bool] | None:
+        """(what the model is told, whether it worked), or None when the run lost its turn."""
+        name = call["function"]["name"]
+        try:
+            arguments = json.loads(call["function"]["arguments"] or "{}")
+        except ValueError:
+            arguments = None
+        known = name in toolbox and isinstance(arguments, dict)
+        if known:
+            try:
+                arguments = toolbox.absolute(name, arguments)
+            except (OSError, ValueError, RuntimeError):
+                known = False
+        shown = arguments if isinstance(arguments, dict) else {}
+        bridge = ctx.community_bridge
+        summary = (bridge.approval_summary(name.removeprefix("mcp__community__"), shown)
+                   if name.startswith("mcp__community__") and bridge is not None else summarize_tool(name, shown))
+        if not await sink.emit("tool.started", {"call_id": call["id"], "name": name, "summary": summary, "input": shown}):
+            return None
+        if not known:
+            output, ok = "There is no such tool, or its arguments are not a JSON object.", False
+        elif len(call["function"]["arguments"]) > MAX_REVIEWABLE_INPUT_CHARS:
+            output, ok = "The input is too large to show a person, so the call was not made.", False
+        else:
+            handle = await gate.open(
+                request_id=f"chat-{uuid4().hex}", tool=name, input=arguments, summary=summary, kind=_KINDS.get(name, "other"))
+            if handle is None:
+                return None
+            handle.tool = name
+            decision = await gate.decide(handle)
+            if decision.kind == LOST:
+                return None
+            if decision.kind == ALLOW:
+                output, ok = await toolbox.call(name, arguments)
+            else:
+                output, ok = decision.message or DENIED, False
+        output = redact(output, secret)
+        stored, truncated = cap_tool_output(output)
+        await sink.emit("tool.completed", {"call_id": call["id"], "ok": ok, "output": stored, "truncated": truncated})
+        return output, ok
+
+
+def _collect_calls(calls: dict, deltas) -> None:
+    """Join the pieces of streamed tool calls. Gemini sends whole calls with no index."""
+    for delta in deltas if isinstance(deltas, list) else []:
+        if not isinstance(delta, dict):
+            continue
+        index = delta.get("index")
+        if not isinstance(index, int):
+            same = [k for k, c in calls.items() if c["id"] == delta.get("id")]
+            index = same[0] if same else len(calls)
+        if index not in calls and len(calls) >= 32:
+            continue
+        call = calls.setdefault(index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+        if isinstance(delta.get("id"), str) and delta["id"]:
+            call["id"] = delta["id"]
+        function = delta.get("function") if isinstance(delta.get("function"), dict) else {}
+        for field in ("name", "arguments"):
+            piece = function.get(field)
+            if isinstance(piece, str) and len(call["function"][field]) + len(piece) <= 256_000:
+                call["function"][field] += piece
 
 
 def _error_text(status: int, body: str, secret: str | None) -> str:
@@ -438,7 +647,7 @@ class OpenRouterAdapter(OpenAIChatAdapter):
     ]
     setup = {
         "credential": "api_key", "docs_url": "https://openrouter.ai/keys",
-        "notes": ["Create an OpenRouter key and save it here. Chat only.",
+        "notes": ["Create an OpenRouter key and save it here. Agents can use tools when the model supports function calling.",
                   "Requests go to OpenRouter and its model providers. Check their data policies before sending private content."],
     }
     """OpenRouter (https://openrouter.ai) as a preset of the OpenAI-compatible
@@ -583,7 +792,7 @@ class MuapiChatAdapter(OpenAIChatAdapter):
     chat is under `/v1`, so the generic engine cannot be pointed at one
     address. The key is the one saved under Settings → Integrations, read when
     a turn or probe starts and never copied into this engine's own saved
-    configuration. It is sent only to api.muapi.ai. Chat only, like the other
+    configuration. It is sent only to api.muapi.ai. Tools work as on the other
     OpenAI-compatible engines. MuAPI's `gpt-` models are listed first; the many
     community models it also lists follow, marked as such."""
 
@@ -593,10 +802,13 @@ class MuapiChatAdapter(OpenAIChatAdapter):
     ]
     setup = {
         "credential": "none",
-        "notes": ["Uses the MuAPI key saved under Settings → Integrations. Chat only.",
+        "notes": ["Uses the MuAPI key saved under Settings → Integrations. Agents can use tools with models that support function calling.",
                   "Requests go to MuAPI and are billed by MuAPI. Check its data policy before sending private content."],
     }
     key = "muapi"
+    # MuAPI's limit (its /v1/chat/completions refuses a longer list). A model of MuAPI's without tool
+    # calling says so, and the turn goes on as a plain chat.
+    max_tools = 64
     label = "MuAPI"
     max_models = 200
     not_configured = "Save your MuAPI key in Settings → Integrations."

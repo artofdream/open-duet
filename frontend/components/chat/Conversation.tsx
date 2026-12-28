@@ -45,6 +45,7 @@ import { RoutineChangeCard } from "./RoutineChangeCard";
 import { SkillChangeCard } from "./SkillChangeCard";
 import { AppConnectionCard } from "./AppConnectionCard";
 import { SettingRequestCard } from "./SettingRequestCard";
+import { SignInCard, type SignInPlace } from "./SignInCard";
 import { useInterfaceMode } from "@/lib/use-interface-mode";
 import { AutoContinueNote } from "./AutoContinueNote";
 import { CheckBackCard } from "./CheckBackCard";
@@ -107,6 +108,7 @@ export function Conversation({
   approvalErrors,
   onAnswer,
   onReactionReply,
+  onOpenSignIn,
   sendingReactionReplyDisabled,
   remembered = {},
   undoneRules = [],
@@ -161,6 +163,8 @@ export function Conversation({
   approvalErrors: Record<string, string>;
   onAnswer: (approvalId: string, decision: "allow" | "deny", remember?: boolean) => void;
   onReactionReply: (message: string) => Promise<boolean>;
+  // Opens the browser or screen where the person signs in for a sign-in card.
+  onOpenSignIn?: (place: SignInPlace) => void;
   sendingReactionReplyDisabled: boolean;
   // "Always allow" outcomes by approval id, from answers given on this page.
   remembered?: Record<string, Remembered>;
@@ -357,6 +361,9 @@ export function Conversation({
                   break;
                 case "routine_change":
                   node = <RoutineChangeCard key={item.key} item={item} />;
+                  break;
+                case "sign_in":
+                  node = <SignInCard key={item.key} item={item} onOpen={onOpenSignIn} onContinue={onReactionReply} sendDisabled={sendingReactionReplyDisabled} />;
                   break;
                 case "setting_request":
                   node = <SettingRequestCard key={item.key} item={item} threadId={threadId} onContinue={onReactionReply} sendDisabled={sendingReactionReplyDisabled} />;

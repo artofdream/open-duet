@@ -98,7 +98,7 @@ LIMITS = {
 EDITABLE = {
     "agent_id", "name", "prompt", "schedule_kind", "schedule_spec", "timezone",
     "run_limit_minutes", "approval_mode", "approval_timeout_minutes", "catch_up_minutes",
-    "retry_limit", "retry_delay_minutes", "quiet_reporting",
+    "retry_limit", "retry_delay_minutes", "quiet_reporting", "never_wait",
     "duration_minutes", "computer", "model_override", "effort_override",
     "same_conversation", "results_thread_id",
     "delivery_mode", "group_id", "overlap_policy", "run_on_startup", "max_runs",
@@ -598,6 +598,7 @@ async def create_routine(
         ),
         catch_up_minutes=_bounded("catch_up_minutes", data.get("catch_up_minutes", 60)),
         quiet_reporting=_quiet_setting(data.get("quiet_reporting", False)),
+        never_wait=bool(data.get("never_wait", False)),
         retry_limit=_bounded("retry_limit", data.get("retry_limit", 0)),
         retry_delay_minutes=_bounded("retry_delay_minutes", data.get("retry_delay_minutes", 5)),
         duration_minutes=_bounded("duration_minutes", data.get("duration_minutes", 30)),
@@ -688,6 +689,10 @@ async def update_routine(
     for field in LIMITS:
         if field in changes:
             setattr(routine, field, _bounded(field, changes[field]))
+    if "never_wait" in changes:
+        if not isinstance(changes["never_wait"], bool):
+            raise InvalidRoutine("Choose whether this routine waits for you.")
+        routine.never_wait = changes["never_wait"]
     if "quiet_reporting" in changes:
         routine.quiet_reporting = _quiet_setting(changes["quiet_reporting"])
     if "timezone" in changes:
@@ -810,6 +815,7 @@ async def duplicate_routine(
         "approval_timeout_minutes": src.approval_timeout_minutes,
         "catch_up_minutes": src.catch_up_minutes,
         "quiet_reporting": src.quiet_reporting,
+        "never_wait": src.never_wait,
         "retry_limit": src.retry_limit,
         "retry_delay_minutes": src.retry_delay_minutes,
         "duration_minutes": src.duration_minutes or 30,
@@ -1127,6 +1133,7 @@ async def import_document(
     data["paused"] = True
     # Imported task content cannot opt its owner into silent completion.
     data["quiet_reporting"] = False
+    data["never_wait"] = False
     if data.get("schedule_kind") == "once":
         # An imported one-off may be in the past; it would never run anyway.
         data["schedule_kind"], data["schedule_spec"] = "manual", {}

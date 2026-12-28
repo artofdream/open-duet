@@ -30,6 +30,8 @@ from app.support_ticket_spec import (  # noqa: F401
     PRIORITY_FILTER, READ_THREAD, READ_THREAD_PROPERTIES, REQUEST_SETTING, REQUEST_SETTING_PROPERTIES, REQUIRED, SETTINGS, SETTINGS_PROPERTIES, SYNC, SYNC_PROPERTIES, UNDO,
     UNDO_PROPERTIES, UPDATE, UPDATE_PROPERTIES)
 from app.support_ticket_spec import SUGGEST, SUGGEST_PROPERTIES  # noqa: E402,F401
+from app.services import reference_repo
+from app.support_ticket_spec import REF_READ, REF_READ_PROPERTIES, REF_SEARCH, REF_SEARCH_PROPERTIES  # noqa: E402
 
 _SAME = ("status", "summary", "priority", "priority_reason")   # what "changed again since" compares
 
@@ -42,7 +44,8 @@ SPECS = {LIST: (LIST_PROPERTIES, REQUIRED[LIST]), UPDATE: (UPDATE_PROPERTIES, RE
          READ_THREAD: (READ_THREAD_PROPERTIES, REQUIRED[READ_THREAD]), SYNC: (SYNC_PROPERTIES, REQUIRED[SYNC]),
          SETTINGS: (SETTINGS_PROPERTIES, REQUIRED[SETTINGS]), DRAFT: (DRAFT_PROPERTIES, REQUIRED[DRAFT]),
          REQUEST_SETTING: (REQUEST_SETTING_PROPERTIES, REQUIRED[REQUEST_SETTING]), KNOWLEDGE_SAVE: (KNOWLEDGE_SAVE_PROPERTIES, REQUIRED[KNOWLEDGE_SAVE]),
-         SUGGEST: (SUGGEST_PROPERTIES, REQUIRED[SUGGEST])}
+         SUGGEST: (SUGGEST_PROPERTIES, REQUIRED[SUGGEST]),
+         REF_SEARCH: (REF_SEARCH_PROPERTIES, REQUIRED[REF_SEARCH]), REF_READ: (REF_READ_PROPERTIES, REQUIRED[REF_READ])}
 NOT_ALLOWED_DRAFT = ("This agent may only read Gmail, so it cannot save a draft; call support_request_setting with gmail_drafts to ask the "
                      "owner, then wait.")
 ASK_INSTRUCTION = ("Call support_request_setting with setting gmail_drafts: it shows the owner a card to allow drafts. End your turn and wait "
@@ -679,11 +682,12 @@ async def settings(agent: Agent, args: dict) -> dict:
 
 async def run_from_memory(db, owner_id: str, agent: Agent | None, name: str, arguments: dict, *, plan_mode: bool = False,
                           turn_accounts: list[str] | None = None, turn_id: int | None = None, rt=None, turn_level: str | None = None,
-                          claim=None, auto: bool = False, suggest_run: dict | None = None, compact: bool = False) -> dict:
+                          claim=None, auto: bool = False, suggest_run: dict | None = None, compact: bool = False,
+                          github_accounts: list[str] | None = None) -> dict:
     """The ticket tools through the memory MCP server, as this turn's agent (see the module docstring)."""
     if name not in NAMES or name == REQUEST_SETTING:   # the card tool is answered by memory_bridge (it needs the turn's recorder)
         return {"error": "Unknown tool.", "code": "unknown_tool"}
-    reads = name in (LIST, READ_THREAD) or (name == SETTINGS and isinstance(arguments, dict) and not arguments)
+    reads = name in (LIST, READ_THREAD, REF_SEARCH, REF_READ) or (name == SETTINGS and isinstance(arguments, dict) and not arguments)
     guard = _guard(agent, owner_id, turn_accounts, write=not reads, plan_mode=plan_mode)
     if isinstance(guard, dict):
         return guard
@@ -692,6 +696,8 @@ async def run_from_memory(db, owner_id: str, agent: Agent | None, name: str, arg
     except BadArguments as exc:
         return {"error": str(exc), "code": "bad_arguments"}
     (allowed,) = guard
+    if name in (REF_SEARCH, REF_READ):
+        return await reference_repo.call(db, owner_id, agent, args, search=name == REF_SEARCH, turn_accounts=github_accounts)
     if name == LIST:
         return await list_tickets(db, owner_id, agent, allowed, args)
     if name == UNDO:

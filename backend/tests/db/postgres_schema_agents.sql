@@ -19,6 +19,7 @@ CREATE TABLE agent (
 	memory_upkeep BOOLEAN DEFAULT true NOT NULL,
 	compaction_summary BOOLEAN DEFAULT true NOT NULL,
 	use_helper BOOLEAN DEFAULT true NOT NULL,
+	coding_tools BOOLEAN DEFAULT false NOT NULL,
 	connector_scopes JSON,
 	connector_account_scopes JSON DEFAULT '{}' NOT NULL,
 	connector_shares JSON DEFAULT '{}' NOT NULL,

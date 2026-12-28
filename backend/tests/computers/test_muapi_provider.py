@@ -46,11 +46,59 @@ def test_create_sends_api_key_and_returns_running(monkeypatch):
     assert seen[1].url.path.endswith(f"/sandboxes/{SID}/commands")
 
 
-def test_create_refuses_desktop_kind(monkeypatch):
-    p, _ = provider_with(monkeypatch, lambda r: httpx.Response(200, json={}))
+def desktop_handler(capable=True, setup_exit=0):
+    def handler(r):
+        if r.url.path.endswith("/capabilities"):
+            return httpx.Response(200, json={"desktop": True} if capable else {})
+        if r.url.path.endswith("/sandboxes") and r.method == "POST":
+            return httpx.Response(200, json={"id": SID, "state": "running"})
+        if r.url.path.endswith("/commands"):
+            setup = b"xdotool scrot" in r.content
+            return httpx.Response(200, json={"exitCode": setup_exit if setup else 0, "stdout": "", "stderr": ""})
+        return httpx.Response(200, json={})
+
+    return handler
+
+
+def test_desktop_create_installs_the_screen_tools(monkeypatch):
+    p, seen = provider_with(monkeypatch, desktop_handler())
+    status = p.create(spec(container_id=None, kind="desktop"))
+    assert status.state == "running" and status.desktop_ready
+    assert b"xdotool scrot" in seen[-1].content
+
+
+def test_desktop_create_is_refused_before_billing_when_muapi_has_no_desktop(monkeypatch):
+    p, seen = provider_with(monkeypatch, desktop_handler(capable=False))
     with pytest.raises(ComputerError) as exc:
         p.create(spec(container_id=None, kind="desktop"))
-    assert exc.value.code == "muapi_shell_only"
+    assert exc.value.code == "muapi_no_desktop"
+    assert [r.method for r in seen] == ["GET"]
+
+
+def test_desktop_create_removes_the_machine_when_setup_fails(monkeypatch):
+    p, seen = provider_with(monkeypatch, desktop_handler(setup_exit=1))
+    with pytest.raises(ComputerError):
+        p.create(spec(container_id=None, kind="desktop"))
+    assert seen[-1].method == "DELETE" and seen[-1].url.path.endswith(SID)
+
+
+def test_desktop_screen_uses_the_boat_paths(monkeypatch):
+    import base64
+    png = b"\x89PNG\r\n\x1a\nrest"
+
+    def handler(r):
+        if r.url.path.endswith("/desktop"):
+            return httpx.Response(200, json={"desktopUrl": "https://desk.example/?_token=t"})
+        if r.url.path.endswith("/commands"):
+            return httpx.Response(200, json={"exitCode": 0})
+        assert r.url.params["encoding"] == "base64"
+        return httpx.Response(200, json={"content": base64.b64encode(png).decode()})
+
+    p, _ = provider_with(monkeypatch, handler)
+    assert p.screenshot(spec(kind="desktop")) == png
+    assert p.desktop_url(spec(kind="desktop")).startswith("https://desk.example/")
+    with pytest.raises(ComputerError):
+        p.screenshot(spec())
 
 
 @pytest.mark.parametrize("state,expected", [("running", "running"), ("stopped", "stopped"), ("creating", "creating"),

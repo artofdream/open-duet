@@ -1,154 +1,185 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   type Agent,
   type Engine,
   type Workflow,
   type WorkflowRun,
-  type WorkflowStep,
 } from "@/lib/api";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
 interface WorkflowsPanelProps {
   agents: Agent[];
   engines?: Engine[];
-  onClose: () => void;
 }
 
-const DEFAULT_WORKFLOW_STEPS: WorkflowStep[] = [
-  {
-    id: "trigger_1",
-    name: "Trigger",
-    type: "trigger",
-    trigger_type: "schedule",
-    schedule_kind: "daily",
-    schedule_days: "every_day",
-    schedule_time: "09:00",
-    next_step_id: "step_1",
-    x: 60,
-    y: 120,
-    width: 320,
-  },
-  {
-    id: "step_1",
-    name: "Initial LLM Analysis",
-    type: "llm",
-    prompt: "Analyze the user request and identify action items: {{input.message}}",
-    model: "gemini-2.0-flash",
-    effort: "medium",
-    next_step_id: "step_2",
-    x: 440,
-    y: 120,
-    width: 440,
-    height: 380,
-  },
-  {
-    id: "step_2",
-    name: "Agent Action",
-    type: "agent",
-    agent_id: 1,
-    prompt: "Take action based on analysis: {{steps.step_1.output}}",
-    approval_mode: "ask",
-    next_step_id: "step_3",
-    x: 940,
-    y: 120,
-    width: 440,
-    height: 380,
-  },
-  {
-    id: "step_3",
-    name: "Priority Check",
-    type: "condition",
-    target: "steps.step_1.output",
-    operator: "contains",
-    value: "urgent",
-    if_true: "step_4",
-    if_false: "step_5",
-    x: 1440,
-    y: 120,
-    width: 360,
-    height: 240,
-  },
-  {
-    id: "step_4",
-    name: "Human Escalation Approval",
-    type: "approval",
-    prompt: "High priority item detected. Please confirm escalation action.",
-    timeout_minutes: 60,
-    on_approve: "step_5",
-    on_reject: null,
-    x: 1860,
-    y: 60,
-    width: 360,
-    height: 240,
-  },
-  {
-    id: "step_5",
-    name: "Completed",
-    type: "end",
-    status: "completed",
-    message: "Workflow finished successfully.",
-    x: 1860,
-    y: 340,
-    width: 280,
-  },
-];
-
-export function WorkflowsPanel({ agents, engines = [], onClose }: WorkflowsPanelProps) {
+export function WorkflowsPanel({ agents, engines = [] }: WorkflowsPanelProps) {
   const [workflows, setWorkflows] = useState<Workflow[] | null>(null);
+  const workflowsRef = useRef<Workflow[] | null>(null);
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<number | null>(null);
-  const [runs, setRuns] = useState<WorkflowRun[]>([]);
+  const [runsByWorkflowId, setRunsByWorkflowId] = useState<Record<number, WorkflowRun[]>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [savingWorkflowIds, setSavingWorkflowIds] = useState<number[]>([]);
+  const [pendingWorkflowIds, setPendingWorkflowIds] = useState<number[]>([]);
+  const [saveErrors, setSaveErrors] = useState<Record<number, string>>({});
+  const revisionsRef = useRef(new Map<number, number>());
+  const timersRef = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  const inFlightRef = useRef(new Set<number>());
+  const savesInFlightRef = useRef(new Map<number, Promise<boolean>>());
+
+  const setWorkflowCollection = useCallback((next: Workflow[] | null) => {
+    workflowsRef.current = next || null;
+    setWorkflows(next || null);
+  }, []);
+
+  const persistWorkflow = useCallback((workflowId: number): Promise<boolean> => {
+    const existingSave = savesInFlightRef.current.get(workflowId);
+    if (existingSave) return existingSave;
+
+    const save = (async (): Promise<boolean> => {
+      inFlightRef.current.add(workflowId);
+      setSavingWorkflowIds((current) => current.includes(workflowId) ? current : [...current, workflowId]);
+      try {
+        // Drain newer edits too when Run or webhook setup flushes during an active save.
+        while (true) {
+          const timer = timersRef.current.get(workflowId);
+          if (timer) clearTimeout(timer);
+          timersRef.current.delete(workflowId);
+
+          const snapshot = workflowsRef.current?.find((item) => item.id === workflowId);
+          if (!snapshot) return true;
+          const revision = revisionsRef.current.get(workflowId) || 0;
+          try {
+            const saved = await api.updateWorkflow(workflowId, {
+              name: snapshot.name,
+              description: snapshot.description,
+              trigger_type: snapshot.trigger_type,
+              trigger_spec: snapshot.trigger_spec,
+              steps: snapshot.steps,
+              paused: snapshot.paused,
+            });
+            if ((revisionsRef.current.get(workflowId) || 0) !== revision) continue;
+
+            const current = workflowsRef.current;
+            if (current) {
+              const next = current.map((item) => item.id === workflowId
+                ? { ...item, updated_at: saved.updated_at }
+                : item);
+              workflowsRef.current = next;
+              setWorkflows(next);
+            }
+            setSaveErrors((currentErrors) => {
+              if (!(workflowId in currentErrors)) return currentErrors;
+              const next = { ...currentErrors };
+              delete next[workflowId];
+              return next;
+            });
+            setPendingWorkflowIds((current) => current.filter((id) => id !== workflowId));
+            return true;
+          } catch (err) {
+            if ((revisionsRef.current.get(workflowId) || 0) !== revision) continue;
+            setSaveErrors((currentErrors) => ({
+              ...currentErrors,
+              [workflowId]: err instanceof Error ? err.message : String(err),
+            }));
+            return false;
+          }
+        }
+      } finally {
+        inFlightRef.current.delete(workflowId);
+        setSavingWorkflowIds((current) => current.filter((id) => id !== workflowId));
+      }
+    })();
+    savesInFlightRef.current.set(workflowId, save);
+    const clearSavedPromise = () => {
+      if (savesInFlightRef.current.get(workflowId) === save) {
+        savesInFlightRef.current.delete(workflowId);
+      }
+    };
+    void save.then(clearSavedPromise, clearSavedPromise);
+    return save;
+  }, []);
 
   const loadData = useCallback(async () => {
     try {
-      const [wfs, rList] = await Promise.all([
-        api.listWorkflows(),
-        api.listAllWorkflowRuns(50),
-      ]);
+      const wfs = await api.listWorkflows();
 
       if (wfs.length === 0) {
-        // Automatically create initial starter workflow if none exist
-        const initial = await api.createWorkflow({
-          name: "Customer Support Workflow",
-          description: "Multi-step automated triage with conditional escalation",
-          trigger_type: "manual",
-          steps: DEFAULT_WORKFLOW_STEPS,
-        });
-        setWorkflows([initial]);
-        setSelectedWorkflowId(initial.id);
+        setWorkflowCollection([]);
+        setSelectedWorkflowId(null);
       } else {
-        setWorkflows(wfs);
+        setWorkflowCollection(wfs);
         setSelectedWorkflowId((prev) => (prev !== null ? prev : wfs[0].id));
       }
-      setRuns(rList);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [setWorkflowCollection]);
 
   useEffect(() => {
     let active = true;
     void (async () => {
       await loadData();
     })();
-    const interval = setInterval(() => {
-      void api.listAllWorkflowRuns(50).then((fresh) => {
-        if (active) setRuns(fresh);
+    const workflowInterval = setInterval(() => {
+      void api.listWorkflows().then((fresh) => {
+        if (!active) return;
+        const serverById = new Map(fresh.map((item) => [item.id, item]));
+        const current = workflowsRef.current;
+        if (!current) return;
+        const next = current.map((item) => {
+          if (timersRef.current.has(item.id) || inFlightRef.current.has(item.id)) return item;
+          const server = serverById.get(item.id);
+          if (!server) return item;
+          return {
+            ...item,
+            trigger_spec: {
+              ...item.trigger_spec,
+              ...(server.trigger_spec.schedule_state
+                ? { schedule_state: server.trigger_spec.schedule_state }
+                : {}),
+            },
+          };
+        });
+        workflowsRef.current = next;
+        setWorkflows(next);
       }).catch(() => {});
-    }, 4000);
+    }, 15000);
     return () => {
       active = false;
-      clearInterval(interval);
+      clearInterval(workflowInterval);
     };
   }, [loadData]);
 
   const activeWorkflow = workflows?.find((w) => w.id === selectedWorkflowId) || workflows?.[0];
+  const runs = activeWorkflow ? (runsByWorkflowId[activeWorkflow.id] ?? []) : [];
+
+  useEffect(() => {
+    let active = true;
+    const workflowId = activeWorkflow?.id;
+    if (workflowId === undefined) return;
+    const refreshRuns = async () => {
+      try {
+        const fresh = await api.listWorkflowRuns(workflowId, 50);
+        if (active) {
+          setRunsByWorkflowId((current) => ({ ...current, [workflowId]: fresh }));
+        }
+      } catch {
+        // The workflow canvas remains usable while run history is temporarily unavailable.
+      }
+    };
+    void refreshRuns();
+    const interval = setInterval(() => void refreshRuns(), 4000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [activeWorkflow?.id]);
 
   const handleCreateWorkflow = async () => {
     try {
@@ -161,10 +192,11 @@ export function WorkflowsPanel({ agents, engines = [], onClose }: WorkflowsPanel
             id: "trigger_1",
             name: "Trigger",
             type: "trigger",
-            trigger_type: "schedule",
+            trigger_type: "manual",
             schedule_kind: "daily",
             schedule_days: "every_day",
             schedule_time: "09:00",
+            schedule_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
             next_step_id: "step_1",
             x: 60,
             y: 140,
@@ -173,46 +205,73 @@ export function WorkflowsPanel({ agents, engines = [], onClose }: WorkflowsPanel
             id: "step_1",
             name: "LLM Step",
             type: "llm",
+            agent_id: agents[0]?.id ?? 1,
             prompt: "Type your prompt here...",
-            model: "gemini-2.0-flash",
-            effort: "medium",
             next_step_id: null,
             x: 440,
             y: 140,
           },
         ],
       });
-      setWorkflows((prev) => (prev ? [newWf, ...prev] : [newWf]));
+      setWorkflowCollection([newWf, ...(workflowsRef.current || [])]);
       setSelectedWorkflowId(newWf.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleUpdateWorkflow = async (partial: Partial<Workflow>) => {
+  const handleUpdateWorkflow = useCallback(async (partial: Partial<Workflow>) => {
     if (!activeWorkflow) return;
-    try {
-      const updated = await api.updateWorkflow(activeWorkflow.id, partial);
-      setWorkflows((prev) =>
-        prev ? prev.map((w) => (w.id === updated.id ? updated : w)) : [updated]
-      );
-    } catch (err) {
-      console.error("Failed to update workflow:", err);
+    const workflowId = activeWorkflow.id;
+    const current = workflowsRef.current || workflows || [];
+    const base = current.find((item) => item.id === workflowId) || activeWorkflow;
+    const updated = { ...base, ...partial };
+    setWorkflowCollection(current.map((item) => item.id === workflowId ? updated : item));
+    setPendingWorkflowIds((currentIds) => currentIds.includes(workflowId) ? currentIds : [...currentIds, workflowId]);
+    revisionsRef.current.set(workflowId, (revisionsRef.current.get(workflowId) || 0) + 1);
+    setSaveErrors((previous) => {
+      if (!(workflowId in previous)) return previous;
+      const next = { ...previous };
+      delete next[workflowId];
+      return next;
+    });
+    const priorTimer = timersRef.current.get(workflowId);
+    if (priorTimer) clearTimeout(priorTimer);
+    timersRef.current.set(workflowId, setTimeout(() => {
+      timersRef.current.delete(workflowId);
+      void persistWorkflow(workflowId);
+    }, 350));
+  }, [activeWorkflow, persistWorkflow, setWorkflowCollection, workflows]);
+
+  const handleRunWorkflow = async (input: Record<string, unknown>): Promise<WorkflowRun> => {
+    if (!activeWorkflow) throw new Error("Select a workflow before running it.");
+    if (!(await persistWorkflow(activeWorkflow.id))) {
+      throw new Error("The latest workflow edits could not be saved. Retry saving before you run it.");
     }
+    const run = await api.startWorkflowRun(activeWorkflow.id, input, true);
+    setRunsByWorkflowId((current) => {
+      const workflowRuns = current[activeWorkflow.id] ?? [];
+      return {
+        ...current,
+        [activeWorkflow.id]: [run, ...workflowRuns.filter((item) => item.id !== run.id)],
+      };
+    });
+    return run;
   };
 
-  const handleRunWorkflow = async () => {
+  const handleRefreshRuns = async () => {
     if (!activeWorkflow) return;
-    try {
-      await api.startWorkflowRun(activeWorkflow.id, {
-        message: "Interactive manual run from visual canvas",
-      });
-      const freshRuns = await api.listAllWorkflowRuns(50);
-      setRuns(freshRuns);
-    } catch (err) {
-      alert(`Run failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    const workflowId = activeWorkflow.id;
+    const fresh = await api.listWorkflowRuns(workflowId, 50);
+    setRunsByWorkflowId((current) => ({ ...current, [workflowId]: fresh }));
   };
+
+  useEffect(() => () => {
+    for (const timer of timersRef.current.values()) clearTimeout(timer);
+    const pending = Array.from(timersRef.current.keys());
+    timersRef.current.clear();
+    for (const workflowId of pending) void persistWorkflow(workflowId);
+  }, [persistWorkflow]);
 
   if (loading && !workflows) {
     return (
@@ -243,7 +302,19 @@ export function WorkflowsPanel({ agents, engines = [], onClose }: WorkflowsPanel
     );
   }
 
-  if (!activeWorkflow) return null;
+  if (!activeWorkflow) {
+    return (
+      <div className="fixed inset-y-0 left-12 right-0 z-40 flex items-center justify-center bg-app p-6 text-ink">
+        <div className="max-w-md rounded-2xl border border-line bg-raised p-7 text-center shadow-lg">
+          <h2 className="text-lg font-semibold">No workflows yet</h2>
+          <p className="mt-2 text-sm text-muted">Create a workflow to define its trigger, steps, approvals, and run history.</p>
+          <button type="button" onClick={() => void handleCreateWorkflow()} className="mt-5 rounded-xl bg-ink px-4 py-2 text-sm font-semibold text-app hover:opacity-90">
+            Create workflow
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <WorkflowCanvas
@@ -255,9 +326,13 @@ export function WorkflowsPanel({ agents, engines = [], onClose }: WorkflowsPanel
       onSelectWorkflow={(id) => setSelectedWorkflowId(id)}
       onCreateWorkflow={handleCreateWorkflow}
       onUpdateWorkflow={handleUpdateWorkflow}
+      onSaveWorkflow={() => persistWorkflow(activeWorkflow.id)}
       onRunWorkflow={handleRunWorkflow}
-      onClose={onClose}
-      onRefreshRuns={loadData}
+      isSaving={savingWorkflowIds.includes(activeWorkflow.id)}
+      hasPendingChanges={pendingWorkflowIds.includes(activeWorkflow.id)}
+      saveError={saveErrors[activeWorkflow.id] || null}
+      onRetrySave={() => void persistWorkflow(activeWorkflow.id)}
+      onRefreshRuns={handleRefreshRuns}
     />
   );
 }

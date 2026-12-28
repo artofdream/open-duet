@@ -396,14 +396,9 @@ The agent is told about the tools in its instructions.
   that names the tool but carries other arguments, is refused or asked about as
   before, and an agent that sends none is simply never asked). An agent that does
   not support or ignores MCP servers has no search and keeps the brief and recall.
-- **OpenAI-compatible endpoints and OpenRouter: not available.** That engine sends
-  one streamed `chat/completions` request per turn with no `tools`, reads only
-  `delta.content` from the answer, and has no loop that runs a tool and sends its
-  result back. Adding the search would mean adding that loop (tool definitions
-  sent to every endpoint, many local models do not support them, parsing streamed
-  tool calls, a bounded round trip, and its own disclosure and stop handling), which
-  is a different feature. Until then these agents have the recent-work brief and
-  automatic recall.
+- **OpenAI-compatible endpoints and OpenRouter** mount it when the model supports
+  function calling ([ENGINES.md](ENGINES.md#tools)). A model without that support
+  keeps the brief and recall.
 
 ## About me
 
@@ -644,7 +639,7 @@ adds `agent.memory_upkeep`, `a5c3e8b1d7f2` adds `agent.compaction_summary` and
 - There is one helper for the installation, not one per agent or per engine; token counts of a helper call are recorded only when its engine reports them (an OpenAI-compatible endpoint does, the Claude CLI's text output does not).
 - Noticed facts come from one conversation at a time, one call each; several quiet conversations are not batched into one call.
 - Rooms are read for facts only with **Learn from group chats** on, and only a member agent's own turns.
-- Past-conversation search is a tool on Claude, Codex and ACP agents; an OpenAI-compatible endpoint has the brief and recall (it has no tool-call loop).
+- Past-conversation search is a tool on Claude, Codex and ACP agents, and on an OpenAI-compatible endpoint whose model supports function calling.
 - Recall remains lexical (no stemming or embeddings). Saved topic aliases can
   bridge related conversations when the current message matches that topic, but
   arbitrary paraphrases with no shared word or saved alias can still miss.

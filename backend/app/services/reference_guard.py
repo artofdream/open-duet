@@ -43,8 +43,9 @@ def refusal(tool: str, arguments: object, agent_id: int | None) -> str | None:
 
 
 SUGGEST_MEMORY_TOOLS = ("mcp__memory__support_ticket_suggest_reply", "mcp__memory__support_ticket_read_thread", "mcp__memory__support_tickets_list",
-                        "mcp__memory__knowledge_list", "mcp__memory__knowledge_read")
-SUGGEST_GITHUB_READ = ("github_get_file",)   # reading one file or listing one folder of a chosen repository
+                        "mcp__memory__knowledge_list", "mcp__memory__knowledge_read",
+                        "mcp__memory__support_reference_search", "mcp__memory__support_reference_read")
+SUGGEST_GITHUB_READ = ("github_get_file", "github_search_code")   # read, list or search inside one chosen repository
 SUGGEST_SCOPE = ("This run only prepares a suggested reply: it may read the thread, the saved answers and files of the owner's chosen reference "
                  "repositories, and store the suggestion. The call was not made; do not retry it, and do not ask the owner anything.")
 SUGGEST_NO_SOURCE = ("The owner has not chosen a reference source, so GitHub is not read in this run. Do not retry; add the gap 'no reference source chosen' "
@@ -53,7 +54,7 @@ SUGGEST_NO_SOURCE = ("The owner has not chosen a reference source, so GitHub is 
 
 def suggest_refusal(tool: str, arguments: object, agent_id: int | None) -> str | None:
     """The suggested-reply run (support_suggestions.py): None when the call may go on, else why not. The ticket and knowledge tools are fine; GitHub only
-    through a plain file read of a repository in the owner's list (none listed: no GitHub at all, not even the repository list); nothing else."""
+    through a file read or a code search of a repository in the owner's list (none listed: no GitHub at all, not even the repository list); nothing else."""
     if tool in SUGGEST_MEMORY_TOOLS:
         return None
     if not tool.startswith(PREFIX) or agent_id is None:

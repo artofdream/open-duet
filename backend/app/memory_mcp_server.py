@@ -114,6 +114,17 @@ TOOLS = [
     },
 ]
 
+TOOLS.append({
+    "name": "request_sign_in",
+    "description": ("Ask the person, with a card in this chat, to sign in to a site themselves when your browser shows a login page. "
+                    "Call this, then end your turn; you are continued when they say it is done, and open the page again then. It only works "
+                    "in a chat a person started. Never ask for a password or a code."),
+    "inputSchema": _schema({"site": {"type": "string", "maxLength": 500, "description": "The login page's address."},
+                            "reason": {"type": "string", "maxLength": 200},
+                            "browser": {"type": "string", "enum": ["agent", "chrome"],
+                                        "description": "agent (default) for your own browser; chrome for the person's shared Chrome."}},
+                           ["site"]),
+})
 TOOLS += [_support_tool("support_ticket_classify"), _support_tool("support_ticket_close")]
 
 
@@ -123,7 +134,8 @@ def _ticket_tools():
 
     props = {t.LIST: t.LIST_PROPERTIES, t.UPDATE: t.UPDATE_PROPERTIES, t.UNDO: t.UNDO_PROPERTIES, t.READ_THREAD: t.READ_THREAD_PROPERTIES,
              t.SYNC: t.SYNC_PROPERTIES, t.SETTINGS: t.SETTINGS_PROPERTIES, t.DRAFT: t.DRAFT_PROPERTIES,
-             t.REQUEST_SETTING: t.REQUEST_SETTING_PROPERTIES, t.KNOWLEDGE_SAVE: t.KNOWLEDGE_SAVE_PROPERTIES, t.SUGGEST: t.SUGGEST_PROPERTIES}
+             t.REQUEST_SETTING: t.REQUEST_SETTING_PROPERTIES, t.KNOWLEDGE_SAVE: t.KNOWLEDGE_SAVE_PROPERTIES, t.SUGGEST: t.SUGGEST_PROPERTIES,
+             t.REF_SEARCH: t.REF_SEARCH_PROPERTIES, t.REF_READ: t.REF_READ_PROPERTIES}
     return [{"name": name, "description": t.DESCRIPTIONS[name], "inputSchema": _schema(props[name], t.REQUIRED[name])} for name in t.NAMES]
 
 

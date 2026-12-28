@@ -265,6 +265,7 @@ function NewAutomationForm({
   const [runLimit, setRunLimit] = useState(String(editing?.run_limit_minutes ?? 30));
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>(editing?.approval_mode ?? "ask");
   const [approvalWait, setApprovalWait] = useState(String(editing?.approval_timeout_minutes ?? 30));
+  const [neverWait, setNeverWait] = useState(editing ? Boolean(editing.never_wait) : true);
   const [catchUp, setCatchUp] = useState(String(editing?.catch_up_minutes ?? 60));
   const [retryLimit, setRetryLimit] = useState(String(editing?.retry_limit ?? 0));
   const [retryDelay, setRetryDelay] = useState(String(editing?.retry_delay_minutes ?? 5));
@@ -442,6 +443,7 @@ function NewAutomationForm({
         ? approvalMode
         : "ask",
       approval_timeout_minutes: Math.max(1, Number(approvalWait) || 30),
+      never_wait: neverWait,
       catch_up_minutes: Math.max(0, Number(catchUp) || 0),
       quiet_reporting: quietReporting,
       retry_limit: clampedRetry,
@@ -1120,6 +1122,17 @@ function NewAutomationForm({
                   </Select>
                 </label>
               </div>
+
+              <label className="flex cursor-pointer items-start gap-2 text-ink">
+                <input type="checkbox" className="mt-0.5" checked={neverWait} onChange={(e) => setNeverWait(e.target.checked)} />
+                <span>
+                  Never wait for me
+                  <span className="block text-muted">
+                    Runs finish without you. Anything that needs approval is skipped and reported, not run. Codex can run commands
+                    inside its sandbox; other engines hold them.
+                  </span>
+                </span>
+              </label>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <label className="block space-y-1">

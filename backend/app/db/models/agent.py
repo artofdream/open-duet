@@ -92,6 +92,11 @@ class Agent(Base):
     use_helper: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=expression.true()
     )
+    # On: its engine also gets the tools a coding agent expects (web search and fetch, subagents, a to-do
+    # list, skills; network in Codex's sandbox). The owner's choice; off by default.
+    coding_tools: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=expression.false()
+    )
     # Connected apps (Composio) this agent may read: {app: "read"}. Null or empty
     # means none. Checked again on every call (services/composio_bridge.py).
     connector_scopes: Mapped[dict | None] = mapped_column(JSONValue, nullable=True)

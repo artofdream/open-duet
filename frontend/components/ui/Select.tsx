@@ -357,12 +357,16 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
               align={menuAlign}
               sideOffset={4}
               collisionPadding={8}
+              onPointerDown={(event) => event.stopPropagation()}
+              onPointerUp={(event) => event.stopPropagation()}
+              onClick={(event) => event.stopPropagation()}
+              onWheelCapture={(event) => event.stopPropagation()}
               style={{
                 minWidth: "max(var(--radix-dropdown-menu-trigger-width), 160px)",
                 maxWidth: "max(var(--radix-dropdown-menu-trigger-width), 480px)",
               }}
               className={cn(
-                "z-50 max-h-72 overflow-y-auto rounded-card border border-line bg-raised p-1 text-sm text-ink shadow-2xl animate-pop-in focus:outline-none",
+                "workflow-select-menu z-50 max-h-72 overflow-y-auto rounded-card border border-line bg-raised p-1 text-sm text-ink shadow-2xl animate-pop-in focus:outline-none",
                 menuClassName
               )}
             >

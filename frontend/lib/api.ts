@@ -607,6 +607,7 @@ export type Agent = {
   memory_upkeep?: boolean;
   compaction_summary?: boolean;
   use_helper?: boolean;
+  coding_tools?: boolean;
   // Another engine (and model) a turn moves to when this agent's engine
   // refuses it for a limit before starting on it (docs/ENGINES.md).
   fallback_provider?: string | null;
@@ -684,6 +685,7 @@ export type AgentInput = {
   memory_upkeep?: boolean;
   compaction_summary?: boolean;
   use_helper?: boolean;
+  coding_tools?: boolean;
   fallback_provider?: string | null;
   fallback_model?: string | null;
   // A named Claude account id; null or missing is the default account.
@@ -1212,6 +1214,7 @@ export type Routine = {
   latest_run: RoutineRun | null;
   connected_app_grants: ConnectedAppGrant[];
   uninterrupted_access: boolean;
+  never_wait?: boolean;
   // Optional app-event trigger and live health metrics.
   app_event?: AppEventConfig | GenericAppEventConfig | null;
   app_event_status?: AppEventStatus | null;
@@ -1246,6 +1249,7 @@ export type RoutineInput = {
   retry_delay_minutes: number;
   connected_app_grants: ConnectedAppGrant[];
   uninterrupted_access: boolean;
+  never_wait?: boolean;
   webhook_event_types?: string[];
   webhook_payload_filter?: Record<string, string> | null;
   webhook_max_pending?: number;
@@ -1372,6 +1376,7 @@ export type WorkflowStep = {
   schedule_time?: string;
   schedule_hours?: number;
   schedule_cron?: string;
+  schedule_timezone?: string | null;
   webhook_url?: string;
   webhook_secret?: string;
   message_keyword?: string;
@@ -1440,6 +1445,7 @@ export type WorkflowRun = {
     type: string;
     status: string;
     output?: string;
+    error?: string;
     result?: boolean;
     branch_taken?: string;
     decision?: string;
@@ -1608,7 +1614,7 @@ export const api = {
     request<TicketSettings>(`/agents/${agentId}/tickets/auto-draft`, { method: "PUT", body: JSON.stringify(dailyCap === undefined ? { enabled } : { enabled, daily_cap: dailyCap }) }),
   setTicketSuggestReplies: (agentId: number, mode: "on_open" | "on_sort" | "off", dailyCap?: number) =>
     request<TicketSettings>(`/agents/${agentId}/tickets/suggest-replies`, { method: "PUT", body: JSON.stringify(dailyCap === undefined ? { mode } : { mode, daily_cap: dailyCap }) }),
-  // The suggested reply of a ticket (the agent writes it; nothing is sent). POST starts it when there is none (idempotent; `force` is "Try again"), GET reads it.
+  // The suggested reply of a ticket (the agent writes it; nothing is sent). POST starts it when there is none (idempotent; `force` is "Try again" and "Suggest again"), GET reads it.
   startTicketSuggestion: (agentId: number, ticketId: number, force = false) =>
     request<unknown>(`/agents/${agentId}/tickets/${ticketId}/suggestion${force ? "?force=true" : ""}`, { method: "POST" }),
   getTicketSuggestion: (agentId: number, ticketId: number) => request<unknown>(`/agents/${agentId}/tickets/${ticketId}/suggestion`),
@@ -1618,6 +1624,10 @@ export const api = {
   setTicketAutoSync: (agentId: number, minutes: number) =>
     request<TicketSettings>(`/agents/${agentId}/tickets/auto-sync`, { method: "PUT", body: JSON.stringify({ minutes }) }),
   allowTicketSender: (agentId: number, sender: string) => request<TicketSettings>(`/agents/${agentId}/tickets/ignored-senders?sender=${encodeURIComponent(sender)}`, { method: "DELETE" }),
+  addTicketReferenceSource: (agentId: number, repo: string, path?: string | null) =>
+    request<TicketSettings>(`/agents/${agentId}/tickets/reference-sources`, { method: "POST", body: JSON.stringify({ repo, path: path ?? null }) }),
+  getTicketReferenceRepositories: (agentId: number) => request<{ repositories: unknown; error: string | null }>(`/agents/${agentId}/tickets/reference-repositories`),
+  getTicketSavedAnswers: (agentId: number) => request<{ saved_answers: unknown }>(`/agents/${agentId}/tickets/saved-answers`),
   removeTicketReferenceSource: (agentId: number, repo: string, path?: string | null) =>
     request<TicketSettings>(`/agents/${agentId}/tickets/reference-sources?repo=${encodeURIComponent(repo)}${path ? `&path=${encodeURIComponent(path)}` : ""}`, { method: "DELETE" }),
   // The chat box of the Tickets tab: one message to the queue conversation, or (with a ticket id) to that ticket's own one.
@@ -2183,6 +2193,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ ...(profileMode ? { profile_mode: profileMode } : {}) }),
     }),
+  openSignInBrowser: (agentId: number, url: string) =>
+    request<{ status: string }>(`/agents/${agentId}/browser/sign-in`, { method: "POST", body: JSON.stringify({ url }) }),
   getBrowserProfile: (agentId: number) =>
     request<BrowserProfileInfo>(`/agents/${agentId}/browser/profile`),
   updateBrowserProfile: (agentId: number, payload: { action: "switch" | "reset" | "share" | "unshare"; mode?: BrowserProfileMode }) =>
@@ -2582,6 +2594,10 @@ export const api = {
   updateWorkflow: (id: number, data: Partial<Workflow>) =>
     request<Workflow>(`/workflows/${id}`, { method: "PUT", body: JSON.stringify(data) }),
   deleteWorkflow: (id: number) => request<void>(`/workflows/${id}`, { method: "DELETE" }),
+  rotateWorkflowWebhookSecret: (workflowId: number, stepId: string) =>
+    request<{ url: string; secret: string }>(`/workflows/${workflowId}/triggers/${encodeURIComponent(stepId)}/webhook-secret`, {
+      method: "POST",
+    }),
   startWorkflowRun: (id: number, input: Record<string, unknown> = {}, background = false) =>
     request<WorkflowRun>(`/workflows/${id}/runs`, {
       method: "POST",
@@ -2604,12 +2620,6 @@ export const api = {
       `/workflows/${workflowId}/steps/${stepId}/run`,
       { method: "POST", body: JSON.stringify({ input }) }
     ),
-  triggerWorkflowWebhook: (id: number, payload: Record<string, unknown> = {}) =>
-    request<WorkflowRun>(`/workflows/${id}/trigger`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-
   // --- Workspace Data Surface ---
   getAgentData: (agentId: number) =>
     request<import("./data-types").DataSheetResponse>(`/agents/${agentId}/data`),

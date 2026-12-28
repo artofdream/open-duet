@@ -221,3 +221,76 @@ async def test_failed_action_marks_run_failed_and_skips_later_steps(db_session, 
     assert run.step_states["first"]["status"] == "failed"
     assert run.context["steps"]["first"]["status"] == "failed"
     assert "second" not in run.step_states
+
+
+@pytest.mark.asyncio
+async def test_manual_run_starts_after_trigger_and_uses_supplied_input(db_session, user_id):
+    workflow = await WorkflowService.create_workflow(db_session, user_id, {
+        "name": "Triggered workflow",
+        "steps": [
+            {
+                "id": "trigger",
+                "type": "trigger",
+                "name": "Manual start",
+                "trigger_type": "manual",
+                "next_step_id": "analyze",
+            },
+            {
+                "id": "analyze",
+                "type": "llm",
+                "name": "Analyze input",
+                "prompt": "Summarize {{input.message}}",
+            },
+        ],
+    })
+
+    run = await WorkflowService.start_run(
+        db_session,
+        user_id,
+        workflow.id,
+        input_data={"message": "the issue reported by the customer"},
+    )
+
+    assert run.status == "completed"
+    assert run.step_states["trigger"]["status"] == "completed"
+    assert run.step_states["trigger"]["output"] == "Workflow started (manual)"
+    assert "Trigger fired" not in run.step_states["trigger"]["output"]
+    assert "the issue reported by the customer" in run.step_states["analyze"]["output"]
+
+
+@pytest.mark.asyncio
+async def test_run_fails_with_actionable_error_when_template_input_is_missing(db_session, user_id):
+    workflow = await WorkflowService.create_workflow(db_session, user_id, {
+        "name": "Requires an input",
+        "steps": [
+            {"id": "answer", "type": "llm", "name": "Answer", "prompt": "Summarize {{input.message}}"},
+        ],
+    })
+
+    run = await WorkflowService.start_run(db_session, user_id, workflow.id, input_data={})
+
+    assert run.status == "failed"
+    assert "input.message" in run.error
+    assert run.step_states["answer"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_single_step_test_resolves_prior_step_outputs(db_session, user_id):
+    workflow = await WorkflowService.create_workflow(db_session, user_id, {
+        "name": "Step test inputs",
+        "steps": [
+            {"id": "source", "type": "llm", "name": "Source", "prompt": "Generate a summary"},
+            {"id": "next", "type": "llm", "name": "Next", "prompt": "Review {{steps.source.output}}"},
+        ],
+    })
+
+    result = await WorkflowService.run_single_step(
+        db_session,
+        user_id,
+        workflow.id,
+        "next",
+        input_data={"message": "ignored", "_workflow_steps": {"source": {"output": "prior result"}}},
+    )
+
+    assert result["status"] == "completed"
+    assert "prior result" in result["output"]

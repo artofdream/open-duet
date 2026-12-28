@@ -104,6 +104,20 @@ class TicketReferenceSource(BaseModel):
     label: str | None = None
 
 
+class TicketReferenceSourceRequest(BaseModel):
+    repo: str = Field(max_length=200)
+    path: str | None = Field(default=None, max_length=200)
+
+
+class TicketReferenceRepositories(BaseModel):
+    repositories: list[str]
+    error: str | None = None
+
+
+class TicketSavedAnswers(BaseModel):
+    saved_answers: list[str]
+
+
 class TicketConversation(BaseModel):
     ticket_id: int
     thread_id: int

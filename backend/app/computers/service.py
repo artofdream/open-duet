@@ -37,6 +37,7 @@ from pathlib import Path
 
 from sqlalchemy import delete, select
 
+from app.computers.local_browser import close_sign_in_browser
 from app.computers import docker_cli, grants, screen
 from app.computers.boat_provider import BoatProvider, BOAT_IMAGE
 from app.computers.boxd_provider import BoxdProvider, BOXD_IMAGE
@@ -405,8 +406,6 @@ class ComputerService:
         kind = config.pop("kind", "shell")
         if kind not in docker_cli.COMPUTER_KINDS:
             raise ValueError("kind must be shell or desktop")
-        if provider_key == "muapi" and kind != "shell":
-            raise ValueError("Muapi computers are shell-only for now")
         if provider_key in CLOUD_PROVIDERS:
             if provider_key == "muapi":
                 # Muapi sizes: memory_mb selects small/default/large (4/8/16 GB); cpus follow it.
@@ -808,6 +807,7 @@ class ComputerService:
         host tools as one more MCP server; the turn's other tools are not replaced."""
         if not local_browser_enabled() or getattr(sys, "frozen", False):
             return None  # the packaged desktop app does not carry the browser broker
+        await self._call(close_sign_in_browser, self.state_dir(), agent_id)
         state = grants.private_dir(self.state_dir() / f"browser-{agent_id}")
         grants_dir = grants.private_dir(self.state_dir() / "grants" / f"turn-{turn_id}-{secrets.token_hex(6)}")
         tail = ["--grants", str(grants_dir), "--state", str(state), "--profiles", str(grants.private_dir(self.state_dir() / "browser-profiles")), "--agent", f"agent-{agent_id}"]

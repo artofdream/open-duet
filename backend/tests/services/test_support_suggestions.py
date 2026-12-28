@@ -204,7 +204,7 @@ async def test_the_run_is_headless_bounded_and_marks_the_ticket_working_then_fai
     (_, prompt, kw), = sent.calls
     assert kw["suggest_run"] == {"tickets": [tid]} and kw["no_approval_cards"] and kw["tickets_only"] and kw["builtin_apps_off"] and not kw["setup_allowed"]
     assert "UNATTENDED" in prompt and "knowledge_list FIRST" in prompt and "gaps" in prompt and "NEVER invent" in prompt and f"ticket id {tid}" in prompt
-    assert "cannot send" in prompt and "must not change a ticket's status" in prompt and "at most about 8 files" in prompt
+    assert "cannot send" in prompt and "must not change a ticket's status" in prompt and "at most about 15 searches and 25 files" in prompt and "github_search_code" in prompt and "never internal" in prompt
     assert "NO reference source" in prompt and "do not read GitHub at all" in prompt and "'no reference source chosen'" in prompt   # none chosen
     assert sg.get(agent.id, tid)["state"] == "working" and ss.load(agent.id)["suggest_used"] == 1 and sg.busy(runtime, agent.id) is False or True
     gate.set()
@@ -219,7 +219,7 @@ async def test_the_prompt_lists_the_chosen_reference_sources(world, mail, sessio
     sent = Sent()
     await sg.start(runtime, agent.id, [tid], sent)
     prompt = sent.calls[0][1]
-    assert "acme/docs (folder help/)" in prompt and "read only these" in prompt and "NO reference source" not in prompt
+    assert "acme/docs (start in folder help/)" in prompt and "read only these" in prompt and "NO reference source" not in prompt
     gate.set()
     await sg.finished(agent.id)
 

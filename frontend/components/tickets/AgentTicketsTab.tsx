@@ -6,12 +6,13 @@ import { api, ApiError, type Agent } from "@/lib/api";
 import { accountName, type ComposioAccount } from "@/lib/connected-apps";
 import {
   accountChoices, accountLabel, CUT_MARK, CUT_NOTE, draftSavedLine, messageShown, parseReceipts, type TicketReceipt, AUTO_DRAFT_LABEL, autoDraftText, AUTO_SORT_COST_NOTE, AUTO_SYNC_HELP, AUTO_SYNC_OPTIONS, autoSortText, chipStatuses, countsFor, errorText, gmailLevel, lastSyncedAt, parseTicketList,
-  parseTicketSettings, parseTicketSort, REFERENCE_HELP, referenceSourcesText, referenceSourceText, parseTicketSync, parseTicketThread, plural, PRIORITY_LABEL, relativeAge, sortResultText, SORT_LABEL, STATUS_HINT, STATUS_LABEL,
-  STATUS_LINE_MS, parseSuggestion, suggestionEligible, suggestionPollAction, suggestionView, SUGGEST_HELP, SUGGEST_MODES, SUGGEST_POLL_MS, suggestSettingText, draftsAllowed, type Suggestion, type SuggestMode, syncedShort, syncScheduleText, syncText, titleOf, visibleTickets, type Ticket, type TicketList, type TicketPriority, type TicketSettings, type TicketSortMode,
+  parseTicketSettings, parseTicketSort, connectedLine, parseNames, suggestAgainProblem, SUGGEST_QUEUED, SUGGEST_STILL_BUSY, parseTicketSync, parseTicketThread, plural, PRIORITY_LABEL, relativeAge, sortResultText, SORT_LABEL, STATUS_HINT, STATUS_LABEL,
+  STATUS_LINE_MS, parseSuggestion, suggestionEligible, suggestionPollAction, suggestionView, SUGGEST_HELP, SUGGEST_MODES, SUGGEST_POLL_MAX_MS, SUGGEST_POLL_MS, suggestSettingText, draftsAllowed, type Suggestion, type SuggestMode, syncedShort, syncScheduleText, syncText, titleOf, visibleTickets, type Ticket, type TicketList, type TicketPriority, type TicketSettings, type TicketSortMode,
   type TicketStatus, type TicketThread,
   boxThreadFor, withConversation, openConversationsText, type TicketConversation,
 } from "@/lib/support-tickets";
 import { copyToClipboard } from "@/lib/clipboard";
+import { KnowledgeSources } from "./KnowledgeSources";
 import { SuggestedReplyCard } from "./SuggestedReplyCard";
 import { TicketsChatBox, type BoxCommand } from "./TicketsChatBox";
 
@@ -56,6 +57,8 @@ function PriorityBadge({ ticket, long }: { ticket: Ticket; long?: boolean }) {
 export function AgentTicketsTab({ agent }: { agent: Agent }) {
   const agentId = agent.id;
   const [data, setData] = useState<TicketList | null>(null);
+  const [savedAnswers, setSavedAnswers] = useState<string[] | null>(null);
+  const [againProblem, setAgainProblem] = useState<{ id: number; text: string } | null>(null);
   const [settings, setSettings] = useState<TicketSettings | null>(null);
   const [filterDraft, setFilterDraft] = useState("");
   const [capDraft, setCapDraft] = useState<string | null>(null);
@@ -106,6 +109,7 @@ export function AgentTicketsTab({ agent }: { agent: Agent }) {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void reload();
     api.getTicketSettings(agentId).then((raw) => { const s = parseTicketSettings(raw); if (live.current && s) { setSettings(s); setFilterDraft(s.filter); setChatThread(s.chat_thread_id); setConversations(s.ticket_conversations); } }, () => {});
+    api.getTicketSavedAnswers(agentId).then((raw) => { if (live.current) setSavedAnswers(parseNames(raw.saved_answers)); }, () => {});
     api.listComposioAccounts().then((list) => { if (live.current) setAccounts(list.filter((a) => a.toolkit === "gmail")); }, () => {});
   }, [agentId, reload]);
 
@@ -116,7 +120,7 @@ export function AgentTicketsTab({ agent }: { agent: Agent }) {
   const rows = useMemo(() => visibleTickets(tickets, filter, query, activeAccount, order), [tickets, filter, query, activeAccount, order]);
   const selected = tickets.find((t) => t.id === selectedId) ?? null;
   const detailTop = useRef<HTMLDivElement>(null);
-  // The suggested reply of the open ticket: asked for once when the ticket opens, read every 2 s while it is prepared (at most 90 s).
+  // The suggested reply of the open ticket: asked for once when the ticket opens, read every 2 s while it is prepared (at most 10 minutes).
   const [suggestion, setSuggestion] = useState<{ id: number; value: Suggestion | null } | null>(null);
   const [command, setCommand] = useState<BoxCommand>(null);
   const [chatBusy, setChatBusy] = useState(false);
@@ -130,21 +134,37 @@ export function AgentTicketsTab({ agent }: { agent: Agent }) {
     const started = Date.now();
     let value: Suggestion | null = null;
     let call: "post" | "get" = "post";
-    let first = true;
+    if (force) setAgainProblem(null);
+    let queued = force;   // the owner's click, until the server takes it: it is asked again while another ticket's run goes on
     while (live.current && mine === suggestRun.current) {
+      let answered = false;
       try {
-        const raw = call === "post" ? await api.startTicketSuggestion(agentId, id, first && force) : await api.getTicketSuggestion(agentId, id);
-        value = parseSuggestion(raw) ?? value;
+        const raw = call === "post" ? await api.startTicketSuggestion(agentId, id, queued) : await api.getTicketSuggestion(agentId, id);
+        const parsed = parseSuggestion(raw);
+        if (parsed) { value = parsed; answered = true; }
       } catch { /* the card keeps what it had; the next tick tries again */ }
-      first = false;
       if (!live.current || mine !== suggestRun.current) return;
+      if (queued) {
+        const problem = suggestAgainProblem(answered ? value : null);
+        if (problem !== null) { setAgainProblem({ id, text: problem }); if (answered) setSuggestion({ id, value }); return; }
+        if (value?.busy) {
+          const late = Date.now() - started >= SUGGEST_POLL_MAX_MS;
+          setAgainProblem({ id, text: late ? SUGGEST_STILL_BUSY : SUGGEST_QUEUED });
+          setSuggestion({ id, value });
+          if (late) return;
+          await new Promise((r) => window.setTimeout(r, SUGGEST_POLL_MS));
+          continue;
+        }
+        queued = false;
+        setAgainProblem(null);
+      }
       setSuggestion({ id, value });
       const next = suggestionPollAction(value, Date.now() - started);
       if (next === "stop") return;
       call = next;
       await new Promise((r) => window.setTimeout(r, SUGGEST_POLL_MS));
     }
-  }, [agentId]);
+  }, [agentId, setSuggestion, setAgainProblem]);
   useEffect(() => {
     if (selectedId === null || !eligible) { suggestRun.current++; return; }
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -246,10 +266,6 @@ export function AgentTicketsTab({ agent }: { agent: Agent }) {
     const s = parseTicketSettings(await api.allowTicketSender(agentId, sender));
     if (live.current && s) setSettings(s);
   });
-  const removeSource = (repo: string, path: string | null) => act(`r${repo}|${path ?? ""}`, async () => {
-    const s = parseTicketSettings(await api.removeTicketReferenceSource(agentId, repo, path));
-    if (live.current && s) setSettings(s);
-  });
   const saveFilter = () => {
     if (filterDraft === (settings?.filter ?? "")) return;
     void act("filter", async () => {
@@ -347,7 +363,8 @@ export function AgentTicketsTab({ agent }: { agent: Agent }) {
             const kind = suggestionView(mine, selected.status, suggestion === null || suggestion.id !== selected.id);
             if (kind === "hidden") return null;
             return (
-              <SuggestedReplyCard view={kind} suggestion={mine} mayDraft={draftsOn || draftsAllowed(gmailLevel(agent.connector_scopes))} busy={chatBusy}
+              <SuggestedReplyCard view={kind} suggestion={mine} mayDraft={draftsOn || draftsAllowed(gmailLevel(agent.connector_scopes))} busy={chatBusy} queued={againProblem?.id === selected.id && againProblem.text === SUGGEST_QUEUED}
+                connected={connectedLine(savedAnswers?.length ?? null, settings?.reference_sources ?? null)} problem={againProblem?.id === selected.id ? againProblem.text : null}
                 onSaveDraft={(message) => send("send", message)} onAllowDrafts={() => send("allow-drafts")} onCopy={copyToClipboard}
                 onRetry={() => void followSuggestion(selected.id, true)}
                 onDismiss={() => { api.dismissTicketSuggestion(agentId, selected.id).then((raw) => { const v = parseSuggestion(raw); if (live.current && v) setSuggestion({ id: selected.id, value: v }); }, () => {}); }} />
@@ -484,7 +501,7 @@ export function AgentTicketsTab({ agent }: { agent: Agent }) {
             </div>
           )}
           <p className="text-muted" aria-live="polite">Each ticket you ask about has its own conversation. {openConversationsText(conversations.filter((c) => !c.closed).length)}</p>
-          <p className="text-muted">Syncing and sorting automatically happen only while Open Dots is open. Closed, nothing runs and the next sync catches up once.</p>
+          <p className="text-muted">Syncing and sorting automatically happen only while Suparagent is open. Closed, nothing runs and the next sync catches up once.</p>
           <div className="space-y-1">
             <label className="block text-muted" htmlFor="support-filter">Support mail filter: a Gmail search, for example label:support or to:support@example.com. It is added to every refresh; the worker&apos;s share still applies.</label>
             <input id="support-filter" className={`${FIELD} w-full`} maxLength={200} value={filterDraft} onChange={(e) => setFilterDraft(e.target.value)}
@@ -499,20 +516,7 @@ export function AgentTicketsTab({ agent }: { agent: Agent }) {
               ))}
             </ul>
           )}
-          {settings && (
-            <div className="space-y-1">
-              <p className="text-muted">{REFERENCE_HELP}</p>
-              <p className="text-muted" aria-live="polite">{referenceSourcesText(settings.reference_sources)}</p>
-              {settings.reference_sources.length > 0 && (
-                <ul className="space-y-1" aria-label="Reference sources">
-                  {settings.reference_sources.map((s) => (
-                    <li key={`${s.repo}|${s.path ?? ""}`} className="flex items-center justify-between gap-2"><span className="truncate">{referenceSourceText(s)}</span>
-                      <button type="button" className={BUTTON} disabled={busy !== null} onClick={() => void removeSource(s.repo, s.path)}>Remove</button></li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
+          {settings && <KnowledgeSources agentId={agentId} settings={settings} savedAnswers={savedAnswers} onSettings={setSettings} />}
         </div>
       </details>
       {chat}

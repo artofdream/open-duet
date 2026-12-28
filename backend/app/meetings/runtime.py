@@ -49,7 +49,7 @@ def replies_supported(rt: ThreadRuntime, engine: str) -> bool:
     """Chat replies go back to everyone in the call, so only an engine that can run with no tools
     at all may write them. Codex keeps a read-only shell even then."""
     adapter = rt.adapters.get(engine)
-    return adapter is not None and (engine == "claude" or not capabilities_of(adapter).tools)
+    return adapter is not None and (engine == "claude" or not capabilities_of(adapter).tools or getattr(adapter, "honors_no_tools", False))
 
 
 def _spawn(tasks: dict, meeting_id: str, operation, *args) -> None:

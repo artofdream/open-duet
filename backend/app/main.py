@@ -195,6 +195,9 @@ async def _serving(app: FastAPI):
     # share their process group) and interrupt its own turns now, rather than
     # leaving them for the lease to expire.
     await thread_runtime.shutdown()
+    if guard.held:
+        from app.services import workflow_scheduler
+        await for_each(workflow_scheduler.scheduler.shutdown)
     try:
         from app.services.data_engine import data_engine
         await data_engine.close_all()
@@ -251,28 +254,36 @@ class _GuardedRoutines:
     async def ensure(self) -> bool:
         if not await desktop_signed_in():
             routine_service.scheduler.enabled = False
+            from app.services import workflow_scheduler
+            workflow_scheduler.scheduler.enabled = False
             self.app.state.routines_run_here = False
             return False
         held = await self.guard.ensure()
         here = tenant_schema.current_schema()
         if held and here not in self.recovered:
-            self.recovered.add(here)
             try:
                 await routine_service.scheduler.recover()
                 await routine_service.scheduler.trigger_startup_runs()
+                from app.services import workflow_scheduler
+                await workflow_scheduler.scheduler.recover()
+                self.recovered.add(here)
             except Exception:  # noqa: BLE001
-                logger.exception("could not settle routine runs left by the previous process")
+                logger.exception("could not settle automation runs left by the previous process")
         elif not held:
             # Recover again when the lock comes back: runs may have been left
             # by the backend that held it meanwhile.
             self.recovered.clear()
         routine_service.scheduler.enabled = held
+        from app.services import workflow_scheduler
+        workflow_scheduler.scheduler.enabled = held
         self.app.state.routines_run_here = held
         return held
 
     async def tick(self) -> None:
         if await self.ensure():
             await routine_service.scheduler.tick()
+            from app.services import workflow_scheduler
+            await workflow_scheduler.scheduler.tick()
             from app.services.thread_runtime import runtime
             await runtime.rooms.tick()
             await runtime.team_jobs.tick()

@@ -64,9 +64,9 @@ def test_every_category_has_a_template_and_most_roles_need_no_connection():
 
 
 def test_a_missing_connection_makes_a_template_unavailable():
-    needs_email = dataclasses.replace(catalog.get("web-web-developer"), requires=("email",))
+    needs_email = dataclasses.replace(catalog.get("marketing-seo"), requires=("email",))
     assert not needs_email.available
-    assert catalog.get("web-web-developer").available
+    assert catalog.get("marketing-seo").available
 
 
 
@@ -90,6 +90,8 @@ def words(text: str) -> int:
 
 
 MOTION = "marketing-motion-graphics"
+WEB = "assistant-web"
+CODING = "engineering-coding"
 
 
 def workers():
@@ -98,8 +100,8 @@ def workers():
 
 def paid_workers():
     """The eight MuAPI workers: scheduled routines, paid data lookups, five to thirteen skills.
-    The motion-graphics worker is the one exception and has its own tests below."""
-    return [t for t in workers() if t.id != MOTION]
+    The motion-graphics, web and coding workers are the exceptions and have their own tests (coding: tests/services/test_coding_tools.py)."""
+    return [t for t in workers() if t.id not in (MOTION, WEB, CODING)]
 
 
 def all_text(t):
@@ -108,18 +110,18 @@ def all_text(t):
     ] + [r.note for r in t.routines]
 
 
-def test_there_are_nine_worker_templates_with_plain_names():
+def test_the_worker_templates_and_their_plain_names():
     assert [t.id for t in workers()] == [
-        "operations-analyst", "growth-gtm-engineer", "sales-sales", "marketing-seo",
-        "marketing-social-media", "marketing-ad-manager", "support-customer-satisfaction", "web-web-developer",
-        MOTION,
+        "growth-gtm-engineer", "sales-sales", "marketing-seo",
+        "marketing-social-media", "marketing-ad-manager", "support-customer-satisfaction",
+        MOTION, WEB, CODING,
     ]
     assert [t.name for t in workers()] == [
-        "Operations analyst", "GTM engineer", "Sales", "SEO",
-        "Social media", "Ad manager", "Customer support", "Web developer", "Motion graphics",
+        "GTM engineer", "Sales", "SEO",
+        "Social media", "Ad manager", "Customer support", "Motion graphics", "Web assistant", "Coding",
     ]
-    assert [t.category for t in workers()] == ["operations", "growth", "sales", "marketing", "marketing", "marketing", "support", "web", "marketing"]
-    assert catalog.CATALOG_VERSION == 27
+    assert [t.category for t in workers()] == ["growth", "sales", "marketing", "marketing", "marketing", "support", "marketing", "assistant", "engineering"]
+    assert catalog.CATALOG_VERSION == 36
     assert "marketing" in catalog.CATEGORIES
 
 
@@ -127,12 +129,15 @@ def test_every_worker_needs_muapi_and_only_suggests_its_tools():
     for t in paid_workers():
         assert t.requires == ("muapi",), t.id
         media = t.id in {"marketing-social-media", "marketing-ad-manager"}
-        assert t.suggested_tools == (catalog.MUAPI_TOOLS + catalog.MUAPI_MEDIA_TOOLS if media else catalog.MUAPI_TOOLS), t.id
+        expected = catalog.MUAPI_TOOLS + catalog.MUAPI_MEDIA_TOOLS if media else catalog.MUAPI_TOOLS
+        if t.id == "marketing-social-media":
+            expected += catalog.MUAPI_SOCIAL_TOOLS
+        assert t.suggested_tools == expected, t.id
     assert set(catalog.MUAPI_TOOLS) == {"muapi_data_api_search", "muapi_data_api_inspect", "muapi_data_api_estimate", "muapi_data_api_call", "muapi_predict_result"}
 
 
 def test_paid_skills_name_real_tools_and_media_skills_are_capped():
-    known = set(catalog.MUAPI_TOOLS) | set(catalog.MUAPI_MEDIA_TOOLS)
+    known = set(catalog.MUAPI_TOOLS) | set(catalog.MUAPI_MEDIA_TOOLS) | set(catalog.MUAPI_SOCIAL_TOOLS)
     for t in paid_workers():
         for skill in t.skills:
             for name in re.findall(r"`(muapi_[a-z_]+)`", skill.body):
@@ -145,6 +150,11 @@ def test_paid_skills_name_real_tools_and_media_skills_are_capped():
     assert all(x in catalog.RUN_RULES for x in catalog.MUAPI_MEDIA_TOOLS)
     assert "muapi_image_generate" not in catalog.RUN_RULES
     assert set(catalog.MUAPI_MEDIA_TOOLS) <= set(muapi_data_api.TOOL_BY_NAME)
+    assert set(catalog.MUAPI_SOCIAL_TOOLS) <= set(muapi_data_api.TOOL_BY_NAME)
+    assert muapi_data_api.PUBLIC_POSTING_TOOLS <= set(catalog.MUAPI_SOCIAL_TOOLS)
+    # Only the scheduling skill may name the tool that queues a public post.
+    assert [(t.id, s.name) for t in workers() for s in t.skills if "muapi_social_schedule" in s.body] == [("marketing-social-media", "social-schedule-post")]
+    assert not any(r.skill in ("social-short-video", "social-schedule-post") for r in catalog.get("marketing-social-media").routines)
 
 
 # Endpoint names the skills may mention, checked against MuAPI's model list (domains seo, lead_enrichment,
@@ -225,12 +235,6 @@ def test_every_endpoint_a_skill_names_is_on_the_vetted_list_and_each_worker_has_
     assert not any(n.startswith(("social-publish", "sandbox")) for n in VETTED_ENDPOINTS)
 
 
-def test_the_operations_analyst_worker_is_not_a_team_lead_role():
-    t = catalog.get("operations-analyst")
-    assert t.name == "Operations analyst" and "lead" not in t.role.lower()
-    assert "manage other workers" in t.instructions
-
-
 def test_run_rules_are_written_once_and_composed_into_each_worker():
     for t in workers():
         assert t.uses_run_rules, t.id
@@ -242,12 +246,12 @@ def test_run_rules_are_written_once_and_composed_into_each_worker():
             assert "Profile first" not in skill.body and "[shared run rules]" not in skill.body, (t.id, skill.name)
     assert all(t.run_rules == catalog.RUN_RULES for t in paid_workers())
     assert catalog.get(MOTION).run_rules == catalog.RUN_RULES_LOCAL
-    ordinary = dataclasses.replace(catalog.get("web-web-developer"), uses_run_rules=False)
+    ordinary = dataclasses.replace(catalog.get("marketing-seo"), uses_run_rules=False)
     assert ordinary.full_instructions == ordinary.instructions
 
 
 def test_worker_text_stays_within_the_word_budgets():
-    assert words(catalog.RUN_RULES) <= RULES_WORDS and words(catalog.RUN_RULES_LOCAL) <= RULES_WORDS
+    assert words(catalog.RUN_RULES) <= RULES_WORDS and words(catalog.RUN_RULES_LOCAL) <= RULES_WORDS and words(catalog.RUN_RULES_WEB) <= RULES_WORDS and words(catalog.RUN_RULES_CODE) <= RULES_WORDS
     for t in workers():
         assert words(t.instructions) <= ROLE_WORDS, t.id
         assert len(re.findall(r"[.!?](?:\s|$)", t.description)) == 1, f"{t.id}: description must be one sentence"
@@ -282,11 +286,21 @@ def test_no_clock_times_in_routine_text():
 
 def test_outbound_actions_only_appear_inside_a_prohibition():
     for t in workers():
+        # Scheduling an approved post is the one outbound action a worker is built to do; its guards are checked below.
+        scheduling = {x for s in t.skills if s.name == "social-schedule-post" for x in (s.name, s.description, s.body)}
         for text in all_text(t):
+            if text in scheduling:
+                continue
             for sentence in re.split(r"(?<=[.!?])\s+|\n", text):
                 # A backticked name is a lookup or tool identifier (for example `company-buying-signals`), not an action.
                 if OUTBOUND.search(re.sub(r"`[^`]*`", "", sentence)):
                     assert NEGATION.search(sentence), (t.id, sentence)
+
+
+def test_scheduling_needs_a_chat_the_owners_yes_and_an_ai_mark():
+    skill = next(s for s in catalog.get("marketing-social-media").skills if s.name == "social-schedule-post")
+    for guard in ("Work only in a chat", "wait for the owner to say yes", "The owner approves the card", "set `ai_generated` to true"):
+        assert guard in skill.body, guard
 
 
 def test_workers_pass_validation_as_new_agents():
@@ -304,6 +318,7 @@ async def test_the_api_returns_the_composed_instructions_and_paused_routines():
     assert [r["id"] for r in body["routines"]] == [
         "seo-keyword-brief", "seo-draft-article", "seo-rank-check", "seo-ai-visibility",
         "seo-competitor-gap", "seo-backlink-opportunities", "seo-site-check", "seo-seasonal-calendar",
+        "backlink-health-check",
     ]
     assert all(r["enabled_after_install"] is False for r in body["routines"])
     assert listing["version"] == catalog.CATALOG_VERSION and "marketing" in listing["categories"]
@@ -459,7 +474,7 @@ def test_suggested_apps_are_known_connected_apps_and_only_where_a_skill_names_th
         assert len(set(t.suggested_apps)) == len(t.suggested_apps), t.id
         for key in t.suggested_apps:
             assert key in APPS, (t.id, key)
-    assert by_id["marketing-seo"].suggested_apps == ("google_search_console", "google_analytics")
+    assert by_id["marketing-seo"].suggested_apps == ("google_search_console", "google_analytics", "github")
     assert by_id["marketing-ad-manager"].suggested_apps == ("googleads", "metaads")
     assert by_id["support-customer-satisfaction"].suggested_apps == ("gmail", "github")
     assert by_id["marketing-social-media"].suggested_apps == ()
@@ -472,7 +487,7 @@ def test_the_template_response_carries_suggested_apps():
 
     seo = next(t for t in catalog.TEMPLATES if t.id == "marketing-seo")
     response = router._response(seo, frozenset({"muapi"}))
-    assert response.suggested_apps == ["google_search_console", "google_analytics"]
+    assert response.suggested_apps == ["google_search_console", "google_analytics", "github"]
     plain = next(t for t in catalog.TEMPLATES if t.id == "marketing-social-media")
     assert router._response(plain, frozenset({"muapi"})).suggested_apps == []
 
@@ -487,7 +502,7 @@ def test_primary_app_is_one_listed_app_and_never_a_blocked_one():
         "marketing-social-media": "twitter",
         "marketing-ad-manager": "googleads",
         "support-customer-satisfaction": "gmail",
-        "web-web-developer": "github",
+        CODING: "github",
     }
     for t in catalog.TEMPLATES:
         assert t.primary_app == expected.get(t.id), t.id
@@ -500,5 +515,15 @@ def test_the_template_response_carries_primary_app():
     from app.routers import templates as router
 
     by_id = {t.id: t for t in catalog.TEMPLATES}
-    assert router._response(by_id["web-web-developer"], frozenset({"muapi"})).primary_app == "github"
+    assert router._response(by_id["marketing-seo"], frozenset({"muapi"})).primary_app == "google_search_console"
     assert router._response(by_id["marketing-motion-graphics"], frozenset({"muapi"})).primary_app is None
+
+
+def test_the_web_assistant_never_acts_in_a_scheduled_run_or_presses_the_final_button():
+    t = catalog.get(WEB)
+    assert t.requires == () and t.suggested_tools == () and t.run_rules == catalog.RUN_RULES_WEB
+    assert "Scheduled runs only read" in t.full_instructions and "Never press the final button" in t.full_instructions
+    booking = next(s for s in t.skills if s.name == "book-or-order")
+    assert "only in a chat" in booking.body and "Stop before the final button" in booking.body
+    assert booking.name not in {r.skill for r in t.routines}
+    assert all(r.enabled_after_install is False and r.skill in {s.name for s in t.skills} for r in t.routines)
