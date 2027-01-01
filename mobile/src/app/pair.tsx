@@ -2,6 +2,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
+import { FindComputer } from '@/components/find-computer';
 import { KeyboardScreen } from '@/components/keyboard-screen';
 import { Text, TextInput } from '@/components/text';
 import { MONO } from '@/lib/fonts';
@@ -13,7 +14,7 @@ import { radius, touch, useStyles, useTheme, type Palette } from '@/lib/theme';
 import { useServerCheck } from '@/lib/use-server-check';
 
 const STEPS = [
-  'On your server, open Settings → Devices.',
+  'In the desktop app or on your server, open Settings → Account & privacy → Devices. In the desktop app, turn on phone access.',
   'Set Access to “Chat only” (or “Chat and files” to open the files agents make, or “Chat, files and agents” to also create and edit agents) and create a pairing code.',
   'Scan its QR code here, or type the address and code below.',
 ];
@@ -76,7 +77,7 @@ export default function Pair() {
             <Text style={styles.primaryText}>Connect to my hosted workspace</Text>
           </Pressable>
         </View>
-        <Text style={styles.or}>or connect to a server you run</Text>
+        <Text style={styles.or}>or connect to your computer or server</Text>
 
         <View style={styles.steps}>
           {STEPS.map((step, index) => (
@@ -94,6 +95,8 @@ export default function Pair() {
         </Pressable>
 
         <Text style={styles.or}>or type them in</Text>
+
+        <FindComputer onChoose={setServer} />
 
         <Text style={styles.label}>Server address</Text>
         <TextInput

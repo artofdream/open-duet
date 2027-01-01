@@ -169,15 +169,17 @@ html {
   to { opacity: 1; transform: none; }
 }
 
-/* Workflow nodes keep their controls legible at every canvas zoom. */
+/* Workflow nodes scale proportionally like canvas cards, keeping edges, grips, and ports locked across zoom levels. */
 .workflow-node {
   --workflow-zoom: 1;
+  --workflow-port-zoom: 1;
+  --workflow-bar-zoom: clamp(0.85, calc(1 / var(--workflow-zoom, 1)), 1.6);
   --workflow-ease: cubic-bezier(0.23, 1, 0.32, 1);
-  --workflow-select-line: calc(1.5px / var(--workflow-zoom));
-  --workflow-select-gap: calc(3px / var(--workflow-zoom));
-  --workflow-grip-line: calc(3px / var(--workflow-zoom));
+  --workflow-select-line: calc(1.5px * clamp(1, calc(1 / var(--workflow-zoom, 1)), 1.4));
+  --workflow-select-gap: 3px;
+  --workflow-grip-line: 3px;
   --workflow-grip-out: calc(var(--workflow-select-gap) + var(--workflow-select-line) / 2 + var(--workflow-grip-line) / 2);
-  --workflow-grip-band: calc(12px / var(--workflow-zoom));
+  --workflow-grip-band: 12px;
   --workflow-grip-band-out: calc(var(--workflow-grip-out) * -1 - var(--workflow-grip-band) / 2);
   --workflow-grip-color: transparent;
 }
@@ -185,8 +187,8 @@ html {
 /* Standard workflow nodes use a shell row for the name and a separate card frame. */
 .workflow-node-shell {
   display: grid;
-  grid-template-rows: calc(16px / var(--workflow-zoom)) minmax(0, 1fr);
-  gap: calc(6px / var(--workflow-zoom));
+  grid-template-rows: 16px minmax(0, 1fr);
+  gap: 6px;
   min-height: 0;
 }
 
@@ -194,10 +196,9 @@ html {
   position: relative;
   display: flex;
   width: 100%;
-  height: 100%;
+  min-height: 100%;
   min-width: 0;
-  min-height: 0;
-  border-radius: calc(15px / var(--workflow-zoom));
+  border-radius: 15px;
 }
 
 .workflow-node-card {
@@ -206,13 +207,12 @@ html {
   box-sizing: border-box;
   display: flex;
   width: 100%;
-  height: 100%;
+  min-height: 100%;
   min-width: 0;
-  min-height: 0;
   flex-direction: column;
-  gap: calc(10px / var(--workflow-zoom));
-  padding: calc(6px / var(--workflow-zoom));
-  border-radius: calc(16px / var(--workflow-zoom));
+  gap: 8px;
+  padding: 8px;
+  border-radius: 16px;
   background: var(--bg-surface);
   cursor: grab;
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 8%, transparent);
@@ -244,11 +244,11 @@ html {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: calc(6px / var(--workflow-zoom));
+  gap: 6px;
   color: var(--ink-muted);
-  font-size: calc(12px / var(--workflow-zoom));
+  font-size: 12px;
   font-weight: 600;
-  line-height: calc(16px / var(--workflow-zoom));
+  line-height: 16px;
   user-select: none;
   cursor: grab;
 }
@@ -309,8 +309,8 @@ html {
 }
 
 .workflow-node-label > svg {
-  width: calc(14px / var(--workflow-zoom));
-  height: calc(14px / var(--workflow-zoom));
+  width: 14px;
+  height: 14px;
   flex: none;
 }
 
@@ -318,15 +318,15 @@ html {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: calc(4px / var(--workflow-zoom));
+  gap: 4px;
   margin-left: auto;
-  font-size: calc(10px / var(--workflow-zoom));
+  font-size: 11px;
   line-height: 1;
 }
 
 .workflow-node-status > svg {
-  width: calc(12px / var(--workflow-zoom));
-  height: calc(12px / var(--workflow-zoom));
+  width: 12px;
+  height: 12px;
 }
 
 .workflow-node-status.is-running {
@@ -334,8 +334,8 @@ html {
 }
 
 .workflow-node-status.is-running > span {
-  width: calc(6px / var(--workflow-zoom));
-  height: calc(6px / var(--workflow-zoom));
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: currentColor;
   animation: workflow-status-pulse 1.2s ease-in-out infinite;
@@ -373,14 +373,14 @@ html {
   animation: workflow-node-toolbar-in 140ms var(--workflow-ease, var(--ease-ui)) both;
   backdrop-filter: blur(16px) saturate(1.35);
   top: auto !important;
-  bottom: calc(100% + 12px / var(--workflow-zoom));
+  bottom: calc(100% + 12px * var(--workflow-bar-zoom));
   left: 50%;
   translate: -50% 0;
   transform-origin: center;
 }
 
 .workflow-node-toolbar[data-side="below"] {
-  top: calc(100% + 12px / var(--workflow-zoom)) !important;
+  top: calc(100% + 12px * var(--workflow-bar-zoom)) !important;
   bottom: auto;
 }
 
@@ -477,20 +477,20 @@ html {
 .workflow-node-toolbar > button,
 .workflow-node-toolbar > .relative > button {
   display: inline-grid;
-  width: calc(30px / var(--workflow-zoom));
-  height: calc(30px / var(--workflow-zoom));
+  width: calc(30px * var(--workflow-bar-zoom));
+  height: calc(30px * var(--workflow-bar-zoom));
   place-items: center;
   border-radius: 999px;
 }
 
 .workflow-node-toolbar svg {
-  width: calc(16px / var(--workflow-zoom));
-  height: calc(16px / var(--workflow-zoom));
+  width: calc(16px * var(--workflow-bar-zoom));
+  height: calc(16px * var(--workflow-bar-zoom));
 }
 
 .workflow-node .workflow-port {
-  width: calc(22px / var(--workflow-zoom));
-  height: calc(22px / var(--workflow-zoom));
+  width: calc(22px * var(--workflow-port-zoom));
+  height: calc(22px * var(--workflow-port-zoom));
   opacity: 0;
   transform: scale(0.72);
   transition:
@@ -502,18 +502,18 @@ html {
 }
 
 .workflow-node .workflow-port.workflow-input-port {
-  right: calc(100% + 8px / var(--workflow-zoom));
+  right: calc(100% + 8px * var(--workflow-port-zoom));
 }
 
 .workflow-node .workflow-port.workflow-output-port {
-  left: calc(100% + 8px / var(--workflow-zoom));
+  left: calc(100% + 8px * var(--workflow-port-zoom));
 }
 
 .workflow-node .workflow-port:not(.scale-125):not(.scale-115):hover {
   border-color: var(--ink);
   background: var(--ink);
   color: var(--bg-surface);
-  box-shadow: 0 0 0 calc(3px / var(--workflow-zoom)) color-mix(in srgb, var(--ink) 18%, transparent);
+  box-shadow: 0 0 0 calc(3px * var(--workflow-port-zoom)) color-mix(in srgb, var(--ink) 18%, transparent);
 }
 
 .workflow-node:is(:hover, :focus-within, [data-selected]) .workflow-port,
@@ -524,8 +524,8 @@ html {
 }
 
 .workflow-node .workflow-port svg {
-  width: calc(14px / var(--workflow-zoom));
-  height: calc(14px / var(--workflow-zoom));
+  width: calc(14px * var(--workflow-port-zoom));
+  height: calc(14px * var(--workflow-port-zoom));
 }
 
 /* Node controls use the same in-canvas hint instead of the platform-dependent title popup. */
@@ -598,11 +598,11 @@ html {
 }
 
 .workflow-node .workflow-port.workflow-input-port[data-workflow-tooltip]::after {
-  right: calc(100% + 8px / var(--workflow-zoom));
+  right: calc(100% + 8px);
 }
 
 .workflow-node .workflow-port.workflow-output-port[data-workflow-tooltip]::after {
-  left: calc(100% + 8px / var(--workflow-zoom));
+  left: calc(100% + 8px);
 }
 
 .workflow-node .workflow-port[data-workflow-tooltip]:is(:hover, :focus-visible)::after {
@@ -621,10 +621,10 @@ html {
 }
 
 .workflow-task-field {
-  min-height: 150px;
-  gap: calc(12px / var(--workflow-zoom));
-  padding: calc(12px / var(--workflow-zoom));
-  border-radius: calc(12px / var(--workflow-zoom));
+  min-height: 140px;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
   background: var(--bg-raised);
 }
 
@@ -649,7 +649,7 @@ html {
 }
 
 .workflow-run-button {
-  min-height: calc(32px / var(--workflow-zoom));
+  min-height: 32px;
   transition:
     opacity 140ms var(--workflow-ease),
     transform 140ms var(--workflow-ease),
@@ -663,9 +663,9 @@ html {
 .workflow-model-pill-trigger,
 .workflow-effort-pill-trigger,
 .workflow-agent-pill-trigger {
-  height: calc(28px / var(--workflow-zoom)) !important;
-  padding-inline: calc(8px / var(--workflow-zoom)) !important;
-  gap: 6px !important;
+  height: 24px !important;
+  padding-inline: 6px !important;
+  gap: 5px !important;
   box-shadow: none !important;
 }
 
@@ -677,36 +677,37 @@ html {
 .workflow-model-pill-trigger > svg,
 .workflow-effort-pill-trigger > svg,
 .workflow-agent-pill-trigger > svg {
-  width: calc(12px / var(--workflow-zoom));
-  height: calc(12px / var(--workflow-zoom));
+  width: 12px;
+  height: 12px;
 }
 
 .workflow-model-pill-label {
   display: inline-flex;
   min-width: 0;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
 }
 
 .workflow-model-provider {
   flex: none;
-  padding-left: 7px;
+  padding-left: 6px;
   border-left: 1px solid color-mix(in srgb, var(--ink) 15%, transparent);
   color: var(--ink-muted);
   font-size: 10px;
   line-height: 1;
+  white-space: nowrap;
 }
 
 .workflow-model-provider-mark {
   display: inline-grid;
-  width: calc(16px / var(--workflow-zoom));
-  height: calc(16px / var(--workflow-zoom));
+  width: 16px;
+  height: 16px;
   flex: none;
   place-items: center;
   border-radius: 999px;
   background: color-mix(in srgb, var(--success) 14%, transparent);
   color: var(--success);
-  font-size: calc(9px / var(--workflow-zoom));
+  font-size: 9px;
   font-weight: 700;
   line-height: 1;
 }
@@ -723,8 +724,8 @@ html {
   position: absolute;
   z-index: 3;
   box-sizing: border-box;
-  width: calc(18px / var(--workflow-zoom));
-  height: calc(18px / var(--workflow-zoom));
+  width: 18px;
+  height: 18px;
   border: var(--workflow-grip-line) solid transparent;
   border-radius: 3px;
   background: transparent;
@@ -738,7 +739,7 @@ html {
 
 .workflow-resize-grip::after {
   position: absolute;
-  inset: calc(-6px / var(--workflow-zoom));
+  inset: -6px;
   content: "";
 }
 
@@ -762,7 +763,7 @@ html {
   bottom: calc(var(--workflow-grip-out) * -1);
   border-right-color: var(--workflow-grip-color);
   border-bottom-color: var(--workflow-grip-color);
-  border-bottom-right-radius: calc(16px / var(--workflow-zoom) + var(--workflow-grip-out));
+  border-bottom-right-radius: calc(16px + var(--workflow-grip-out));
 }
 
 .workflow-node:is(:hover, [data-selected]) .workflow-resize-grip {
@@ -779,8 +780,8 @@ html {
 
 .workflow-resize-grip[data-resize-handle="n"],
 .workflow-resize-grip[data-resize-handle="s"] {
-  left: calc(18px / var(--workflow-zoom));
-  right: calc(18px / var(--workflow-zoom));
+  left: 18px;
+  right: 18px;
   width: auto;
   height: var(--workflow-grip-band);
   border: 0;
@@ -796,8 +797,8 @@ html {
 
 .workflow-resize-grip[data-resize-handle="e"],
 .workflow-resize-grip[data-resize-handle="w"] {
-  top: calc(18px / var(--workflow-zoom));
-  bottom: calc(18px / var(--workflow-zoom));
+  top: 18px;
+  bottom: 18px;
   width: var(--workflow-grip-band);
   height: auto;
   border: 0;
@@ -813,8 +814,8 @@ html {
 
 .workflow-node-selected {
   border-color: var(--line) !important;
-  outline: calc(1.5px / var(--workflow-zoom)) solid color-mix(in srgb, var(--ink) 40%, transparent);
-  outline-offset: calc(3px / var(--workflow-zoom));
+  outline: var(--workflow-select-line) solid color-mix(in srgb, var(--ink) 40%, transparent);
+  outline-offset: var(--workflow-select-gap);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 6%, transparent);
 }
 
@@ -840,9 +841,9 @@ html {
 .workflow-node[data-status="running"] .workflow-node-card-frame::before {
   position: absolute;
   z-index: 1;
-  inset: calc(-1.5px / var(--workflow-zoom));
-  padding: calc(1.5px / var(--workflow-zoom));
-  border-radius: calc(15.5px / var(--workflow-zoom));
+  inset: -1.5px;
+  padding: 1.5px;
+  border-radius: 16.5px;
   background: conic-gradient(
     from var(--workflow-running-angle),
     transparent 0turn 0.45turn,
@@ -934,8 +935,13 @@ html {
   animation: fade-in 120ms var(--workflow-ease, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
+.workflow-node[data-kind="note"] .workflow-node-card-frame {
+  height: 100%;
+}
+
 .workflow-node[data-kind="note"] .workflow-node-card {
   display: grid;
+  height: 100%;
   grid-template-rows: minmax(0, 1fr);
   align-content: stretch;
   gap: 0;
@@ -967,18 +973,18 @@ html {
 
 .workflow-note-label-bare {
   position: absolute;
-  bottom: calc(100% + 6px / var(--workflow-zoom));
+  bottom: calc(100% + 6px);
   left: 0;
   display: inline-flex;
   align-items: center;
-  gap: calc(4px / var(--workflow-zoom));
+  gap: 4px;
   color: var(--ink-muted);
   pointer-events: none;
 }
 
 .workflow-note-label-bare svg {
-  width: calc(12px / var(--workflow-zoom));
-  height: calc(12px / var(--workflow-zoom));
+  width: 12px;
+  height: 12px;
 }
 
 .workflow-note-input {

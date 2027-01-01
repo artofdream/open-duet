@@ -4,6 +4,7 @@
 import type { Agent } from './agents';
 import { buildMultipart, type Attachment } from './attachments';
 import { readFolder, readPreview } from './files';
+import type { Routine, RoutineRun } from './routines';
 import type { ApprovalRow, Room } from './rooms';
 import { readEngines } from './engines';
 import { readSearchPage, SEARCH_PAGE_SIZE } from './search';
@@ -190,6 +191,10 @@ export function createApi(session: Session, options: { onRevoked?: () => void; o
     // Stored for this conversation's next message; send the returned id with the turn.
     uploadAttachment: (id: number, file: { name: string; mime: string; bytes: Uint8Array }) =>
       request<Attachment>('POST', `/threads/${id}/attachments`, undefined, buildMultipart('file', file.name, file.mime, file.bytes)),
+    // Dictation: which provider would hear a recording, then its words. The server stores neither.
+    audioCapabilities: () => request<{ provider: string; provider_label: string; available: boolean; retention: string }>('GET', '/threads/audio/capabilities'),
+    transcribe: (file: { name: string; mime: string; bytes: Uint8Array }, consentProvider: string) =>
+      request<{ text: string }>('POST', '/threads/audio/transcribe', undefined, buildMultipart('file', file.name, file.mime, file.bytes, { consent_provider: consentProvider })),
     /** Where an attached image can be fetched from; the request needs the same bearer token. */
     attachmentSource: (id: number, attachmentId: string) => ({
       uri: `${session.server}/api/v1/threads/${id}/attachments/${attachmentId}`,
@@ -217,6 +222,13 @@ export function createApi(session: Session, options: { onRevoked?: () => void; o
     // Held: the member is skipped until resumed.
     holdRoomMember: (id: number, agentId: number, held: boolean) => request<unknown>('PATCH', `/rooms/${id}/members/${agentId}`, { held }),
     markRoomRead: (id: number, seq: number) => request<{ seq: number }>('POST', `/rooms/${id}/read`, { seq }),
+    // Needs a phone paired with "Chat, files and agents". `version` is the one the person read: a plan revised since is refused.
+    decideTeamSetup: (requestId: string, version: number, decision: 'approve' | 'decline') =>
+      request<unknown>('POST', `/team/setup/${encodeURIComponent(requestId)}/${decision}`, { version }),
+    // The next three need a phone paired with "Chat, files and agents". A run takes no input from the phone.
+    listRoutines: () => request<Routine[]>('GET', '/routines'),
+    listRoutineRuns: (id: number) => request<RoutineRun[]>('GET', `/routines/${id}/runs?limit=10`),
+    runRoutine: (id: number) => request<RoutineRun>('POST', `/routines/${id}/run`),
     // Without saying which thread each belongs to; see `loadRoomApprovals`.
     listRoomApprovals: (id: number) => request<ApprovalRow[]>('GET', `/rooms/${id}/approvals`),
     listThreadApprovals: (id: number) => request<ApprovalRow[]>('GET', `/threads/${id}/approvals?status=pending`),

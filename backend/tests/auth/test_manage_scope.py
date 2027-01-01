@@ -31,6 +31,9 @@ from tests.auth.test_auth_api import (  # noqa: F401
         ("PATCH", "/api/v1/rooms/3"),
         ("DELETE", "/api/v1/rooms/3"),
         ("PATCH", "/api/v1/rooms/3/members/4"),
+        ("GET", "/api/v1/routines"),
+        ("GET", "/api/v1/routines/3/runs"),
+        ("POST", "/api/v1/routines/3/run"),
     ],
 )
 def test_creating_and_editing_agents_and_rooms_need_the_manage_scope(method, path):
@@ -76,10 +79,10 @@ def test_everything_else_about_agents_stays_admin_only(method, path):
     assert required_scope(method, path) == "admin"
 
 
-def test_every_manage_route_is_a_write_except_team_setup_reads():
+def test_every_manage_route_is_a_write_except_team_setup_and_routine_reads():
     # Reading a proposed team setup is part of reviewing it, so those reads need manage too.
     reads = [pattern.pattern for methods, pattern in MANAGE_ROUTES if "GET" in methods]
-    assert reads and all("/team/setup" in pattern for pattern in reads)
+    assert reads and all("/team/setup" in pattern or "/routines" in pattern for pattern in reads)
 
 
 def test_the_only_manage_delete_is_a_room():
@@ -146,6 +149,9 @@ async def test_a_manage_device_reaches_the_agent_write_routes_and_files_but_not_
             ("GET", "/api/v1/threads/1/files/zip"),
             ("POST", "/api/v1/agents/import"),
             ("GET", "/api/v1/usage"),
+            ("POST", "/api/v1/routines"),
+            ("PATCH", "/api/v1/routines/1"),
+            ("DELETE", "/api/v1/routines/1"),
         ):
             denied = await phone.request(method, path, headers=bearer)
             assert denied.status_code == 403 and error_code(denied) == "scope_denied", (method, path)

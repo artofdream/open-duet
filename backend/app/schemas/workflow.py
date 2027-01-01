@@ -2,9 +2,11 @@ import re
 from datetime import datetime
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 StepType = Literal["action", "llm", "agent", "condition", "approval", "end"]
+PortName = Literal["out", "true", "false", "approve", "reject"]
+TargetPortType = Literal["text", "image", "file"]
 ApprovalMode = Literal["ask", "accept_edits", "approve_for_me", "plan", "full_access"]
 ConditionOperator = Literal[
     "contains",
@@ -17,6 +19,20 @@ ConditionOperator = Literal[
 ]
 
 
+def _clean_optional_str(value: Any) -> Any:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return value
+
+
+class WorkflowEdge(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    port: PortName = "out"
+    target_step_id: str = Field(min_length=1, max_length=64)
+    target_port: TargetPortType = "text"
+
+
 class BaseStep(BaseModel):
     model_config = ConfigDict(extra="allow")
     id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
@@ -25,24 +41,34 @@ class BaseStep(BaseModel):
     y: float | None = None
     width: float | None = None
     height: float | None = None
-    target_port: Literal["text", "image", "file"] | None = None
-    if_true_target_port: Literal["text", "image", "file"] | None = None
-    if_false_target_port: Literal["text", "image", "file"] | None = None
-    on_approve_target_port: Literal["text", "image", "file"] | None = None
-    on_reject_target_port: Literal["text", "image", "file"] | None = None
+    target_port: TargetPortType | None = None
+    if_true_target_port: TargetPortType | None = None
+    if_false_target_port: TargetPortType | None = None
+    on_approve_target_port: TargetPortType | None = None
+    on_reject_target_port: TargetPortType | None = None
+    edges: list[WorkflowEdge] | None = None
 
 
 class ActionStep(BaseStep):
     type: Literal["action"] = "action"
     agent_id: int | None = None
     prompt: str = Field(default="", max_length=20_000)
+    provider: str | None = Field(default=None, min_length=1, max_length=64)
+    model: str | None = None
+    effort: str | None = None
     approval_mode: ApprovalMode = "ask"
     next_step_id: str | None = None
+
+    @field_validator("provider", "model", "effort", mode="before")
+    @classmethod
+    def normalize_optional_fields(cls, value: Any) -> Any:
+        return _clean_optional_str(value)
 
 
 class LLMStep(BaseStep):
     type: Literal["llm"] = "llm"
     prompt: str = Field(default="", max_length=20_000)
+    provider: str | None = Field(default=None, min_length=1, max_length=64)
     model: str | None = None
     effort: str | None = None
     system_prompt: str | None = None
@@ -50,23 +76,44 @@ class LLMStep(BaseStep):
     approval_mode: ApprovalMode = "ask"
     next_step_id: str | None = None
 
+    @field_validator("provider", "model", "effort", mode="before")
+    @classmethod
+    def normalize_optional_fields(cls, value: Any) -> Any:
+        return _clean_optional_str(value)
+
 
 class AgentStep(BaseStep):
     type: Literal["agent"] = "agent"
     agent_id: int | None = None
     prompt: str = Field(default="", max_length=20_000)
+    provider: str | None = Field(default=None, min_length=1, max_length=64)
     model: str | None = None
+    effort: str | None = None
     approval_mode: ApprovalMode = "ask"
     next_step_id: str | None = None
+
+    @field_validator("provider", "model", "effort", mode="before")
+    @classmethod
+    def normalize_optional_fields(cls, value: Any) -> Any:
+        return _clean_optional_str(value)
 
 
 class ConditionStep(BaseStep):
     type: Literal["condition"] = "condition"
+    rule: str | None = Field(default=None, max_length=20_000)
+    provider: str | None = Field(default=None, min_length=1, max_length=64)
+    model: str | None = None
+    effort: str | None = None
     target: str = Field(default="", max_length=200)
     operator: ConditionOperator = "contains"
     value: str = ""
     if_true: str | None = None
     if_false: str | None = None
+
+    @field_validator("provider", "model", "effort", mode="before")
+    @classmethod
+    def normalize_optional_fields(cls, value: Any) -> Any:
+        return _clean_optional_str(value)
 
 
 class ApprovalStep(BaseStep):
@@ -185,6 +232,39 @@ class WorkflowUpdateRequest(BaseModel):
         return self
 
 
+def step_outgoing_edges(step: dict[str, Any]) -> list[dict[str, str]]:
+    """Return deduplicated outgoing edges combining scalar port fields and `edges`."""
+    edges: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(port: str, target_id: Any, target_port: Any) -> None:
+        if not isinstance(target_id, str) or not target_id.strip():
+            return
+        tport = target_port if target_port in ("text", "image", "file") else "text"
+        key = (port, target_id, tport)
+        if key in seen:
+            return
+        seen.add(key)
+        edges.append({"port": port, "target_step_id": target_id, "target_port": tport})
+
+    step_type = step.get("type")
+    if step_type == "condition":
+        add("true", step.get("if_true"), step.get("if_true_target_port"))
+        add("false", step.get("if_false"), step.get("if_false_target_port"))
+    elif step_type == "approval":
+        add("approve", step.get("on_approve"), step.get("on_approve_target_port"))
+        add("reject", step.get("on_reject"), step.get("on_reject_target_port"))
+    else:
+        add("out", step.get("next_step_id"), step.get("target_port"))
+
+    for entry in step.get("edges") or []:
+        if isinstance(entry, dict):
+            port = entry.get("port") or "out"
+            if port in ("out", "true", "false", "approve", "reject"):
+                add(port, entry.get("target_step_id"), entry.get("target_port"))
+    return edges
+
+
 def validate_workflow_graph(steps: list[dict[str, Any]]) -> None:
     """Reject graph shapes the executor cannot run deterministically."""
     by_id: dict[str, dict[str, Any]] = {}
@@ -206,13 +286,7 @@ def validate_workflow_graph(steps: list[dict[str, Any]]) -> None:
                 re.compile(step.get("value", ""))
             except re.error as exc:
                 raise ValueError(f"Condition '{step_id}' has an invalid regular expression: {exc}") from None
-        if step.get("type") == "condition":
-            targets = [step.get("if_true"), step.get("if_false")]
-        elif step.get("type") == "approval":
-            targets = [step.get("on_approve"), step.get("on_reject")]
-        else:
-            targets = [step.get("next_step_id")]
-        references[step_id] = [target for target in targets if target]
+        references[step_id] = [edge["target_step_id"] for edge in step_outgoing_edges(step)]
         for target in references[step_id]:
             if target not in by_id:
                 raise ValueError(f"Workflow step '{step_id}' points to missing step '{target}'")

@@ -38,15 +38,25 @@ class WorkflowTestRuntime:
     def __init__(self, sessions, owner_id):
         self.sessions = sessions
         self.owner_id = owner_id
+        self.thread_calls = []
 
     @asynccontextmanager
     async def session(self):
         async with self.sessions() as db:
             yield db
 
-    async def create_thread(self, *, title=None, agent_id=None, **kwargs):
+    async def create_thread(self, *, title=None, agent_id=None, provider=None, model=None, effort=None, **kwargs):
+        self.thread_calls.append(
+            {"title": title, "agent_id": agent_id, "provider": provider, "model": model, "effort": effort}
+        )
         async with self.sessions() as db:
-            thread = Thread(owner_id=self.owner_id, provider="test", title=title, agent_id=agent_id)
+            thread = Thread(
+                owner_id=self.owner_id,
+                provider=provider or "test",
+                model=model,
+                title=title,
+                agent_id=agent_id,
+            )
             db.add(thread)
             await db.commit()
             await db.refresh(thread)
@@ -537,5 +547,181 @@ async def test_workflow_section_and_text_steps(api):
     assert run_res.status_code == 201
     run = run_res.json()
     assert run["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_workflow_persists_and_forwards_provider_model_pair(sessions, owner):
+    runtime = WorkflowTestRuntime(sessions, owner)
+    app = FastAPI()
+    app.include_router(workflows_router, prefix="/api/v1")
+    app.dependency_overrides[get_runtime] = lambda: runtime
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        create_res = await client.post(
+            "/api/v1/workflows",
+            json={
+                "name": "Provider Model Pair",
+                "trigger_type": "manual",
+                "steps": [
+                    {
+                        "id": "step_1",
+                        "name": "Codex Step",
+                        "type": "llm",
+                        "agent_id": 1,
+                        "provider": "  codex  ",
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                        "prompt": "Summarize {{input.message}}",
+                    }
+                ],
+            },
+        )
+        assert create_res.status_code == 201
+        wf = create_res.json()
+        assert wf["steps"][0]["provider"] == "codex"
+        assert wf["steps"][0]["model"] == "gpt-5.4"
+
+        run_res = await client.post(f"/api/v1/workflows/{wf['id']}/runs", json={"input": {"message": "hello"}})
+        assert run_res.status_code == 201
+        assert runtime.thread_calls[-1]["provider"] == "codex"
+        assert runtime.thread_calls[-1]["model"] == "gpt-5.4"
+        assert runtime.thread_calls[-1]["effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_workflow_persists_multi_edge_fan_out_branches(sessions, owner):
+    runtime = WorkflowTestRuntime(sessions, owner)
+    app = FastAPI()
+    app.include_router(workflows_router, prefix="/api/v1")
+    app.dependency_overrides[get_runtime] = lambda: runtime
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        create_res = await client.post(
+            "/api/v1/workflows",
+            json={
+                "name": "Multi-edge workflow",
+                "trigger_type": "manual",
+                "steps": [
+                    {
+                        "id": "llm_1",
+                        "name": "Summarize",
+                        "type": "llm",
+                        "provider": "codex",
+                        "model": "gpt-5.4",
+                        "prompt": "Summarize {{input.message}}",
+                        "next_step_id": "cond_1",
+                        "edges": [
+                            {"port": "out", "target_step_id": "cond_1", "target_port": "text"},
+                            {"port": "out", "target_step_id": "cond_2", "target_port": "text"},
+                        ],
+                    },
+                    {
+                        "id": "cond_1",
+                        "name": "Condition 1",
+                        "type": "condition",
+                        "target": "input.message",
+                        "operator": "contains",
+                        "value": "urgent",
+                        "if_true": "end_1",
+                    },
+                    {
+                        "id": "cond_2",
+                        "name": "Condition 2",
+                        "type": "condition",
+                        "target": "input.message",
+                        "operator": "contains",
+                        "value": "billing",
+                        "if_false": "end_2",
+                    },
+                    {"id": "end_1", "name": "End 1", "type": "end", "status": "completed", "message": "Urgent"},
+                    {"id": "end_2", "name": "End 2", "type": "end", "status": "completed", "message": "Non-billing"},
+                ],
+            },
+        )
+        assert create_res.status_code == 201
+        wf = create_res.json()
+        assert len(wf["steps"][0]["edges"]) == 2
+
+        run_res = await client.post(f"/api/v1/workflows/{wf['id']}/runs", json={"input": {"message": "urgent outage"}})
+        assert run_res.status_code == 201
+        run = run_res.json()
+        assert run["status"] == "completed"
+        assert "cond_1" in run["step_states"]
+        assert "cond_2" in run["step_states"]
+        assert "end_1" in run["step_states"]
+        assert "end_2" in run["step_states"]
+
+        step_res = await client.post(
+            f"/api/v1/workflows/{wf['id']}/steps/step_1/run",
+            json={"input": {"message": "single"}},
+        )
+        assert step_res.status_code == 200
+        assert runtime.thread_calls[-1]["provider"] == "codex"
+        assert runtime.thread_calls[-1]["model"] == "gpt-5.4"
+        assert runtime.thread_calls[-1]["effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_workflow_persists_multi_edge_fan_out_branches(sessions, owner):
+    runtime = WorkflowTestRuntime(sessions, owner)
+    app = FastAPI()
+    app.include_router(workflows_router, prefix="/api/v1")
+    app.dependency_overrides[get_runtime] = lambda: runtime
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        create_res = await client.post(
+            "/api/v1/workflows",
+            json={
+                "name": "Multi-edge workflow",
+                "trigger_type": "manual",
+                "steps": [
+                    {
+                        "id": "llm_1",
+                        "name": "Summarize",
+                        "type": "llm",
+                        "provider": "codex",
+                        "model": "gpt-5.4",
+                        "prompt": "Summarize {{input.message}}",
+                        "next_step_id": "cond_1",
+                        "edges": [
+                            {"port": "out", "target_step_id": "cond_1", "target_port": "text"},
+                            {"port": "out", "target_step_id": "cond_2", "target_port": "text"},
+                        ],
+                    },
+                    {
+                        "id": "cond_1",
+                        "name": "Condition 1",
+                        "type": "condition",
+                        "target": "input.message",
+                        "operator": "contains",
+                        "value": "urgent",
+                        "if_true": "end_1",
+                    },
+                    {
+                        "id": "cond_2",
+                        "name": "Condition 2",
+                        "type": "condition",
+                        "target": "input.message",
+                        "operator": "contains",
+                        "value": "billing",
+                        "if_false": "end_2",
+                    },
+                    {"id": "end_1", "name": "End 1", "type": "end", "status": "completed", "message": "Urgent"},
+                    {"id": "end_2", "name": "End 2", "type": "end", "status": "completed", "message": "Non-billing"},
+                ],
+            },
+        )
+        assert create_res.status_code == 201
+        wf = create_res.json()
+        assert len(wf["steps"][0]["edges"]) == 2
+
+        run_res = await client.post(f"/api/v1/workflows/{wf['id']}/runs", json={"input": {"message": "urgent outage"}})
+        assert run_res.status_code == 201
+        run = run_res.json()
+        assert run["status"] == "completed"
+        assert "cond_1" in run["step_states"]
+        assert "cond_2" in run["step_states"]
+        assert "end_1" in run["step_states"]
+        assert "end_2" in run["step_states"]
 
 

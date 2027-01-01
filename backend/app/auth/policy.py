@@ -65,6 +65,7 @@ CHAT_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         ({"POST"}, "/people/me/password"),
         ({"GET"}, "/version"),
         ({"GET", "PUT"}, "/notifications/preferences"),
+        ({"GET", "PUT", "DELETE"}, "/push/device"),
         ({"GET"}, "/team"),
         ({"GET"}, "/team/jobs"),
         ({"GET"}, f"/team/jobs/{_ID}"),
@@ -88,6 +89,9 @@ CHAT_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         # Search and attachments are part of chatting. Workspace files need
         # the `files` scope (below) and usage (/usage) stays admin-only.
         ({"GET"}, "/search"),
+        # Dictation: which provider would hear a recording, and its words. Consent is required and nothing is stored.
+        ({"GET"}, "/threads/audio/capabilities"),
+        ({"POST"}, "/threads/audio/transcribe"),
         ({"POST"}, f"/threads/{_ID}/attachments"),
         ({"GET"}, f"/threads/{_ID}/attachments/[0-9a-f]{{32}}"),
         ({"GET"}, "/agents"),
@@ -118,6 +122,8 @@ FILES_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
 # sensitive in an agent: the handlers refuse the workspace folder, "accept edits", connected apps and the lead
 # role for anyone but admin (routers/agents.py). A room holds no such setting: its members keep their own
 # approvals, and a post from a device without admin is already marked restricted (routers/rooms.py).
+# Also reading routines, their recent runs, and running one now: no creating or editing, and the handlers refuse
+# members, run overrides and routines that act without asking (routers/routines.py).
 MANAGE_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
     (frozenset(methods), re.compile(f"^{API}{path}$"))
     for methods, path in (
@@ -131,6 +137,9 @@ MANAGE_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         ({"POST"}, "/rooms"),
         ({"PATCH", "DELETE"}, f"/rooms/{_ID}"),
         ({"PATCH"}, f"/rooms/{_ID}/members/{_ID}"),
+        ({"GET"}, "/routines"),
+        ({"GET"}, f"/routines/{_ID}/runs"),
+        ({"POST"}, f"/routines/{_ID}/run"),
     )
 )
 

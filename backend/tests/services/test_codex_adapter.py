@@ -437,10 +437,64 @@ async def test_probe_with_a_hanging_login_check_gives_up(codex):
     assert not probe.ready and probe.signed_in is None
 
 
+async def test_status_retries_once_when_version_check_times_out(codex):
+    codex.plan(version_hang_attempts=1)
+    adapter = CodexAdapter()
+    adapter.version_timeout = 1.5
+
+    status = await adapter.status()
+    assert status.ready and status.installed
+    assert status.version == "codex-cli 0.162.1"
+    version_calls = [e for e in codex.log() if e.get("event") == "argv" and e.get("argv") == ["--version"]]
+    assert len(version_calls) == 2
+
+
+async def test_status_fails_after_retry_when_version_check_keeps_timing_out(codex):
+    codex.plan(version_hang=True)
+    adapter = CodexAdapter()
+    adapter.version_timeout = 0.2
+
+    status = await adapter.status()
+    assert not status.ready and not status.installed
+    assert status.error and "codex --version" in status.error
+    version_calls = [e for e in codex.log() if e.get("event") == "argv" and e.get("argv") == ["--version"]]
+    assert len(version_calls) == 2
+
+
 async def test_probe_without_codex(monkeypatch):
     monkeypatch.setattr(codex_adapter, "resolve_codex_executable", lambda: None)
     probe = await CodexAdapter().probe()
     assert not probe.installed and not probe.ready and "not found" in probe.reason
+
+
+def test_unwrap_windows_npm_codex_shim(monkeypatch, tmp_path):
+    monkeypatch.setattr(codex_adapter, "_is_windows", lambda: True)
+    monkeypatch.setattr(codex_adapter.platform, "machine", lambda: "AMD64")
+
+    npm_dir = tmp_path / "npm"
+    shim = npm_dir / "codex.cmd"
+    codex_pkg = npm_dir / "node_modules" / "@openai" / "codex"
+    (codex_pkg / "bin").mkdir(parents=True)
+    (codex_pkg / "bin" / "codex.js").write_text("// entry", encoding="utf-8")
+    native = npm_dir / "node_modules" / "@openai" / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe"
+    native.parent.mkdir(parents=True)
+    native.write_text("exe", encoding="utf-8")
+    pkg_json = npm_dir / "node_modules" / "@openai" / "codex-win32-x64" / "package.json"
+    pkg_json.write_text('{"name":"@openai/codex-win32-x64"}', encoding="utf-8")
+    shim.write_text('@echo off\r\n"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', encoding="utf-8")
+
+    assert codex_adapter._unwrap_windows_codex(shim) == native
+
+    native.unlink()
+    assert codex_adapter._unwrap_windows_codex(shim) == shim
+
+
+def test_with_local_no_proxy_preserves_existing_and_adds_loopback():
+    from app.services import cli_probe
+
+    assert cli_probe.with_local_no_proxy({"PATH": "/usr/bin"}) == {"PATH": "/usr/bin"}
+    proxied = cli_probe.with_local_no_proxy({"HTTP_PROXY": "http://127.0.0.1:8888", "NO_PROXY": "corp.local"})
+    assert proxied["NO_PROXY"] == "corp.local,127.0.0.1,localhost,::1"
 
 
 async def test_team_mcp_create_uses_one_use_gate_with_host_tools_off(crt, sessions, owner, codex, monkeypatch):

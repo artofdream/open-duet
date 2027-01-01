@@ -18,7 +18,7 @@ from app.db import tenant_schema
 from app.db.transactions import begin_write, release_snapshot
 from app.db.models.turn import Turn
 from app.db.models.workflow import Workflow, WorkflowRun
-from app.schemas.workflow import validate_workflow_graph
+from app.schemas.workflow import _clean_optional_str, step_outgoing_edges, validate_workflow_graph
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,68 @@ def _steps_without_legacy_webhook_secrets(steps: list[dict[str, Any]]) -> list[d
         {key: value for key, value in step.items() if key != "webhook_secret"}
         for step in steps
     ]
+
+
+def _resolve_step_thread_args(step: dict[str, Any]) -> tuple[int | None, str | None, str | None, str | None]:
+    """Resolve `(agent_id, provider, model, effort)` for an LLM/agent/action/condition step.
+
+    Explicit `(provider, model)` pairs are passed directly to `create_thread`.
+    Model-only legacy steps without a saved provider fail closed so changed or
+    custom-capable catalogs never silently reroute to a different provider.
+    """
+    step_type = step.get("type", "action")
+    provider = _clean_optional_str(step.get("provider"))
+    model = _clean_optional_str(step.get("model"))
+    effort = _clean_optional_str(step.get("effort"))
+    raw_agent_id = step.get("agent_id")
+    if raw_agent_id is not None:
+        agent_id: int | None = raw_agent_id
+    elif provider is not None and step_type in ("llm", "condition"):
+        agent_id = None
+    else:
+        agent_id = 1
+
+    if provider is None and model is not None:
+        raise ValueError(
+            f"Model '{model}' has no saved provider and cannot be inferred safely from current catalogs. "
+            "Edit this step to select a provider and model, then save the workflow."
+        )
+
+    return agent_id, provider, model, effort
+
+
+async def _create_step_thread(
+    rt: Any, step: dict[str, Any], *, title: str
+):
+    agent_id, provider, model, effort = _resolve_step_thread_args(step)
+    try:
+        return await rt.create_thread(
+            agent_id=agent_id,
+            provider=provider,
+            model=model,
+            effort=effort,
+            title=title,
+        )
+    except Exception as exc:
+        # When an Auto-mode Condition step has no default agent #1, pick the first ready engine or open agent.
+        if (
+            step.get("type") == "condition"
+            and step.get("agent_id") is None
+            and provider is None
+            and model is None
+            and exc.__class__.__name__ in ("UnknownAgent", "AgentArchived")
+        ):
+            adapters = getattr(rt, "adapters", None) or {}
+            fallback_provider = next(iter(adapters.keys()), None)
+            if fallback_provider is not None:
+                return await rt.create_thread(
+                    agent_id=None,
+                    provider=fallback_provider,
+                    model=None,
+                    effort=effort,
+                    title=title,
+                )
+        raise
 
 
 def utcnow() -> datetime:
@@ -87,6 +149,245 @@ def has_context_target(context: dict[str, Any], target_path: str) -> bool:
             return False
         curr = curr[part]
     return True
+
+
+def condition_prompt(rule: str, input_text: str) -> str:
+    """Build the openbot-style binary Yes/No prompt for an AI Condition step."""
+    rule_text = (rule or "").strip() or "The input is not empty."
+    body = input_text if input_text else "(empty)"
+    return "\n\n".join([
+        "You judge one condition of a workflow. Read the input, then answer with one English word: yes or no. Answer in English also when the condition or the input uses another language.",
+        f"Condition: {rule_text}",
+        f"--- input ---\n{body}",
+    ])
+
+
+def parse_condition_answer(text: str) -> str | None:
+    """Parse leading 'yes'/'no'/'true'/'false' decision word from a model reply."""
+    match = re.match(r"^[^a-zA-Z]*([a-zA-Z]+)", (text or "").strip())
+    if not match:
+        return None
+    word = match.group(1).lower()
+    if word in ("yes", "true"):
+        return "yes"
+    if word in ("no", "false"):
+        return "no"
+    return None
+
+
+def _is_legacy_condition(step: dict[str, Any]) -> bool:
+    return bool(_clean_optional_str(step.get("target"))) and _clean_optional_str(step.get("rule")) is None
+
+
+def _condition_input_text(
+    context: dict[str, Any],
+    step_states: dict[str, Any],
+    workflow_steps: list[dict[str, Any]],
+    step_id: str,
+) -> str:
+    """Collect the upstream text input passed into a Condition step."""
+    upstream_outputs: list[str] = []
+    steps_ctx = context.get("steps") if isinstance(context.get("steps"), dict) else {}
+    for candidate in workflow_steps:
+        cid = candidate.get("id")
+        if not cid or cid == step_id:
+            continue
+        if candidate.get("type") in ("trigger", "note", "shape", "section", "text"):
+            continue
+        points_here = any(
+            edge["target_step_id"] == step_id
+            for edge in step_outgoing_edges(candidate)
+        )
+        if not points_here:
+            continue
+        ctx_entry = steps_ctx.get(cid)
+        state_entry = step_states.get(cid)
+        out = None
+        if isinstance(ctx_entry, dict) and isinstance(ctx_entry.get("output"), str) and ctx_entry["output"].strip():
+            out = ctx_entry["output"]
+        elif isinstance(state_entry, dict) and isinstance(state_entry.get("output"), str) and state_entry["output"].strip():
+            out = state_entry["output"]
+        if out is not None:
+            upstream_outputs.append(out)
+    if upstream_outputs:
+        return "\n\n".join(upstream_outputs)
+
+    # Single-step tests pass prior outputs directly inside context["steps"].
+    for entry in steps_ctx.values():
+        if isinstance(entry, dict) and isinstance(entry.get("output"), str) and entry["output"].strip():
+            upstream_outputs.append(entry["output"])
+    if upstream_outputs:
+        return "\n\n".join(upstream_outputs)
+
+    raw_input = context.get("input")
+    if isinstance(raw_input, dict):
+        msg = raw_input.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return msg
+        if len(raw_input) == 1:
+            only_val = next(iter(raw_input.values()))
+            return str(only_val) if only_val is not None else ""
+        if raw_input:
+            return "\n".join(f"{k}: {v}" for k, v in raw_input.items() if v is not None)
+    return ""
+
+
+async def _run_turn_to_completion(
+    db: AsyncSession,
+    rt: Any,
+    step: dict[str, Any],
+    *,
+    prompt: str,
+    title: str,
+    approval_mode: str,
+    run: WorkflowRun | None = None,
+    context: dict[str, Any] | None = None,
+) -> tuple[str | None, str | None, int | None, int | None]:
+    """Execute one assistant turn and wait until completion, returning `(output, error, thread_id, turn_id)`."""
+    thread = await _create_step_thread(rt, step, title=title)
+    if run is not None and context is not None:
+        context["active_thread_id"] = thread.id
+        run.context = copy.deepcopy(context)
+        flag_modified(run, "context")
+        await _commit_with_retry(db)
+    turn = await rt.send_turn(
+        thread.id,
+        prompt,
+        approval_mode=approval_mode,
+        team_origin="workflow",
+    )
+    if run is not None and context is not None:
+        context["active_thread_id"] = thread.id
+        context["active_turn_id"] = turn.id
+        run.context = copy.deepcopy(context)
+        flag_modified(run, "context")
+        await _commit_with_retry(db)
+    max_wait = 180
+    waited = 0.0
+    poll_interval = 0.5
+    while waited < max_wait:
+        await asyncio.sleep(poll_interval)
+        waited += poll_interval
+        await release_snapshot(db)
+        turn_row = await db.scalar(
+            select(Turn)
+            .where(Turn.id == turn.id)
+            .execution_options(populate_existing=True)
+        )
+        if turn_row and turn_row.status != "running":
+            if turn_row.status == "succeeded":
+                return turn_row.result or "Completed.", None, thread.id, turn.id
+            err = (
+                turn_row.error
+                or turn_row.result
+                or f"Assistant turn ended with status '{turn_row.status}'."
+            )
+            return None, err, thread.id, turn.id
+    return None, f"Turn {turn.id} timed out waiting for assistant reply.", thread.id, turn.id
+
+
+def _pending_has_ancestor(
+    candidate_id: str,
+    other_pending: list[str],
+    steps_by_id: dict[str, dict[str, Any]],
+) -> bool:
+    """Return True if any other currently queued step can reach `candidate_id`."""
+    for start_id in other_pending:
+        if start_id == candidate_id:
+            continue
+        seen = {start_id}
+        stack = [start_id]
+        while stack:
+            curr_id = stack.pop()
+            step = steps_by_id.get(curr_id)
+            if not step:
+                continue
+            for edge in step_outgoing_edges(step):
+                nxt = edge["target_step_id"]
+                if nxt == candidate_id:
+                    return True
+                if nxt not in seen and nxt in steps_by_id:
+                    seen.add(nxt)
+                    stack.append(nxt)
+    return False
+
+
+def _pop_ready_pending_step(
+    pending: list[str],
+    context: dict[str, Any],
+    steps_by_id: dict[str, dict[str, Any]] | None = None,
+) -> str | None:
+    """Pop the next ready step, deferring `end` and downstream join nodes behind active upstream branches."""
+    if not pending:
+        return None
+    resolved = steps_by_id or {
+        s["id"]: s
+        for s in (context.get("_workflow_snapshot") or [])
+        if isinstance(s, dict) and s.get("id")
+    }
+    if not resolved:
+        return pending.pop(0)
+
+    non_end_indices = [
+        idx for idx, sid in enumerate(pending)
+        if (resolved.get(sid) or {}).get("type") != "end"
+    ]
+    for idx in non_end_indices:
+        sid = pending[idx]
+        if not _pending_has_ancestor(sid, pending, resolved):
+            return pending.pop(idx)
+    if non_end_indices:
+        return pending.pop(non_end_indices[0])
+
+    for idx, sid in enumerate(pending):
+        if not _pending_has_ancestor(sid, pending, resolved):
+            return pending.pop(idx)
+    return pending.pop(0)
+
+
+def _advance_next_step(
+    run: WorkflowRun,
+    context: dict[str, Any],
+    step: dict[str, Any],
+    port: str,
+    steps_by_id: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    """Queue outgoing fan-out targets for `port` and advance `run.current_step_id` cleanly."""
+    targets = list(
+        dict.fromkeys(
+            edge["target_step_id"]
+            for edge in step_outgoing_edges(step)
+            if edge["port"] == port
+        )
+    )
+    pending = [sid for sid in (context.get("_pending_steps") or []) if isinstance(sid, str)]
+    for target_id in targets:
+        if target_id not in pending:
+            pending.append(target_id)
+    run.current_step_id = _pop_ready_pending_step(pending, context, steps_by_id)
+    if pending:
+        context["_pending_steps"] = pending
+    else:
+        context.pop("_pending_steps", None)
+    if not run.current_step_id:
+        run.status = "completed"
+        run.finished_at = utcnow()
+    return targets
+
+
+def _pop_pending_step(
+    run: WorkflowRun,
+    context: dict[str, Any],
+    steps_by_id: dict[str, dict[str, Any]] | None = None,
+) -> str | None:
+    pending = [sid for sid in (context.get("_pending_steps") or []) if isinstance(sid, str)]
+    next_id = _pop_ready_pending_step(pending, context, steps_by_id)
+    if pending:
+        context["_pending_steps"] = pending
+    else:
+        context.pop("_pending_steps", None)
+    run.current_step_id = next_id
+    return next_id
 
 
 def evaluate_condition(target_value: Any, operator: str, expected_value: str) -> bool:
@@ -323,12 +624,21 @@ class WorkflowService:
             raise ValueError("Workflow is paused")
 
         steps = workflow.steps or []
+        steps_by_id = {s["id"]: s for s in steps if isinstance(s, dict) and s.get("id")}
         trigger_step = next((step for step in steps if step.get("type") == "trigger"), None)
-        first_step_id = (
-            trigger_step.get("next_step_id")
-            if trigger_step is not None
-            else steps[0]["id"] if steps else None
-        )
+        if trigger_step is not None:
+            trigger_targets = list(
+                dict.fromkeys(
+                    edge["target_step_id"]
+                    for edge in step_outgoing_edges(trigger_step)
+                    if edge["port"] == "out"
+                )
+            )
+            pending_initial_steps = list(trigger_targets)
+            first_step_id = _pop_ready_pending_step(pending_initial_steps, {}, steps_by_id)
+        else:
+            first_step_id = steps[0]["id"] if steps else None
+            pending_initial_steps = []
         initial_step_states = {}
         if trigger_step is not None:
             trigger_output = f"Workflow started ({trigger})"
@@ -348,6 +658,8 @@ class WorkflowService:
             "steps": {},
             "_workflow_snapshot": copy.deepcopy(steps),
         }
+        if pending_initial_steps:
+            initial_context["_pending_steps"] = pending_initial_steps
         if delivery_id_hash is not None:
             initial_context["_webhook_delivery"] = {
                 "id_hash": delivery_id_hash,
@@ -486,57 +798,21 @@ class WorkflowService:
                     flag_modified(run, "context")
                     await _commit_with_retry(db)
                     try:
-                        agent_id = step.get("agent_id") or 1
-                        model = step.get("model")
-                        effort = step.get("effort")
                         system_prompt = render_template(system_prompt_template, context)
                         if system_prompt:
                             prompt = f"System prompt:\n{system_prompt}\n\nTask:\n{prompt}"
-                        thread = await rt.create_thread(
-                            agent_id=agent_id,
-                            model=model,
-                            effort=effort,
+                        output_text_raw, action_error, _, _ = await _run_turn_to_completion(
+                            db,
+                            rt,
+                            step,
+                            prompt=prompt,
                             title=f"Workflow: {step_name}",
-                        )
-                        context["active_thread_id"] = thread.id
-                        run.context = copy.deepcopy(context)
-                        flag_modified(run, "context")
-                        await _commit_with_retry(db)
-                        turn = await rt.send_turn(
-                            thread.id,
-                            prompt,
                             approval_mode=step.get("approval_mode", "ask"),
-                            team_origin="workflow",
+                            run=run,
+                            context=context,
                         )
-                        context["active_thread_id"] = thread.id
-                        context["active_turn_id"] = turn.id
-                        run.context = copy.deepcopy(context)
-                        flag_modified(run, "context")
-                        await _commit_with_retry(db)
-                        max_wait = 180
-                        waited = 0.0
-                        poll_interval = 0.5
-                        while waited < max_wait:
-                            await asyncio.sleep(poll_interval)
-                            waited += poll_interval
-                            await release_snapshot(db)
-                            turn_row = await db.scalar(
-                                select(Turn)
-                                .where(Turn.id == turn.id)
-                                .execution_options(populate_existing=True)
-                            )
-                            if turn_row and turn_row.status != "running":
-                                if turn_row.status == "succeeded":
-                                    output_text = turn_row.result or "Step completed."
-                                else:
-                                    action_error = (
-                                        turn_row.error
-                                        or turn_row.result
-                                        or f"Assistant turn ended with status '{turn_row.status}'."
-                                    )
-                                break
-                        else:
-                            action_error = f"Turn {turn.id} timed out waiting for assistant reply."
+                        if output_text_raw is not None:
+                            output_text = "Step completed." if output_text_raw == "Completed." else output_text_raw
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
@@ -576,45 +852,121 @@ class WorkflowService:
                     "finished_at": utcnow().isoformat(),
                 })
 
-                run.current_step_id = step.get("next_step_id")
-                if not run.current_step_id:
-                    run.status = "completed"
-                    run.finished_at = utcnow()
+                _advance_next_step(run, context, step, "out")
 
             elif step_type == "condition":
-                target_path = step.get("target", "")
-                target_val = resolve_context_target(context, target_path)
-                operator = step.get("operator", "contains")
-                expected = step.get("value", "")
+                if _is_legacy_condition(step):
+                    target_path = step.get("target", "")
+                    target_val = resolve_context_target(context, target_path)
+                    operator = step.get("operator", "contains")
+                    expected = step.get("value", "")
 
-                if not target_path or not has_context_target(context, target_path):
-                    action_error = f"Condition target '{target_path or '(empty)'}' is missing."
+                    if not target_path or not has_context_target(context, target_path):
+                        action_error = f"Condition target '{target_path or '(empty)'}' is missing."
+                        step_states[step_id].update({
+                            "status": "failed",
+                            "error": action_error,
+                            "finished_at": utcnow().isoformat(),
+                        })
+                        run.status = "failed"
+                        run.error = f"Step '{step_name}' failed: {action_error}"
+                        run.current_step_id = None
+                        run.finished_at = utcnow()
+                        break
+
+                    passed = evaluate_condition(target_val, operator, expected)
+                    port_name = "true" if passed else "false"
+                    branch_targets = _advance_next_step(run, context, step, port_name)
+                    next_branch = branch_targets[0] if branch_targets else None
+
                     step_states[step_id].update({
-                        "status": "failed",
-                        "error": action_error,
+                        "status": "completed",
+                        "result": passed,
+                        "branch": "yes" if passed else "no",
+                        "branch_taken": next_branch,
+                        "target_value": str(target_val) if target_val is not None else None,
                         "finished_at": utcnow().isoformat(),
                     })
-                    run.status = "failed"
-                    run.error = f"Step '{step_name}' failed: {action_error}"
-                    run.current_step_id = None
-                    run.finished_at = utcnow()
-                    break
+                else:
+                    rule_template = _clean_optional_str(step.get("rule")) or ""
+                    missing_values = missing_template_values(rule_template, context)
+                    action_error = (
+                        "Missing workflow values: " + ", ".join(sorted(set(missing_values)))
+                        if missing_values
+                        else None
+                    )
+                    input_text = _condition_input_text(context, step_states, workflow_steps, step_id)
+                    branch: str | None = None
+                    if action_error is None:
+                        rendered_rule = render_template(rule_template, context)
+                        prompt = condition_prompt(rendered_rule, input_text)
+                        if rt is not None:
+                            run.context = context
+                            run.step_states = step_states
+                            run.updated_at = utcnow()
+                            flag_modified(run, "step_states")
+                            flag_modified(run, "context")
+                            await _commit_with_retry(db)
+                            try:
+                                reply_text, turn_error, _, _ = await _run_turn_to_completion(
+                                    db,
+                                    rt,
+                                    step,
+                                    prompt=prompt,
+                                    title=f"Workflow: {step_name}",
+                                    approval_mode="plan",
+                                    run=run,
+                                    context=context,
+                                )
+                                if turn_error is not None:
+                                    action_error = f"Condition evaluation failed: {turn_error}"
+                                else:
+                                    branch = parse_condition_answer(reply_text or "")
+                                    if branch is None:
+                                        action_error = "Condition could not decide Yes or No from the model reply."
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as e:
+                                action_error = f"Condition evaluation failed: {e}"
+                        else:
+                            branch = "yes" if input_text.strip() else "no"
+                        context.pop("active_thread_id", None)
+                        context.pop("active_turn_id", None)
+                        run.context = copy.deepcopy(context)
+                        flag_modified(run, "context")
+                        await _commit_with_retry(db)
 
-                passed = evaluate_condition(target_val, operator, expected)
-                next_branch = step.get("if_true") if passed else step.get("if_false")
+                    if action_error is not None or branch is None:
+                        err = action_error or "Condition could not decide Yes or No."
+                        step_states[step_id].update({
+                            "status": "failed",
+                            "error": err,
+                            "finished_at": utcnow().isoformat(),
+                        })
+                        run.status = "failed"
+                        run.error = f"Step '{step_name}' failed: {err}"
+                        run.current_step_id = None
+                        run.finished_at = utcnow()
+                        break
 
-                step_states[step_id].update({
-                    "status": "completed",
-                    "result": passed,
-                    "branch_taken": next_branch,
-                    "target_value": str(target_val) if target_val is not None else None,
-                    "finished_at": utcnow().isoformat(),
-                })
-
-                run.current_step_id = next_branch
-                if not run.current_step_id:
-                    run.status = "completed"
-                    run.finished_at = utcnow()
+                    passed = branch == "yes"
+                    port_name = "true" if passed else "false"
+                    branch_targets = _advance_next_step(run, context, step, port_name)
+                    next_branch = branch_targets[0] if branch_targets else None
+                    context.setdefault("steps", {})[step_id] = {
+                        "output": input_text,
+                        "status": "completed",
+                        "result": passed,
+                        "branch": branch,
+                    }
+                    step_states[step_id].update({
+                        "status": "completed",
+                        "result": passed,
+                        "branch": branch,
+                        "branch_taken": next_branch,
+                        "output": input_text,
+                        "finished_at": utcnow().isoformat(),
+                    })
 
             elif step_type == "approval":
                 prompt_template = step.get("prompt", "")
@@ -633,6 +985,7 @@ class WorkflowService:
                     break
                 prompt = render_template(prompt_template, context)
                 timeout_minutes = int(step.get("timeout_minutes", 60))
+                approval_edges = step_outgoing_edges(step)
 
                 run.status = "waiting_approval"
                 run.pending_approval = {
@@ -642,6 +995,7 @@ class WorkflowService:
                     "timeout_minutes": timeout_minutes,
                     "on_approve": step.get("on_approve"),
                     "on_reject": step.get("on_reject"),
+                    "edges": approval_edges,
                     "requested_at": utcnow().isoformat(),
                 }
                 step_states[step_id].update({
@@ -662,10 +1016,7 @@ class WorkflowService:
                     ),
                     "finished_at": utcnow().isoformat(),
                 })
-                run.current_step_id = step.get("next_step_id")
-                if not run.current_step_id:
-                    run.status = "completed"
-                    run.finished_at = utcnow()
+                _advance_next_step(run, context, step, "out")
 
             elif step_type == "end":
                 end_status = step.get("status", "completed")
@@ -684,16 +1035,24 @@ class WorkflowService:
                     run.current_step_id = None
                     break
                 message = render_template(message_template, context)
-                run.status = end_status
-                run.error = message if end_status == "failed" else None
-                run.finished_at = utcnow()
                 step_states[step_id].update({
                     "status": end_status,
                     "message": message,
                     "finished_at": utcnow().isoformat(),
                 })
-                run.current_step_id = None
-                break
+                if end_status == "failed":
+                    context.pop("_pending_steps", None)
+                    run.status = "failed"
+                    run.error = message
+                    run.finished_at = utcnow()
+                    run.current_step_id = None
+                    break
+                next_pending = _pop_pending_step(run, context)
+                if not next_pending:
+                    run.status = end_status
+                    run.error = None
+                    run.finished_at = utcnow()
+                    break
 
         if iteration >= max_iterations and run.status == "running":
             run.status = "failed"
@@ -759,6 +1118,13 @@ class WorkflowService:
                 await db.refresh(run)
                 return run
 
+        context = copy.deepcopy(run.context or {})
+        approval_step = {
+            "on_approve": pending.get("on_approve"),
+            "on_reject": pending.get("on_reject"),
+            "edges": pending.get("edges") or [],
+        }
+
         if decision == "approve":
             step_states.setdefault(step_id, {}).update({
                 "status": "approved",
@@ -766,18 +1132,19 @@ class WorkflowService:
                 "notes": notes,
                 "decided_at": utcnow().isoformat(),
             })
-            run.current_step_id = pending.get("on_approve")
             run.status = "running"
             run.pending_approval = None
             run.step_states = step_states
+            _advance_next_step(run, context, approval_step, "approve")
+            run.context = context
+            flag_modified(run, "context")
+            flag_modified(run, "step_states")
 
             if not run.current_step_id:
-                run.status = "completed"
-                run.finished_at = utcnow()
-                await db.commit()
+                await _commit_with_retry(db)
                 await db.refresh(run)
             else:
-                await db.commit()
+                await _commit_with_retry(db)
                 await WorkflowService.step_run(db, run.id, rt=rt)
                 await db.refresh(run)
 
@@ -788,22 +1155,33 @@ class WorkflowService:
                 "notes": notes,
                 "decided_at": utcnow().isoformat(),
             })
-            on_reject = pending.get("on_reject")
+            reject_targets = [
+                edge["target_step_id"]
+                for edge in step_outgoing_edges(approval_step)
+                if edge["port"] == "reject"
+            ]
             run.pending_approval = None
             run.step_states = step_states
 
-            if on_reject:
-                run.current_step_id = on_reject
+            if reject_targets:
                 run.status = "running"
-                await db.commit()
+                _advance_next_step(run, context, approval_step, "reject")
+                run.context = context
+                flag_modified(run, "context")
+                flag_modified(run, "step_states")
+                await _commit_with_retry(db)
                 await WorkflowService.step_run(db, run.id, rt=rt)
                 await db.refresh(run)
             else:
+                context.pop("_pending_steps", None)
+                run.context = context
+                flag_modified(run, "context")
+                flag_modified(run, "step_states")
                 run.status = "cancelled"
                 run.error = f"Workflow rejected at approval step '{pending.get('name', step_id)}'"
                 run.finished_at = utcnow()
                 run.current_step_id = None
-                await db.commit()
+                await _commit_with_retry(db)
                 await db.refresh(run)
         else:
             raise ValueError("Invalid decision; must be 'approve' or 'reject'")
@@ -1066,17 +1444,27 @@ class WorkflowService:
             prompt = f"System prompt:\n{render_template(system_prompt_template, context)}\n\nTask:\n{prompt}"
 
         if rt is not None and step_type in ("action", "llm", "agent"):
-            agent_id = step.get("agent_id") or 1
-            thread = await rt.create_thread(
-                agent_id=agent_id,
-                title=f"Workflow Step Test: {step_name}",
+            from app.services.thread_runtime import (
+                AgentArchived,
+                EngineModelInvalid,
+                UnknownAgent,
+                UnknownProvider,
             )
+
+            try:
+                thread = await _create_step_thread(
+                    rt, step, title=f"Workflow Step Test: {step_name}"
+                )
+            except (UnknownProvider, EngineModelInvalid, UnknownAgent, AgentArchived) as exc:
+                raise ValueError(str(exc)) from None
+            thread_id = thread.id
             turn = await rt.send_turn(
-                thread.id,
+                thread_id,
                 prompt,
                 approval_mode=step.get("approval_mode", "ask"),
                 team_origin="workflow",
             )
+            turn_id = turn.id
             max_wait = 180
             waited = 0.0
             poll_interval = 0.5
@@ -1086,34 +1474,95 @@ class WorkflowService:
                 waited += poll_interval
                 await release_snapshot(db)
                 db.expire_all()
-                turn_row = await db.scalar(select(Turn).where(Turn.id == turn.id))
+                turn_row = await db.scalar(select(Turn).where(Turn.id == turn_id))
                 if turn_row and turn_row.status != "running":
                     output_text = turn_row.result or (turn_row.error if turn_row.status == "failed" else "Completed.")
                     return {
                         "step_id": step_id,
                         "status": turn_row.status,
                         "output": output_text,
-                        "thread_id": thread.id,
-                        "turn_id": turn.id,
+                        "thread_id": thread_id,
+                        "turn_id": turn_id,
                     }
             return {
                 "step_id": step_id,
                 "status": "timeout",
-                "output": f"Step turn {turn.id} timed out.",
-                "thread_id": thread.id,
-                "turn_id": turn.id,
+                "output": f"Step turn {turn_id} timed out.",
+                "thread_id": thread_id,
+                "turn_id": turn_id,
             }
         elif step_type == "condition":
-            target_path = step.get("target", "")
-            target_val = resolve_context_target(context, target_path)
-            operator = step.get("operator", "contains")
-            expected = step.get("value", "")
-            passed = evaluate_condition(target_val, operator, expected)
+            if _is_legacy_condition(step):
+                target_path = step.get("target", "")
+                target_val = resolve_context_target(context, target_path)
+                operator = step.get("operator", "contains")
+                expected = step.get("value", "")
+                passed = evaluate_condition(target_val, operator, expected)
+                return {
+                    "step_id": step_id,
+                    "status": "completed",
+                    "result": passed,
+                    "branch": "yes" if passed else "no",
+                    "output": f"Condition evaluated to: {'Yes' if passed else 'No'}",
+                }
+            rule_template = _clean_optional_str(step.get("rule")) or ""
+            missing_rule = missing_template_values(rule_template, context)
+            if missing_rule:
+                raise ValueError("Missing workflow values: " + ", ".join(sorted(set(missing_rule))))
+            input_text = _condition_input_text(context, {}, workflow.steps or [], step_id)
+            prompt = condition_prompt(render_template(rule_template, context), input_text)
+            if rt is not None:
+                from app.services.thread_runtime import (
+                    AgentArchived,
+                    EngineModelInvalid,
+                    UnknownAgent,
+                    UnknownProvider,
+                )
+
+                try:
+                    reply_text, turn_error, thread_id, turn_id = await _run_turn_to_completion(
+                        db,
+                        rt,
+                        step,
+                        prompt=prompt,
+                        title=f"Workflow Step Test: {step_name}",
+                        approval_mode="plan",
+                    )
+                except (UnknownProvider, EngineModelInvalid, UnknownAgent, AgentArchived) as exc:
+                    raise ValueError(str(exc)) from None
+                if turn_error is not None:
+                    return {
+                        "step_id": step_id,
+                        "status": "failed",
+                        "output": turn_error,
+                        "thread_id": thread_id,
+                        "turn_id": turn_id,
+                    }
+                branch = parse_condition_answer(reply_text or "")
+                if branch is None:
+                    return {
+                        "step_id": step_id,
+                        "status": "failed",
+                        "output": "Condition could not decide Yes or No from the model reply.",
+                        "thread_id": thread_id,
+                        "turn_id": turn_id,
+                    }
+                return {
+                    "step_id": step_id,
+                    "status": "completed",
+                    "result": branch == "yes",
+                    "branch": branch,
+                    "output": input_text or f"Condition decided: {branch.capitalize()}",
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                }
+            branch = "yes" if input_text.strip() else "no"
             return {
                 "step_id": step_id,
                 "status": "completed",
-                "result": passed,
-                "output": f"Condition evaluated to: {passed}",
+                "result": branch == "yes",
+                "branch": branch,
+                "output": input_text or f"Condition decided: {branch.capitalize()}",
             }
         elif step_type == "trigger":
             return {

@@ -7,7 +7,7 @@ import { appPairLink, appServerOrigin } from "@/lib/app-link";
 import { auth } from "@/lib/auth";
 import { encodeQr, qrSvgPath } from "@/lib/qr";
 import { codeAccess, deviceAccess, PAIRING_CHOICES, type PairingScope } from "@/lib/access-label";
-import type { Device, PairingCode } from "@/lib/session";
+import type { Device, PairingCode, PhoneAccess } from "@/lib/session";
 import { useSession } from "./AuthGate";
 import { Button } from "@/components/ui/Button";
 import { Input, Select } from "@/components/ui/Input";
@@ -93,6 +93,95 @@ function OpenCode({ code, onDone }: { code: PairingCode; onDone: () => void }) {
   );
 }
 
+// The desktop app has no address a phone can open in a browser: it pairs the phone app only.
+const PHONE_SCOPES: PairingScope[] = ["chat", "files", "manage"];
+
+function PhoneCode({ code, server, onDone }: { code: PairingCode; server: string; onDone: () => void }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const left = Math.max(0, Math.round((new Date(code.expires_at).getTime() - now) / 1000));
+  return (
+    <div className="space-y-3 rounded-md border border-line p-4" aria-live="polite">
+      {left > 0 ? (
+        <>
+          <p className="text-sm">In the phone app, scan this code, or type the address <span className="break-all font-mono text-xs">{server}</span> and the pairing code.</p>
+          <div className="flex flex-wrap items-center gap-4">
+            <QrCode text={appPairLink(server, code.display_code)} label="Phone app pairing QR code" testId="app-pairing-qr" />
+            <div>
+              <p className="font-mono text-2xl font-semibold tracking-widest" data-testid="pairing-code">{code.display_code}</p>
+              <p className="text-xs text-muted">{codeAccess(code.scope)} · works once · {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} left</p>
+            </div>
+          </div>
+        </>
+      ) : (
+        <p className="text-sm text-muted">That code has expired.</p>
+      )}
+      <Button type="button" onClick={onDone}>Done</Button>
+    </div>
+  );
+}
+
+const REMOTE_PROBLEMS = {
+  port_unavailable: "Another program is using a port that away-from-home access needs.",
+  tailscale_missing: "Tailscale was not found. Install it on this computer and on the phone, and sign in to both.",
+  tailscale_signed_out: "Tailscale is not connected. Open it on this computer and sign in.",
+  tailscale_failed: "Tailscale could not serve the address. Check that HTTPS certificates are turned on in your Tailscale admin console (DNS page).",
+};
+
+const RELAY_PROBLEMS = {
+  relay_signed_out: "Sign in to your app account to use the relay.",
+  relay_unreachable: "Could not reach the relay. It will keep trying.",
+};
+
+type PhoneChange = Parameters<typeof auth.setPhoneAccess>[0];
+
+function PhoneSwitch({ phone, busy, onChange }: { phone: PhoneAccess; busy: boolean; onChange: (changes: PhoneChange) => void }) {
+  return (
+    <div className="space-y-2" data-testid="phone-access">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <p className="text-sm font-medium">Phone access is {phone.enabled ? "on" : "off"}</p>
+          <p className="text-xs text-muted">Lets the Suparagent phone app reach this computer over your local network.</p>
+        </div>
+        <Button type="button" disabled={busy} onClick={() => onChange({ enabled: !phone.enabled })}>
+          {phone.enabled ? "Turn off phone access" : "Turn on phone access"}
+        </Button>
+      </div>
+      {phone.error === "no_network" && <Banner tone="danger">No local network was found. Connect this computer to Wi-Fi or Ethernet, then reopen this page. A VPN can also hide the network.</Banner>}
+      {phone.error === "port_unavailable" && <Banner tone="danger">Another program is using the port phone access needs. Close it, then turn phone access off and on.</Banner>}
+      {phone.url && (
+        <p className="text-xs text-muted">
+          Listening at <span className="font-mono">{phone.url}</span>. This connection is not encrypted, so use a network you trust. Keep this app open. A paired phone can send messages to your agents and allow the actions they ask to run on this computer.
+        </p>
+      )}
+      {phone.enabled && (
+        <div className="space-y-2">
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-1" checked={phone.keep_awake} disabled={busy} onChange={(e) => onChange({ keep_awake: e.target.checked })} />
+            <span>Keep this computer awake<span className="block text-xs text-muted">Stops it going to sleep by itself. The screen can still turn off, and closing a laptop lid still sleeps it.</span></span>
+          </label>
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-1" checked={phone.remote} disabled={busy} onChange={(e) => onChange({ remote: e.target.checked })} />
+            <span>Use it away from home with Tailscale<span className="block text-xs text-muted">Adds an encrypted address that only devices on your Tailscale network can reach.</span></span>
+          </label>
+          {phone.remote_error && <Banner tone="danger">{REMOTE_PROBLEMS[phone.remote_error]}</Banner>}
+          {phone.remote_url && <p className="text-xs text-muted">Away-from-home address: <span className="break-all font-mono">{phone.remote_url}</span>. New pairing codes use it, so the phone needs Tailscale turned on.</p>}
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" className="mt-1" checked={phone.relay} disabled={busy} onChange={(e) => onChange({ relay: e.target.checked })} />
+            <span>Use it from anywhere through the Suparagent relay<span className="block text-xs text-muted">Nothing to set up. Messages and files pass through suparagent.ai, which can read them in transit and does not store them.</span></span>
+          </label>
+          {phone.relay_error && <Banner tone="danger">{RELAY_PROBLEMS[phone.relay_error]}</Banner>}
+          {phone.relay && !phone.relay_url && !phone.relay_error && <p className="text-xs text-muted">Connecting to the relay…</p>}
+          {phone.relay_url && <p className="text-xs text-muted">Relay address: <span className="break-all font-mono">{phone.relay_url}</span>{phone.remote_url ? "" : ". New pairing codes use it."}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Signed-in browsers and paired devices: pair a new one, see and revoke them (docs/AUTH.md).
 export function DevicesSection() {
   const { session } = useSession();
@@ -105,7 +194,35 @@ export function DevicesSection() {
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<number | null>(null);
 
-  const admin = session !== null && session.kind !== "desktop" && session.scopes.includes("admin");
+  const desktop = session?.kind === "desktop";
+  const admin = session !== null && session.scopes.includes("admin");
+  const [phone, setPhone] = useState<PhoneAccess | null>(null);
+  // An address that also works away from home wins; of the two, Tailscale keeps traffic between your own devices.
+  const phoneUrl = phone?.remote_url ?? phone?.relay_url ?? phone?.url;
+
+  useEffect(() => {
+    if (desktop) auth.phoneAccess().then(setPhone, () => setError("Could not check phone access."));
+  }, [desktop]);
+
+  const connecting = phone?.relay && phone.enabled && !phone.relay_url;
+  useEffect(() => {
+    if (!connecting) return;
+    const timer = setInterval(() => void auth.phoneAccess().then(setPhone, () => {}), 2000);
+    return () => clearInterval(timer);
+  }, [connecting]);
+
+  const switchPhone = async (changes: PhoneChange) => {
+    setBusy(true);
+    setError(null);
+    setCode(null);
+    try {
+      setPhone(await auth.setPhoneAccess(changes));
+    } catch (err) {
+      setError(err instanceof ApiError ? `Could not change phone access. ${err.message}` : "Could not change phone access.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const load = useCallback(async () => {
     try {
@@ -121,7 +238,7 @@ export function DevicesSection() {
     if (admin) void load();
   }, [admin, load]);
 
-  if (!session || session.kind === "desktop") return null;
+  if (!session) return null;
 
   const create = async () => {
     setBusy(true);
@@ -167,24 +284,27 @@ export function DevicesSection() {
         <h3 id="devices-heading" className="font-semibold">Devices</h3>
         {session.kind === "browser" && <Button type="button" onClick={signOut}>Sign out</Button>}
       </div>
-      <p className="text-xs text-muted">
+      {phone && <PhoneSwitch phone={phone} busy={busy} onChange={switchPhone} />}
+      {!desktop && <p className="text-xs text-muted">
         {session.kind === "loopback"
           ? "This request is trusted because it comes from this machine (LOOPBACK_TRUST)."
           : `Signed in as ${session.label ?? "this browser"} · ${deviceAccess(session.scopes)}.`}
-      </p>
+      </p>}
       {error && <Banner tone="danger">{error}</Banner>}
       {admin && (
         <>
-          {code ? (
+          {desktop && !phoneUrl ? null : code && phoneUrl ? (
+            <PhoneCode code={code} server={phoneUrl} onDone={() => { setCode(null); void load(); }} />
+          ) : code ? (
             <OpenCode code={code} onDone={() => { setCode(null); void load(); }} />
           ) : (
             <div className="space-y-3">
-              <p className="text-sm text-muted">Pair a phone, tablet or another browser with a one-time code.</p>
+              <p className="text-sm text-muted">{desktop ? "Pair the phone app with a one-time code." : "Pair a phone, tablet or another browser with a one-time code."}</p>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
                   <label htmlFor="pair-scope" className="block text-sm font-medium">Access</label>
                   <Select id="pair-scope" value={scope} onChange={(e) => setScope(e.target.value as PairingScope)}>
-                    {PAIRING_CHOICES.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+                    {PAIRING_CHOICES.filter((choice) => !desktop || PHONE_SCOPES.includes(choice.value)).map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
                   </Select>
                 </div>
                 <div className="space-y-1">

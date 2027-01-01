@@ -203,7 +203,8 @@ details](backend/README.md#scheduling) and [environment settings](backend/.env.e
   [docs/AUTH.md](docs/AUTH.md#hosted-workspace-grants)).
 - Team delegation is new; lead agents need to use Claude or Codex.
 - The phone app has been tried on an Android emulator and an Android phone, not
-  on iOS. It has no push notifications or store release.
+  on iOS. It has no store release, and its opt-in alerts have not been tried on
+  a real phone.
 - Docker computers, browser tools, and the macOS native desktop preview are
   experimental and opt-in.
 - Desktop installers are unsigned and have limited platform verification. See

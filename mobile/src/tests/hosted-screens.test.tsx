@@ -16,13 +16,16 @@ let mockSaved: { token: string; email: string; expiresAt: string } | null = null
 const mockStartEmail = jest.fn();
 const mockClearAccount = jest.fn(async () => undefined);
 
+const mockGoogle = jest.fn();
+let mockGoogleAvailable = true;
+jest.mock('@/lib/google-sign-in', () => ({ googleAvailable: () => mockGoogleAvailable }));
 jest.mock('expo-router', () => ({
   useRouter: () => ({ push: mockPush, back: jest.fn() }),
   useLocalSearchParams: () => ({}),
 }));
 jest.mock('@/lib/use-server-check', () => ({ useServerCheck: () => 'idle' }));
 jest.mock('@/lib/auth-context', () => ({
-  useAuth: () => ({ state: mockState, notice: null, pair: jest.fn(), hostedSignIn: mockHostedSignIn, hostedContinue: mockHostedContinue, hostedSetFiles: (enabled: boolean) => mockHostedSetFiles(enabled), signOut: mockSignOut }),
+  useAuth: () => ({ state: mockState, notice: null, pair: jest.fn(), hostedSignIn: mockHostedSignIn, hostedGoogleSignIn: (args: unknown) => mockGoogle(args), hostedContinue: mockHostedContinue, hostedSetFiles: (enabled: boolean) => mockHostedSetFiles(enabled), signOut: mockSignOut }),
 }));
 jest.mock('@/lib/hosted-credentials', () => ({
   loadHostedAccount: async () => mockSaved,
@@ -55,7 +58,7 @@ describe('Pair', () => {
   it('offers the hosted workspace first and the server pairing as the other way', async () => {
     await render(<Pair />);
     expect(screen.getByText('Use my hosted workspace')).toBeTruthy();
-    expect(screen.getByText('or connect to a server you run')).toBeTruthy();
+    expect(screen.getByText('or connect to your computer or server')).toBeTruthy();
     await fireEvent.press(screen.getByRole('button', { name: 'Connect to my hosted workspace' }));
     expect(mockPush).toHaveBeenCalledWith('/hosted');
     // The server pairing is unchanged.
@@ -73,7 +76,7 @@ describe('HostedSignIn', () => {
     await fireEvent.changeText(screen.getByPlaceholderText('you@example.com'), 'not an email');
     expect(screen.getByText('Enter the email address of your account.')).toBeTruthy();
     expect(mockStartEmail).not.toHaveBeenCalled();
-    expect(screen.getByText(/paid plan/)).toBeTruthy();
+    expect(screen.getByText(/your own Boat or Muapi key/)).toBeTruthy();
     expect(screen.getByText(/not copied/)).toBeTruthy();
   });
 
@@ -292,5 +295,31 @@ describe('Settings of a hosted phone', () => {
     expect(screen.getByText('Server address')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Sign out and forget this server' })).toBeTruthy();
     expect(screen.queryByText(/Connected phones/)).toBeNull();
+  });
+});
+
+describe('Continue with Google', () => {
+  beforeEach(() => {
+    mockGoogle.mockReset();
+    mockGoogleAvailable = true;
+  });
+
+  it('starts the Google sign-in', async () => {
+    mockGoogle.mockResolvedValue(null);
+    await render(<HostedSignIn />);
+    await flush();
+    await fireEvent.press(screen.getByRole('button', { name: 'Continue with Google' }));
+    await flush();
+    expect(mockGoogle).toHaveBeenCalledTimes(1);
+    expect(screen.getByPlaceholderText('you@example.com')).toBeTruthy();
+  });
+
+  it('is off in Expo Go, and says why', async () => {
+    mockGoogleAvailable = false;
+    await render(<HostedSignIn />);
+    await flush();
+    await fireEvent.press(screen.getByRole('button', { name: 'Continue with Google' }));
+    expect(mockGoogle).not.toHaveBeenCalled();
+    expect(screen.getByText(/needs the installed app/)).toBeTruthy();
   });
 });

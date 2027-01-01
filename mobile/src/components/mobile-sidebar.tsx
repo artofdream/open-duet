@@ -19,6 +19,8 @@ import { Text } from '@/components/text';
 import { type Agent } from '@/lib/agents';
 import type { Thread } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
+import { storeGeneration } from '@/lib/local-store';
+import { readSavedList, saveList } from '@/lib/offline-cache';
 import { useUserProfile } from '@/lib/user-profile';
 import { identityColor, ON_IDENTITY } from '@/lib/identity';
 import { serverLabel } from '@/lib/server-url';
@@ -55,14 +57,17 @@ export function MobileSidebar({ visible, onClose, activeThreadId, onNewChat, onS
   useEffect(() => {
     if (!visible || !api) return;
     let cancelled = false;
+    const generation = storeGeneration();
     void Promise.all([
-      api.listThreads().catch(() => []),
-      api.listAgents().catch(() => []),
+      api.listThreads().catch(() => null),
+      api.listAgents().catch(() => null),
     ]).then(([threadList, agentList]) => {
-      if (!cancelled) {
-        setThreads(threadList);
-        setAgents(agentList);
-      }
+      if (cancelled) return;
+      // What could not be read comes from the copy kept on the phone.
+      const saved = threadList && agentList ? null : readSavedList();
+      setThreads(threadList ?? saved?.threads ?? []);
+      setAgents(agentList ?? saved?.agents ?? []);
+      if (threadList) saveList({ threads: threadList, agents: agentList ?? saved?.agents ?? [] }, generation);
     });
     return () => {
       cancelled = true;

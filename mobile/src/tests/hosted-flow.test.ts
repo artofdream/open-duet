@@ -57,7 +57,7 @@ describe('waitForWorkspace', () => {
   });
 
   it('never wakes, polls or retries a blocked state', async () => {
-    for (const state of ['plan_required', 'usage_limit', 'plan_ended', 'needs_provider', 'error'] as const) {
+    for (const state of ['plan_required', 'usage_limit', 'plan_ended', 'needs_provider'] as const) {
       const f = fakeApi([ws(state)]);
       const c = clock();
       expect((await waitForWorkspace(f.api, TOKEN, { wake: true, sleep: c.sleep })).availability).toBe(state);
@@ -65,6 +65,20 @@ describe('waitForWorkspace', () => {
       expect(f.status).toHaveBeenCalledTimes(1);
       expect(c.waits).toEqual([]);
     }
+  });
+
+  it('tries a failed start once more when asked to wake, and not when only looking', async () => {
+    const f = fakeApi([ws('error'), ws('ready')]);
+    expect((await waitForWorkspace(f.api, TOKEN, { wake: true, sleep: clock().sleep })).availability).toBe('ready');
+    expect(f.wake).toHaveBeenCalledTimes(1);
+
+    const looking = fakeApi([ws('error')]);
+    expect((await waitForWorkspace(looking.api, TOKEN, { wake: false, sleep: clock().sleep })).availability).toBe('error');
+    expect(looking.wake).not.toHaveBeenCalled();
+
+    const still = fakeApi([ws('error')], { wake: jest.fn(async () => ws('error')) });
+    expect((await waitForWorkspace(still.api, TOKEN, { wake: true, sleep: clock().sleep })).availability).toBe('error');
+    expect(still.wake).toHaveBeenCalledTimes(1);
   });
 
   it('reads the service’s 402 on a status read as a blocked state, without waking or polling', async () => {

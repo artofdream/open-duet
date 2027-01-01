@@ -37,6 +37,7 @@ ROUTINE_TABLES = {
 }
 NEEDS_YOU_TABLES = {"needs_you_state"}
 NOTICE_TABLES = {"team_notice"}
+PUSH_TABLES = {"push_device"}
 PLANNER_TABLES = {"work_board", "work_column", "work_item"}
 WORK_EXECUTION_TABLES = {"work_item_run", "work_item_event"}
 COMMUNITY_MCP_TABLES = {"community_mcp_connection", "community_mcp_tool_grant"}
@@ -126,9 +127,14 @@ def test_every_table_is_covered_by_one_of_the_snapshots():
         | INBOX_TABLES
         | KNOWLEDGE_TABLES
         | MEETING_TABLES
+        | PUSH_TABLES
     )
     assert covered_tables == set(Base.metadata.tables)
     assert not original_tables() & F04_TABLES
+
+
+def test_push_tables_compile_to_their_reviewed_postgres_schema():
+    assert postgres_ddl(PUSH_TABLES) == snapshot_text(HERE / "postgres_schema_push.sql")
 
 
 def test_settings_tables_compile_to_their_reviewed_postgres_schema():

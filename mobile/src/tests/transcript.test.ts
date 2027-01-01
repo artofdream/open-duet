@@ -1,5 +1,5 @@
 import type { ThreadEvent } from '@/lib/api';
-import { applyEvent, applyEvents, emptyTranscript, pendingApprovals } from '@/lib/transcript';
+import { applyEvent, applyEvents, continuableKey, emptyTranscript, pendingApprovals } from '@/lib/transcript';
 
 const ev = (seq: number, type: string, data: Record<string, unknown> = {}, turn_id: number | null = 1): ThreadEvent => ({ seq, type, turn_id, data });
 const typing = (text: string, mode = 'append'): ThreadEvent => ({ type: 'text.delta', turn_id: 1, data: { text, mode } });
@@ -118,5 +118,54 @@ describe('transcript', () => {
     const odd = { seq: 1, type: 'assistant.message', data: null } as unknown as ThreadEvent;
     const t = applyEvent(emptyTranscript(), odd);
     expect(t.items[0]).toMatchObject({ kind: 'assistant', text: '' });
+  });
+});
+
+describe('cards and team changes', () => {
+  const event = (seq: number, type: string, data: Record<string, unknown>) => ({ seq, type, turn_id: 1, data });
+  const items = (...events: ReturnType<typeof event>[]) => applyEvents(emptyTranscript(), events).items;
+
+  it('draws every newer event as something other than "cannot show"', () => {
+    const drawn = items(
+      event(1, 'turn.steered', { text: 'also this' }),
+      event(2, 'signin.requested', { request_id: 'a', host: 'example.com', agent_name: 'Scout' }),
+      event(3, 'app.connection.requested', { request_id: 'b', app: 'google_calendar', agent_name: 'Scout' }),
+      event(4, 'setting.requested', { request_id: 'c', setting: 'gmail_drafts' }),
+      event(5, 'card.check_back', { id: 'd', status: 'pending', due_at: '2026-12-30T09:00:00Z', note: 'Look again' }),
+      event(6, 'card.auto_continue', { id: 'e', status: 'continued', n: 1, cap: 3 }),
+      event(7, 'page.shown', { page_id: 'f', title: 'Report', html: '<p>x</p>' }),
+      event(8, 'data.shown', { card_id: 'g', kind: 'chart', title: 'Sales' }),
+      event(9, 'engine.notice', { text: 'No data tools this turn.' }),
+      event(10, 'thread.engine_changed', { from: 'claude', to: 'codex' }),
+    );
+    expect(drawn.map((item) => item.kind)).toEqual(['user', ...Array(9).fill('card')]);
+  });
+
+  it('replaces a card in place when a newer event has the same id', () => {
+    const drawn = items(event(1, 'card.check_back', { id: 'd', status: 'pending', note: 'n' }), event(2, 'card.check_back', { id: 'd', status: 'cancelled', note: 'n' }));
+    expect(drawn).toHaveLength(1);
+    expect(drawn[0]).toMatchObject({ key: 'e1', title: 'Check-back cancelled' });
+  });
+
+  it('follows a team change from proposal to decision, ignoring an older revision', () => {
+    const plan = { operations: [{ op: 'create', name: 'Scout', instructions: 'Find leads', share_workspace: true }] };
+    const proposed = event(1, 'team.setup.proposed', { request_id: 'r', version: 2, plan });
+    const stale = event(2, 'team.setup.proposed', { request_id: 'r', version: 1, plan });
+    expect(items(proposed, stale)).toEqual([expect.objectContaining({ kind: 'team_setup', version: 2, status: 'pending' })]);
+    expect(items(proposed, event(3, 'team.setup.dismissed', { request_id: 'r', version: 2 }))[0]).toMatchObject({ status: 'rejected' });
+    expect(items(proposed, event(3, 'team.setup.applied', { request_id: 'r', results: [] }))[0]).toMatchObject({ status: 'applied' });
+  });
+
+  it('does not offer a plan it can only partly read', () => {
+    const plan = { operations: [{ op: 'create', name: 'Scout' }, { op: 'delete', agent_id: 4 }] };
+    expect(items(event(1, 'team.setup.proposed', { request_id: 'r', version: 1, plan }))[0].kind).toBe('unsupported');
+  });
+
+  it('offers Continue only on a last, idle line stopped for a reason a retry can get past', () => {
+    const failed = (code: string) => [event(1, 'turn.started', { prompt_text: 'go' }), event(2, 'turn.failed', { error_code: code })];
+    const key = (events: ReturnType<typeof event>[]) => continuableKey(applyEvents(emptyTranscript(), events));
+    expect(key(failed('timeout'))).toBe('e2');
+    expect(key(failed('engine_signed_out'))).toBeNull();
+    expect(key([...failed('timeout'), event(3, 'turn.started', { prompt_text: 'again' })])).toBeNull();
   });
 });

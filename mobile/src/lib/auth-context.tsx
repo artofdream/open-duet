@@ -3,9 +3,11 @@ import { Platform } from 'react-native';
 
 import { clearCredentials, loadCredentials, saveCredentials, type Credentials } from './credentials';
 import { deviceLabel } from './device-label';
+import { askGoogle } from './google-sign-in';
 import { createHostedApi, HOSTED_ORIGIN, HostedError, type Platform as HostedPlatform, type Workspace } from './hosted';
 import { clearHostedAccount, installId, loadHostedAccount, saveHostedAccount } from './hosted-credentials';
 import { connectWorkspace, recoverWorkspaceToken } from './hosted-flow';
+import { clearStored } from './local-store';
 import { pairDevice, readSession, signOutOnServer } from './pairing-api';
 import { normalizeServerUrl } from './server-url';
 
@@ -30,6 +32,8 @@ type AuthValue = {
   pair: (args: { server: string; code: string }) => Promise<void>;
   /** Proves the emailed code, then gets this phone its own workspace token, waking the workspace if it sleeps. */
   hostedSignIn: (args: { email: string; code: string; onUpdate?: (workspace: Workspace) => void }) => Promise<HostedResult>;
+  /** The same sign-in through Google. Null when the person closed the browser. */
+  hostedGoogleSignIn: (args: { onUpdate?: (workspace: Workspace) => void }) => Promise<HostedResult | null>;
   /** Carries on a sign-in that stopped because the workspace was not ready, using the account session kept so far. */
   hostedContinue: (args: { onUpdate?: (workspace: Workspace) => void }) => Promise<HostedResult>;
   /** Hosted only: swaps this phone's workspace token for one with or without file access. Needs a running workspace. */
@@ -77,6 +81,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const recovering = useRef(false);
   const lastRecovery = useRef(0);
   const hosted = useMemo(() => createHostedApi(), []);
+
+  // Saved conversations and unsent messages go with the sign-in, however it ended.
+  useEffect(() => {
+    if (state.status === 'unpaired') clearStored();
+  }, [state.status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -167,6 +176,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [hosted, connect],
   );
 
+  const hostedGoogleSignIn = useCallback(
+    async ({ onUpdate }: { onUpdate?: (workspace: Workspace) => void }): Promise<HostedResult | null> => {
+      const answer = await askGoogle(hosted.googleStartUrl);
+      if (!answer) return null;
+      const session = await hosted.exchangeGoogle({ ...answer, deviceId: await installId(), label: deviceLabel(), platform: hostedPlatform() });
+      await saveHostedAccount({ token: session.token, email: session.email, expiresAt: session.expiresAt });
+      return connect(session.email, session.token, onUpdate);
+    },
+    [hosted, connect],
+  );
+
   const hostedContinue = useCallback(
     async ({ onUpdate }: { onUpdate?: (workspace: Workspace) => void }): Promise<HostedResult> => {
       const account = await loadHostedAccount();
@@ -243,8 +263,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const dismissWelcome = useCallback(() => setWelcome(false), []);
 
   const value = useMemo(
-    () => ({ state, notice, welcome, dismissWelcome, pair, hostedSignIn, hostedContinue, hostedSetFiles, hostedEnded, signOut, revoked }),
-    [state, notice, welcome, dismissWelcome, pair, hostedSignIn, hostedContinue, hostedSetFiles, hostedEnded, signOut, revoked],
+    () => ({ state, notice, welcome, dismissWelcome, pair, hostedSignIn, hostedGoogleSignIn, hostedContinue, hostedSetFiles, hostedEnded, signOut, revoked }),
+    [state, notice, welcome, dismissWelcome, pair, hostedSignIn, hostedGoogleSignIn, hostedContinue, hostedSetFiles, hostedEnded, signOut, revoked],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

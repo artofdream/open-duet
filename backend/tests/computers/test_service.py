@@ -304,3 +304,13 @@ async def test_boat_still_refuses_resource_settings(service, agent, monkeypatch)
     monkeypatch.setattr(service_module.profile, "active", lambda: True)
     with pytest.raises(ValueError, match="managed by the provider"):
         await service.create_for_agent(agent, workspace=None, provider="boat", memory_mb=4096)
+
+
+def test_the_create_request_takes_every_provider_the_service_has():
+    from typing import get_args
+
+    from app.computers.provider import CLOUD_PROVIDERS
+    from app.schemas.computer import ComputerCreateRequest, ComputerProviderKey
+
+    assert set(get_args(ComputerProviderKey)) == {"docker", "vps", *CLOUD_PROVIDERS}
+    assert ComputerCreateRequest(provider="muapi", memory_mb=4096).provider == "muapi"

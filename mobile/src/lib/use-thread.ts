@@ -1,15 +1,18 @@
-import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 
 import { describeApiError, type Thread, type ThreadEvent } from './api';
 import { attachmentProblem, MAX_ATTACHMENTS, type Attachment } from './attachments';
 import { useAuth } from './auth-context';
+import { storeGeneration } from './local-store';
+import { readSavedThread, saveThread } from './offline-cache';
 import { useRevoked } from './use-revoked';
 import { useWorkspace } from './workspace-context';
 import { pickFiles, pickPhotos } from './pick-attachments';
 import { followThread, type Connection } from './sse';
 import { applyEvents, emptyTranscript } from './transcript';
 import { useApi } from './use-api';
+import { useOutbox } from './use-outbox';
 
 // Events are applied in small batches: opening a long conversation replays every stored event.
 const FLUSH_MS = 40;
@@ -32,6 +35,12 @@ export function useThread(threadId: number | null) {
   const server = state.status === 'paired' ? state.server : null;
   const token = state.status === 'paired' ? state.token : null;
 
+  // Read when the conversation opens; shown until the stream has caught up.
+  const saved = useMemo(() => (threadId ? readSavedThread(threadId) : null), [threadId]);
+  const loadError = useRef<string | null>(null);
+  // A conversation opened while offline is read again once the server answers.
+  const missing = thread === null && (connection === 'live' || connection === 'polling');
+
   // The conversation's title and how many events it has, so the screen knows when it has caught up.
   useEffect(() => {
     if (!api || !threadId) return;
@@ -39,15 +48,20 @@ export function useThread(threadId: number | null) {
     api
       .getThread(threadId)
       .then((detail) => {
-        if (!cancelled) setThread(detail);
+        if (cancelled) return;
+        setThread(detail);
+        const earlier = loadError.current;
+        if (earlier) setError((current) => (current === earlier ? null : current));
       })
       .catch((err) => {
-        if (!cancelled) setError(describeApiError(err));
+        if (cancelled) return;
+        loadError.current = describeApiError(err);
+        setError(loadError.current);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, threadId]);
+  }, [api, threadId, restart, missing]);
 
   // Follow the stream; start over when the app comes back to the foreground, since the OS may have
   // closed the connection while it was away.
@@ -87,21 +101,6 @@ export function useThread(threadId: number | null) {
     });
     return () => subscription.remove();
   }, []);
-
-  const send = useCallback(
-    async (text: string, attachmentIds: string[] = []): Promise<boolean> => {
-      if (!api || !threadId) return false;
-      try {
-        await api.sendTurn(threadId, text, attachmentIds);
-        setError(null);
-        return true;
-      } catch (err) {
-        setError(describeApiError(err));
-        return false;
-      }
-    },
-    [api, threadId],
-  );
 
   // Opens a picker and uploads what was chosen. Files that are refused are named; the rest still attach.
   const attach = useCallback(
@@ -159,6 +158,19 @@ export function useThread(threadId: number | null) {
     [api, threadId],
   );
 
+  const decideTeamSetup = useCallback(
+    async (requestId: string, version: number, decision: 'approve' | 'decline'): Promise<string | null> => {
+      if (!api) return 'Could not reach your server.';
+      try {
+        await api.decideTeamSetup(requestId, version, decision);
+        return null;
+      } catch (err) {
+        return describeApiError(err);
+      }
+    },
+    [api],
+  );
+
   const updateModel = useCallback(
     async (options: { model?: string | null; effort?: string | null }): Promise<boolean> => {
       if (!api || !threadId) return false;
@@ -177,9 +189,25 @@ export function useThread(threadId: number | null) {
 
   const loaded = threadId ? (thread !== null && transcript.lastSeq >= thread.last_seq) : true;
 
+  const { outbox, send, retry, discard } = useOutbox({ api, threadId, connection, loaded, transcript, setError });
+
+  useEffect(() => {
+    if (!threadId || !thread || thread.id !== threadId || !loaded || transcript.items.length === 0) return;
+    const generation = storeGeneration();
+    const timer = setTimeout(() => saveThread({ thread, items: transcript.items }, generation), 500);
+    return () => clearTimeout(timer);
+  }, [threadId, thread, loaded, transcript.items]);
+
+  const fromSaved = !loaded && saved !== null;
+
   return {
-    transcript: threadId ? transcript : emptyTranscript(),
-    thread,
+    transcript: !threadId ? emptyTranscript() : fromSaved ? { ...transcript, items: saved.items, typing: null } : transcript,
+    /** True while what is shown is the copy kept on the phone. */
+    fromSaved,
+    outbox,
+    retrySend: retry,
+    discardSend: discard,
+    thread: thread ?? saved?.thread ?? null,
     setThread,
     connection: threadId ? connection : 'connected',
     error,
@@ -190,6 +218,7 @@ export function useThread(threadId: number | null) {
     attachmentSource,
     stop,
     answerApproval,
+    decideTeamSetup,
     updateModel,
   };
 }

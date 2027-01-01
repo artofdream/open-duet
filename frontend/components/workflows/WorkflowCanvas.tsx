@@ -61,9 +61,29 @@ import {
   type WorkflowRun,
   type WorkflowStep,
 } from "@/lib/api";
-import { buildWorkflowRunInput, workflowInputKeys } from "@/lib/workflow-canvas";
+import {
+  addStepEdge,
+  buildWorkflowModelGroups,
+  buildWorkflowRunInput,
+  decodeWorkflowModelKey,
+  defaultWorkflowModelSelection,
+  deriveWorkflowExecutionUiState,
+  flattenWorkflowModelOptions,
+  getIncomingStepEdges,
+  getStepEdges,
+  hasStepConnection,
+  isLegacyConditionStep,
+  isWorkflowRunActive,
+  pruneStepTargets,
+  remapCopiedStepEdges,
+  removeStepEdge,
+  resolveWorkflowStepModel,
+  workflowInputKeys,
+  workflowPortCenterOffset,
+  type ResolvedWorkflowStepModel,
+} from "@/lib/workflow-canvas";
 import { cn } from "@/lib/cn";
-import { Select } from "@/components/ui/Select";
+import { Select, type SelectGroup, type SelectOption } from "@/components/ui/Select";
 
 export interface WorkflowCanvasProps {
   workflow: Workflow;
@@ -135,11 +155,11 @@ export const NODE_SIZE_CONFIG: Record<string, NodeSizeLimits> = {
   },
   condition: {
     defaultWidth: 300,
-    defaultHeight: 300,
+    defaultHeight: 256,
     minWidth: 280,
     maxWidth: 540,
-    minHeight: 240,
-    maxHeight: 500,
+    minHeight: 256,
+    maxHeight: 540,
     resizable: true,
   },
   approval: {
@@ -299,35 +319,15 @@ export function validateConnection(
     };
   }
 
-  // 2. Already connected
-  if (sourceStep) {
-    let existingTarget: string | null | undefined = null;
-    let existingTargetPort: string | undefined = "text";
-    if (sourcePort === "out") {
-      existingTarget = sourceStep.next_step_id;
-      existingTargetPort = sourceStep.target_port || "text";
-    } else if (sourcePort === "true") {
-      existingTarget = sourceStep.if_true;
-      existingTargetPort = sourceStep.if_true_target_port || "text";
-    } else if (sourcePort === "false") {
-      existingTarget = sourceStep.if_false;
-      existingTargetPort = sourceStep.if_false_target_port || "text";
-    } else if (sourcePort === "approve") {
-      existingTarget = sourceStep.on_approve;
-      existingTargetPort = sourceStep.on_approve_target_port || "text";
-    } else if (sourcePort === "reject") {
-      existingTarget = sourceStep.on_reject;
-      existingTargetPort = sourceStep.on_reject_target_port || "text";
-    }
-
-    if (existingTarget === targetId && existingTargetPort === targetInputPort) {
-      return {
-        valid: false,
-        error: "Already connected",
-        sourceType,
-        targetType,
-      };
-    }
+  // 2. Already connected (multiple targets per output and multiple sources per input are allowed,
+  // but an identical source+port -> target+input-port edge cannot be duplicated).
+  if (hasStepConnection(steps, sourceId, sourcePort, targetId, targetInputPort)) {
+    return {
+      valid: false,
+      error: "Already connected",
+      sourceType,
+      targetType,
+    };
   }
 
   // 3. Data type compatibility limitation ("Gives text, not image", etc.)
@@ -374,6 +374,7 @@ interface SelectedWire {
   fromStepId: string;
   toStepId: string;
   port: "out" | "true" | "false" | "approve" | "reject";
+  targetPort?: "text" | "image" | "file";
 }
 
 export const SHAPE_DEFAULT_SIZES: Record<ShapeKind, { width: number; height: number }> = {
@@ -803,37 +804,7 @@ export function WorkflowCanvas({
         .filter((s) => s.type === "note" || s.type === "shape" || s.type === "section" || s.type === "text")
         .map((s) => s.id)
     );
-    if (nonTargetIds.size === 0) return rawSteps;
-    return rawSteps.map((s) => {
-      let modified = false;
-      const next = { ...s };
-      if (next.next_step_id && nonTargetIds.has(next.next_step_id)) {
-        next.next_step_id = null;
-        next.target_port = undefined;
-        modified = true;
-      }
-      if (next.if_true && nonTargetIds.has(next.if_true)) {
-        next.if_true = undefined;
-        next.if_true_target_port = undefined;
-        modified = true;
-      }
-      if (next.if_false && nonTargetIds.has(next.if_false)) {
-        next.if_false = undefined;
-        next.if_false_target_port = undefined;
-        modified = true;
-      }
-      if (next.on_approve && nonTargetIds.has(next.on_approve)) {
-        next.on_approve = undefined;
-        next.on_approve_target_port = undefined;
-        modified = true;
-      }
-      if (next.on_reject && nonTargetIds.has(next.on_reject)) {
-        next.on_reject = undefined;
-        next.on_reject_target_port = undefined;
-        modified = true;
-      }
-      return modified ? next : s;
-    });
+    return pruneStepTargets(rawSteps, nonTargetIds);
   }, [workflow.steps]);
 
   const runInputKeys = useMemo(() => {
@@ -883,7 +854,13 @@ export function WorkflowCanvas({
       if (step.type === "trigger") {
         return getTriggerPortOffsetY(step);
       }
-      if (step.type === "condition" || step.type === "approval") {
+      if (step.type === "condition") {
+        if (!isLegacyConditionStep(step)) {
+          return port === "false" ? 192 : 152;
+        }
+        return port === "false" ? 74 : 46;
+      }
+      if (step.type === "approval") {
         return port === "false" || port === "reject" ? 74 : 46;
       }
       return 48;
@@ -891,31 +868,11 @@ export function WorkflowCanvas({
     [getTriggerPortOffsetY]
   );
 
-  // Helper to find any active wire plugged into a specific input port
+  // Helper to find an active wire plugged into a specific input port
   const getIncomingWire = useCallback(
     (targetStepId: string, targetPort: "text" | "image" | "file" = "text") => {
-      for (const s of effectiveSteps) {
-        if (s.type === "condition") {
-          if (s.if_true === targetStepId && (s.if_true_target_port || "text") === targetPort) {
-            return { fromStep: s, port: "true" as const };
-          }
-          if (s.if_false === targetStepId && (s.if_false_target_port || "text") === targetPort) {
-            return { fromStep: s, port: "false" as const };
-          }
-        } else if (s.type === "approval") {
-          if (s.on_approve === targetStepId && (s.on_approve_target_port || "text") === targetPort) {
-            return { fromStep: s, port: "approve" as const };
-          }
-          if (s.on_reject === targetStepId && (s.on_reject_target_port || "text") === targetPort) {
-            return { fromStep: s, port: "reject" as const };
-          }
-        } else if (s.type !== "end" && s.type !== "note" && s.type !== "section" && s.type !== "text") {
-          if (s.next_step_id === targetStepId && (s.target_port || "text") === targetPort) {
-            return { fromStep: s, port: "out" as const };
-          }
-        }
-      }
-      return null;
+      const match = getIncomingStepEdges(effectiveSteps, targetStepId, targetPort)[0];
+      return match ? { fromStep: match.fromStep, port: match.port } : null;
     },
     [effectiveSteps]
   );
@@ -1055,7 +1012,14 @@ export function WorkflowCanvas({
   const [wireActionAt, setWireActionAt] = useState<{ key: string; x: number; y: number } | null>(null);
   const handleDeleteSelectionRef = useRef<(stepIds: string[]) => void>(() => {});
   const handleDuplicateSelectionRef = useRef<(stepIds: string[]) => void>(() => {});
-  const handleDisconnectWireRef = useRef<(fromId: string, port: string) => void>(() => {});
+  const handleDisconnectWireRef = useRef<
+    (
+      fromId: string,
+      port: "out" | "true" | "false" | "approve" | "reject",
+      toId?: string,
+      targetPort?: "text" | "image" | "file"
+    ) => void
+  >(() => {});
   const hoverTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
   const handleWirePointerEnter = useCallback((wire: SelectedWire) => {
@@ -1134,18 +1098,32 @@ export function WorkflowCanvas({
   const [runningStepId, setRunningStepId] = useState<string | null>(null);
   const [stepOutputs, setStepOutputs] = useState<Record<string, string>>({});
   const [stepErrors, setStepErrors] = useState<Record<string, string>>({});
+  const [stepBranches, setStepBranches] = useState<Record<string, "yes" | "no">>({});
   const [copiedStepId, setCopiedStepId] = useState<string | null>(null);
   const [liveRun, setLiveRun] = useState<WorkflowRun | null>(null);
-  const [isExecutingWorkflow, setIsExecutingWorkflow] = useState(false);
+  const [isStartingRun, setIsStartingRun] = useState(false);
   const [showRunDialog, setShowRunDialog] = useState(false);
   const [runInput, setRunInput] = useState<Record<string, string>>({});
   const [isCancellingRun, setIsCancellingRun] = useState(false);
+  const trackedActiveRunIdRef = useRef<number | null>(null);
+  const executionState = useMemo(
+    () => deriveWorkflowExecutionUiState({ isStartingRun, liveRun, runs }),
+    [isStartingRun, liveRun, runs],
+  );
+  const {
+    trackedRun,
+    isExecuting: isExecutingWorkflow,
+    canStop: canStopWorkflowRun,
+    activeStepId: activeExecutionStepId,
+  } = executionState;
   useEffect(() => {
     setSelectedRunId(null);
     setLiveRun(null);
-    setIsExecutingWorkflow(false);
+    setIsStartingRun(false);
     setIsCancellingRun(false);
     setShowRunDialog(false);
+    setStepBranches({});
+    trackedActiveRunIdRef.current = null;
   }, [workflow.id]);
 
   // Approval notes
@@ -1369,60 +1347,98 @@ export function WorkflowCanvas({
     return () => window.removeEventListener("pointerdown", handleGlobalPointerDown);
   }, []);
 
-  // Extract available models from engines
-  const availableModels = useMemo(() => {
-    const list: Array<{ id: string; label: string; provider: string }> = [];
-    engines.forEach((eng) => {
-      if (eng.models && eng.models.length > 0) {
-        eng.models.forEach((m) => {
-          list.push({ id: m.id, label: m.label || m.id, provider: eng.label });
-        });
-      } else {
-        list.push({ id: eng.id, label: eng.label, provider: eng.label });
+  // Extract provider-grouped models from engines
+  const modelGroups = useMemo(() => buildWorkflowModelGroups(engines), [engines]);
+  const modelOptions = useMemo(() => flattenWorkflowModelOptions(modelGroups), [modelGroups]);
+
+  const buildModelSelectOptions = useCallback(
+    (stepType: WorkflowStep["type"], resolved: ResolvedWorkflowStepModel): (SelectOption | SelectGroup)[] => {
+      const items: (SelectOption | SelectGroup)[] = [];
+      if (stepType !== "llm" || resolved.kind === "agent-default") {
+        items.push({ value: "", label: stepType === "condition" ? "Auto" : "Agent default" });
       }
-    });
-    if (list.length === 0) {
-      list.push(
-        { id: "gemini-2.0-flash", label: "Gemini 2.0 Flash", provider: "Google" },
-        { id: "claude-3-5-sonnet", label: "Claude 3.5 Sonnet", provider: "Anthropic" },
-        { id: "gpt-4o", label: "GPT-4o", provider: "OpenAI" }
-      );
-    }
-    return list;
-  }, [engines]);
+      if (resolved.kind === "custom" && !modelGroups.some((g) => g.provider === resolved.provider)) {
+        items.push({
+          label: resolved.providerLabel,
+          options: [{ value: resolved.key, label: `${resolved.label} (custom)` }],
+        });
+      }
+      for (const group of modelGroups) {
+        const groupOptions: SelectOption[] = group.options.map((opt) => ({
+          value: opt.key,
+          label: (
+            <div className="flex items-center justify-between gap-3 w-full">
+              <span className="truncate">{opt.label}</span>
+            </div>
+          ),
+        }));
+        if (resolved.kind === "custom" && resolved.provider === group.provider) {
+          groupOptions.unshift({
+            value: resolved.key,
+            label: `${resolved.label} (custom)`,
+          });
+        }
+        items.push({
+          label: group.available ? group.label : `${group.label} · Needs setup`,
+          options: groupOptions,
+        });
+      }
+      return items;
+    },
+    [modelGroups]
+  );
 
   // Live run polling & completion handling
   useEffect(() => {
-    if (!liveRun || liveRun.status === "completed" || liveRun.status === "failed" || liveRun.status === "cancelled") {
-      if (liveRun && isExecutingWorkflow) {
-        setIsExecutingWorkflow(false);
-        setExecutionNotice(liveRun.status === "completed"
-          ? "Workflow completed successfully."
-          : liveRun.error || `Workflow ended with status: ${liveRun.status}`);
-        setTimeout(() => setExecutionNotice(null), 4000);
-        void onRefreshRuns();
-      }
+    if (isStartingRun) {
       return;
     }
 
-    const timer = setInterval(async () => {
-      try {
-        const fresh = await api.getWorkflowRun(liveRun.id);
-        setLiveRun(fresh);
-        if (fresh.step_states) {
-          const newOutputs: Record<string, string> = {};
-          Object.entries(fresh.step_states).forEach(([sId, state]) => {
-            if (state.output) newOutputs[sId] = state.output;
-          });
-          setStepOutputs(newOutputs);
-        }
-      } catch {
-        // ignore
-      }
-    }, 600);
+    if (isWorkflowRunActive(trackedRun) && trackedRun) {
+      trackedActiveRunIdRef.current = trackedRun.id;
 
-    return () => clearInterval(timer);
-  }, [liveRun, isExecutingWorkflow, onRefreshRuns]);
+      let cancelled = false;
+      const pollRun = async () => {
+        try {
+          const fresh = await api.getWorkflowRun(trackedRun.id);
+          if (cancelled) return;
+          setLiveRun(fresh);
+          if (fresh.step_states) {
+            const newOutputs: Record<string, string> = {};
+            Object.entries(fresh.step_states).forEach(([sId, state]) => {
+              if (state.output) newOutputs[sId] = state.output;
+            });
+            setStepOutputs(newOutputs);
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      if (liveRun?.id !== trackedRun.id) {
+        void pollRun();
+      }
+      const timer = setInterval(() => {
+        void pollRun();
+      }, 600);
+
+      return () => {
+        cancelled = true;
+        clearInterval(timer);
+      };
+    }
+
+    if (trackedRun && trackedActiveRunIdRef.current === trackedRun.id) {
+      trackedActiveRunIdRef.current = null;
+      setExecutionNotice(
+        trackedRun.status === "completed"
+          ? "Workflow completed successfully."
+          : trackedRun.error || `Workflow ended with status: ${trackedRun.status}`,
+      );
+      window.setTimeout(() => setExecutionNotice(null), 4000);
+      void onRefreshRuns();
+    }
+  }, [isStartingRun, trackedRun, liveRun?.id, onRefreshRuns]);
 
   // Keyboard navigation & deletion
   useEffect(() => {
@@ -1456,7 +1472,12 @@ export function WorkflowCanvas({
           handleDeleteSelectionRef.current(selected);
         } else if (selectedWire) {
           e.preventDefault();
-          handleDisconnectWireRef.current(selectedWire.fromStepId, selectedWire.port);
+          handleDisconnectWireRef.current(
+            selectedWire.fromStepId,
+            selectedWire.port,
+            selectedWire.toStepId,
+            selectedWire.targetPort
+          );
         }
       } else if (e.key === "Escape") {
         setSelectedNodeId(null);
@@ -1814,7 +1835,7 @@ export function WorkflowCanvas({
           if (st.type === "end" || st.type === "note" || st.type === "shape" || st.type === "section" || st.type === "text") return; // Non-output steps
           const pos = nodePositions[st.id] || { x: 420, y: 140 };
           const { width: nodeW } = getNodeSize(st);
-          const portX = pos.x + nodeW + 19 / zoom;
+          const portX = pos.x + nodeW + workflowPortCenterOffset(zoom);
 
           const candidateOutputs: Array<"out" | "true" | "false" | "approve" | "reject"> =
             st.type === "condition"
@@ -1871,7 +1892,7 @@ export function WorkflowCanvas({
           if (st.id === draggingWire.fromStepId) return;
           if (st.type === "trigger" || st.type === "note" || st.type === "shape" || st.type === "section" || st.type === "text") return; // Non-input steps
           const pos = nodePositions[st.id] || { x: 420, y: 140 };
-          const portX = pos.x - 19 / zoom;
+          const portX = pos.x - workflowPortCenterOffset(zoom);
 
           const candidatePorts: Array<"text" | "image" | "file"> =
             st.type === "llm" || st.type === "agent" || st.type === "action"
@@ -2233,30 +2254,7 @@ export function WorkflowCanvas({
       if (gone.size === 0) return;
       const base = effectiveSteps;
       const updated = base.filter((s) => !gone.has(s.id));
-      const cleaned = updated.map((s) => {
-        const next = { ...s };
-        if (next.next_step_id && gone.has(next.next_step_id)) {
-          next.next_step_id = null;
-          next.target_port = undefined;
-        }
-        if (next.if_true && gone.has(next.if_true)) {
-          next.if_true = undefined;
-          next.if_true_target_port = undefined;
-        }
-        if (next.if_false && gone.has(next.if_false)) {
-          next.if_false = undefined;
-          next.if_false_target_port = undefined;
-        }
-        if (next.on_approve && gone.has(next.on_approve)) {
-          next.on_approve = undefined;
-          next.on_approve_target_port = undefined;
-        }
-        if (next.on_reject && gone.has(next.on_reject)) {
-          next.on_reject = null;
-          next.on_reject_target_port = undefined;
-        }
-        return next;
-      });
+      const cleaned = pruneStepTargets(updated, gone);
       const remainingSelection = selectedNodeIds.filter((id) => !gone.has(id));
       setSelectedNodeIds(remainingSelection);
       setSelectedNodeId((current) => current && !gone.has(current) ? current : remainingSelection.at(-1) || null);
@@ -2302,31 +2300,18 @@ export function WorkflowCanvas({
         const id = remap.get(step.id)!;
         const pos = nextPositions[step.id] || nodePositions[step.id] || { x: step.x ?? 420, y: step.y ?? 140 };
         const size = nextSizes[step.id] || { width: step.width, height: step.height };
-        const copy: WorkflowStep = {
-          ...step,
-          id,
-          name: `${step.name} (Copy)`,
-          x: pos.x + offsetX,
-          y: pos.y + offsetY,
-          width: size.width,
-          height: size.height,
-        };
-        const mappedTarget = (target: string | null | undefined) => (target ? remap.get(target) : undefined);
-        const nextTarget = mappedTarget(step.next_step_id);
-        copy.next_step_id = nextTarget ?? null;
-        copy.target_port = nextTarget ? step.target_port : undefined;
-        const trueTarget = mappedTarget(step.if_true);
-        copy.if_true = trueTarget;
-        copy.if_true_target_port = trueTarget ? step.if_true_target_port : undefined;
-        const falseTarget = mappedTarget(step.if_false);
-        copy.if_false = falseTarget;
-        copy.if_false_target_port = falseTarget ? step.if_false_target_port : undefined;
-        const approveTarget = mappedTarget(step.on_approve);
-        copy.on_approve = approveTarget;
-        copy.on_approve_target_port = approveTarget ? step.on_approve_target_port : undefined;
-        const rejectTarget = mappedTarget(step.on_reject);
-        copy.on_reject = rejectTarget ?? null;
-        copy.on_reject_target_port = rejectTarget ? step.on_reject_target_port : undefined;
+        const copy = remapCopiedStepEdges(
+          {
+            ...step,
+            id,
+            name: `${step.name} (Copy)`,
+            x: pos.x + offsetX,
+            y: pos.y + offsetY,
+            width: size.width,
+            height: size.height,
+          },
+          remap
+        );
         nextPositions[id] = { x: copy.x!, y: copy.y! };
         nextSizes[id] = { width: size.width, height: size.height };
         return copy;
@@ -2398,12 +2383,13 @@ export function WorkflowCanvas({
           y: centerY,
         };
       } else if (type === "llm") {
+        const defaultModel = defaultWorkflowModelSelection(modelGroups, agents[0]?.provider);
         newStep = {
           id: newId,
           name: `LLM Step ${count}`,
           type: "llm",
           prompt: "Draft a helpful analysis: {{input.message}}",
-          model: availableModels[0]?.id || "gemini-2.0-flash",
+          ...(defaultModel ? { provider: defaultModel.provider, model: defaultModel.model } : {}),
           effort: "medium",
           x: centerX,
           y: centerY,
@@ -2424,9 +2410,7 @@ export function WorkflowCanvas({
           id: newId,
           name: `Condition ${count}`,
           type: "condition",
-          target: "input.message",
-          operator: "contains",
-          value: "approved",
+          rule: "",
           if_true: "",
           if_false: "",
           x: centerX,
@@ -2527,14 +2511,7 @@ export function WorkflowCanvas({
         const sourceId = insertOn?.fromStepId || connectFrom!.stepId;
         const sourcePort = insertOn?.port || connectFrom!.port;
         const sourceSteps = insertOn
-          ? nextSteps.map((step) => {
-              if (step.id !== sourceId) return step;
-              if (sourcePort === "out") return { ...step, next_step_id: null, target_port: undefined };
-              if (sourcePort === "true") return { ...step, if_true: undefined, if_true_target_port: undefined };
-              if (sourcePort === "false") return { ...step, if_false: undefined, if_false_target_port: undefined };
-              if (sourcePort === "approve") return { ...step, on_approve: undefined, on_approve_target_port: undefined };
-              return { ...step, on_reject: null, on_reject_target_port: undefined };
-            })
+          ? removeStepEdge(nextSteps, sourceId, sourcePort, insertOn.toStepId, insertOn.targetPort)
           : nextSteps;
         const validation = validateConnection(sourceId, sourcePort, newId, "text", sourceSteps);
         if (!validation.valid) {
@@ -2542,14 +2519,7 @@ export function WorkflowCanvas({
           setTimeout(() => setExecutionNotice(null), 3000);
           return null;
         }
-        nextSteps = sourceSteps.map((step) => {
-          if (step.id !== sourceId) return step;
-          if (sourcePort === "out") return { ...step, next_step_id: newId, target_port: "text" };
-          if (sourcePort === "true") return { ...step, if_true: newId, if_true_target_port: "text" };
-          if (sourcePort === "false") return { ...step, if_false: newId, if_false_target_port: "text" };
-          if (sourcePort === "approve") return { ...step, on_approve: newId, on_approve_target_port: "text" };
-          return { ...step, on_reject: newId, on_reject_target_port: "text" };
-        });
+        nextSteps = addStepEdge(sourceSteps, sourceId, sourcePort, newId, "text");
         if (insertOn) {
           const downstreamValidation = validateConnection(newId, "out", insertOn.toStepId, insertOn.targetPort, nextSteps);
           if (!downstreamValidation.valid) {
@@ -2557,9 +2527,7 @@ export function WorkflowCanvas({
             setTimeout(() => setExecutionNotice(null), 3000);
             return null;
           }
-          nextSteps = nextSteps.map((step) => step.id === newId
-            ? { ...step, next_step_id: insertOn.toStepId, target_port: insertOn.targetPort }
-            : step);
+          nextSteps = addStepEdge(nextSteps, newId, "out", insertOn.toStepId, insertOn.targetPort);
         }
       }
 
@@ -2594,7 +2562,7 @@ export function WorkflowCanvas({
       }
       return newId;
     },
-    [effectiveSteps, pan, zoom, agents, availableModels, onUpdateWorkflow, activeNoteTone, activeShapeColor, activeShapeKind]
+    [effectiveSteps, pan, zoom, agents, modelGroups, onUpdateWorkflow, activeNoteTone, activeShapeColor, activeShapeKind]
   );
 
   const addNodeFromWireMenu = (type: WorkflowStep["type"]) => {
@@ -2638,7 +2606,7 @@ export function WorkflowCanvas({
       setSelectedNodeId(nodeId);
       setSelectedNodeIds([nodeId]);
     }
-    if (edge) setSelectedWire({ fromStepId: edge.fromStepId, toStepId: edge.toStepId, port: edge.port });
+    if (edge) setSelectedWire({ fromStepId: edge.fromStepId, toStepId: edge.toStepId, port: edge.port, targetPort: edge.targetPort });
     const menuWidth = 260;
     const menuHeight = 480;
     const clientW = containerRef.current?.clientWidth || rect.width;
@@ -2689,7 +2657,7 @@ export function WorkflowCanvas({
     if (addedId) setCanvasContextMenu(null);
   };
 
-  // Wire connect logic
+  // Wire connect logic (allows fan-out from one output to multiple targets and fan-in from multiple sources to one input)
   const handleConnect = (
     fromStepId: string,
     fromPort: "out" | "true" | "false" | "approve" | "reject",
@@ -2707,76 +2675,18 @@ export function WorkflowCanvas({
     );
     if (!val.valid) return;
 
-    const base = effectiveSteps;
-    const updated = base.map((s) => {
-      const copy = { ...s };
-      // An input accepts one edge. Replace its previous incoming edge atomically so a failed or
-      // cancelled drag can never leave the workflow disconnected.
-      if (copy.next_step_id === targetStepId && (copy.target_port || "text") === targetInputPort) {
-        copy.next_step_id = null;
-        copy.target_port = undefined;
-      }
-      if (copy.if_true === targetStepId && (copy.if_true_target_port || "text") === targetInputPort) {
-        copy.if_true = undefined;
-        copy.if_true_target_port = undefined;
-      }
-      if (copy.if_false === targetStepId && (copy.if_false_target_port || "text") === targetInputPort) {
-        copy.if_false = undefined;
-        copy.if_false_target_port = undefined;
-      }
-      if (copy.on_approve === targetStepId && (copy.on_approve_target_port || "text") === targetInputPort) {
-        copy.on_approve = undefined;
-        copy.on_approve_target_port = undefined;
-      }
-      if (copy.on_reject === targetStepId && (copy.on_reject_target_port || "text") === targetInputPort) {
-        copy.on_reject = null;
-        copy.on_reject_target_port = undefined;
-      }
-      if (s.id !== fromStepId) return copy;
-      if (fromPort === "out") {
-        copy.next_step_id = targetStepId;
-        copy.target_port = targetInputPort;
-      } else if (fromPort === "true") {
-        copy.if_true = targetStepId;
-        copy.if_true_target_port = targetInputPort;
-      } else if (fromPort === "false") {
-        copy.if_false = targetStepId;
-        copy.if_false_target_port = targetInputPort;
-      } else if (fromPort === "approve") {
-        copy.on_approve = targetStepId;
-        copy.on_approve_target_port = targetInputPort;
-      } else if (fromPort === "reject") {
-        copy.on_reject = targetStepId;
-        copy.on_reject_target_port = targetInputPort;
-      }
-      return copy;
-    });
+    const updated = addStepEdge(effectiveSteps, fromStepId, fromPort, targetStepId, targetInputPort);
     void onUpdateWorkflow({ steps: updated });
   };
 
   // Disconnect wire
-  const handleDisconnectWire = (fromId: string, port: string) => {
-    const updated = effectiveSteps.map((s) => {
-      if (s.id !== fromId) return s;
-      const copy = { ...s };
-      if (port === "out") {
-        copy.next_step_id = null;
-        copy.target_port = undefined;
-      } else if (port === "true") {
-        copy.if_true = undefined;
-        copy.if_true_target_port = undefined;
-      } else if (port === "false") {
-        copy.if_false = undefined;
-        copy.if_false_target_port = undefined;
-      } else if (port === "approve") {
-        copy.on_approve = undefined;
-        copy.on_approve_target_port = undefined;
-      } else if (port === "reject") {
-        copy.on_reject = null;
-        copy.on_reject_target_port = undefined;
-      }
-      return copy;
-    });
+  const handleDisconnectWire = (
+    fromId: string,
+    port: "out" | "true" | "false" | "approve" | "reject",
+    toId?: string,
+    targetPort?: "text" | "image" | "file"
+  ) => {
+    const updated = removeStepEdge(effectiveSteps, fromId, port, toId, targetPort);
     void onUpdateWorkflow({ steps: updated });
     setSelectedWire(null);
     setHoveredWire(null);
@@ -2812,7 +2722,7 @@ export function WorkflowCanvas({
     });
   };
 
-  // Start wire drag / detaching from Input port (Left edge)
+  // Start wire drag from Input port (Left edge) to connect from an output port (supporting fan-in)
   const handleInputPortPointerDown = (
     e: React.PointerEvent,
     stepId: string,
@@ -2826,43 +2736,6 @@ export function WorkflowCanvas({
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
 
-    // 1. Check if an incoming wire is already plugged into this input port
-    const existingIncoming = getIncomingWire(stepId, port);
-
-    if (existingIncoming) {
-      const fromStep = existingIncoming.fromStep;
-      const fromPort = existingIncoming.port;
-
-      // Select this wire immediately
-      setSelectedWire({
-        fromStepId: fromStep.id,
-        toStepId: stepId,
-        port: fromPort,
-      });
-
-      // Detach the connection from this port and begin dragging from source output
-      const srcPos = nodePositions[fromStep.id] || { x: 420, y: 140 };
-      const { width: srcW } = getNodeSize(fromStep);
-      const srcX = srcPos.x + srcW + 19 / zoom;
-      const srcY = srcPos.y + getOutputPortOffsetY(fromStep, fromPort);
-
-      setDraggingWire({
-        fromStepId: fromStep.id,
-        fromPort: fromPort,
-        fromDirection: "output",
-        startX: srcX,
-        startY: srcY,
-        currentX: portX,
-        currentY: portY,
-        pointerStartX: e.clientX,
-        pointerStartY: e.clientY,
-        moved: false,
-        snappedTargetId: null,
-      });
-      return;
-    }
-
-    // 2. Otherwise start reverse drag from this input port to an output port
     setDraggingWire({
       fromStepId: stepId,
       fromPort: "out",
@@ -2918,25 +2791,32 @@ export function WorkflowCanvas({
   // Execute workflow live across canvas
   const handleTriggerFullRun = async (input: Record<string, string> = runInput) => {
     try {
-      setIsExecutingWorkflow(true);
+      trackedActiveRunIdRef.current = null;
+      setIsStartingRun(true);
+      setLiveRun(null);
       setShowRunDialog(false);
       setStepOutputs({});
+      setStepErrors({});
+      setStepBranches({});
+      setExecutionNotice(null);
       const run = await onRunWorkflow(buildWorkflowRunInput(input));
+      trackedActiveRunIdRef.current = run.id;
       setLiveRun(run);
       setSelectedRunId(run.id);
+      setIsStartingRun(false);
       await onRefreshRuns();
     } catch (err) {
-      setIsExecutingWorkflow(false);
+      setIsStartingRun(false);
       setExecutionNotice(`Run failed: ${err instanceof Error ? err.message : String(err)}`);
       window.setTimeout(() => setExecutionNotice(null), 5000);
     }
   };
 
   const handleCancelWorkflowRun = async () => {
-    if (!liveRun || isCancellingRun) return;
+    if (!trackedRun || !canStopWorkflowRun || isCancellingRun) return;
     setIsCancellingRun(true);
     try {
-      const cancelled = await api.cancelWorkflowRun(liveRun.id);
+      const cancelled = await api.cancelWorkflowRun(trackedRun.id);
       setLiveRun(cancelled);
       setSelectedRunId(cancelled.id);
       await onRefreshRuns();
@@ -2961,12 +2841,30 @@ export function WorkflowCanvas({
         delete next[stepId];
         return next;
       });
+      setStepBranches((prev) => {
+        const next = { ...prev };
+        delete next[stepId];
+        return next;
+      });
+      if (hasPendingChanges && !(await onSaveWorkflow())) {
+        throw new Error("The latest workflow edits could not be saved. Retry saving before you run this step.");
+      }
       const res = await api.runWorkflowStep(workflow.id, stepId, {
         message: "Step test from canvas",
         _workflow_steps: Object.fromEntries(
           Object.entries(stepOutputs).map(([id, output]) => [id, { output }])
         ),
       });
+      if (res.status === "failed" || res.status === "timeout") {
+        throw new Error(res.output || "Step failed.");
+      }
+      const branchDecision = res.branch;
+      if (branchDecision) {
+        setStepBranches((prev) => ({
+          ...prev,
+          [stepId]: branchDecision,
+        }));
+      }
       setStepOutputs((prev) => ({
         ...prev,
         [stepId]: res.output || "Step completed.",
@@ -2988,12 +2886,12 @@ export function WorkflowCanvas({
 
   // Resolve human approval
   const handleResolveApproval = async (decision: "approve" | "reject") => {
-    if (!liveRun) return;
+    if (!trackedRun) return;
     try {
       setActionBusy(true);
-      await api.approveWorkflowRun(liveRun.id, decision, approvalNotes.trim() || undefined);
+      await api.approveWorkflowRun(trackedRun.id, decision, approvalNotes.trim() || undefined);
       setApprovalNotes("");
-      const fresh = await api.getWorkflowRun(liveRun.id);
+      const fresh = await api.getWorkflowRun(trackedRun.id);
       setLiveRun(fresh);
       await onRefreshRuns();
     } catch (err) {
@@ -3004,9 +2902,9 @@ export function WorkflowCanvas({
   };
 
   const activeRun = useMemo(() => {
-    if (selectedRunId) return runs.find((r) => r.id === selectedRunId) || liveRun || runs[0] || null;
-    return liveRun || runs[0] || null;
-  }, [runs, selectedRunId, liveRun]);
+    if (selectedRunId) return runs.find((r) => r.id === selectedRunId) || trackedRun || runs[0] || null;
+    return trackedRun || runs[0] || null;
+  }, [runs, selectedRunId, trackedRun]);
 
   return (
     <div className="workflow-canvas-root fixed inset-y-0 left-12 right-0 z-40 flex flex-col bg-app text-ink select-none overflow-hidden font-sans">
@@ -3136,7 +3034,7 @@ export function WorkflowCanvas({
             </span>
           </button>
 
-          {isExecutingWorkflow && liveRun?.status === "running" && (
+          {canStopWorkflowRun && (
             <button
               type="button"
               disabled={isCancellingRun}
@@ -3322,7 +3220,7 @@ export function WorkflowCanvas({
             {effectiveSteps.map((step) => {
               const srcPos = nodePositions[step.id] || { x: 420, y: 140 };
               const { width: nodeW } = getNodeSize(step);
-              const srcX = srcPos.x + nodeW + 19 / zoom;
+              const srcX = srcPos.x + nodeW + workflowPortCenterOffset(zoom);
 
               const renderWire = (
                 targetId: string,
@@ -3342,15 +3240,31 @@ export function WorkflowCanvas({
                 }
                 const targetPos = nodePositions[targetId] || { x: 420, y: 140 };
                 const srcY = srcPos.y + getOutputPortOffsetY(step, port);
-                const tgtX = targetPos.x - 19 / zoom;
+                const tgtX = targetPos.x - workflowPortCenterOffset(zoom);
                 const tgtY = targetPos.y + (targetStep ? getInputPortOffsetY(targetStep, targetPort) : 48);
+                const sourceState = trackedRun?.step_states?.[step.id];
+                const sourceTookPort = sourceState !== undefined && (
+                  step.type === "condition"
+                    ? sourceState.status === "completed" &&
+                      (port === "true" ? sourceState.result === true : sourceState.result === false)
+                    : step.type === "approval"
+                    ? (port === "approve" && sourceState.status === "approved") ||
+                      (port === "reject" && sourceState.status === "rejected")
+                    : sourceState.status === "completed"
+                );
                 const isCurrentActive =
-                  isExecutingWorkflow && liveRun?.current_step_id === targetId;
-                const wireKey = `${step.id}-${port}-${targetId}`;
+                  isExecutingWorkflow && activeExecutionStepId === targetId && sourceTookPort;
+                const wireKey = `${step.id}-${port}-${targetId}-${targetPort}`;
                 const isSelected =
-                  selectedWire?.fromStepId === step.id && selectedWire?.toStepId === targetId && selectedWire?.port === port;
+                  selectedWire?.fromStepId === step.id &&
+                  selectedWire?.toStepId === targetId &&
+                  selectedWire?.port === port &&
+                  (!selectedWire.targetPort || selectedWire.targetPort === targetPort);
                 const isHovered =
-                  hoveredWire?.fromStepId === step.id && hoveredWire?.toStepId === targetId && hoveredWire?.port === port;
+                  hoveredWire?.fromStepId === step.id &&
+                  hoveredWire?.toStepId === targetId &&
+                  hoveredWire?.port === port &&
+                  (!hoveredWire.targetPort || hoveredWire.targetPort === targetPort);
                 const isSelectedOrHovered = isSelected || isHovered;
 
                 const pathData = getCurvePath(srcX, srcY, tgtX, tgtY);
@@ -3370,10 +3284,10 @@ export function WorkflowCanvas({
                     }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setSelectedWire({ fromStepId: step.id, toStepId: targetId, port });
+                      setSelectedWire({ fromStepId: step.id, toStepId: targetId, port, targetPort });
                     }}
                     onPointerEnter={() =>
-                      handleWirePointerEnter({ fromStepId: step.id, toStepId: targetId, port })
+                      handleWirePointerEnter({ fromStepId: step.id, toStepId: targetId, port, targetPort })
                     }
                     onPointerMove={(e) => {
                       const path = e.currentTarget.querySelector<SVGPathElement>(".wire-hit-path");
@@ -3425,7 +3339,7 @@ export function WorkflowCanvas({
                         onClick={(e) => {
                           e.stopPropagation();
                           e.preventDefault();
-                          handleDisconnectWire(step.id, port);
+                          handleDisconnectWire(step.id, port, targetId, targetPort);
                         }}
                         className="cursor-pointer group/btn"
                       >
@@ -3446,31 +3360,21 @@ export function WorkflowCanvas({
                 );
               };
 
-              const elements: React.ReactNode[] = [];
-
-              if (
-                step.type !== "condition" &&
-                step.type !== "approval" &&
-                step.type !== "section" &&
-                step.type !== "text" &&
-                step.type !== "note" &&
-                step.type !== "shape" &&
-                step.next_step_id
-              ) {
-                elements.push(
-                  renderWire(step.next_step_id, "out", step.target_port || "text", "color-mix(in srgb, var(--ink-muted) 55%, transparent)")
-                );
-              }
-              if (step.type === "condition") {
-                if (step.if_true) elements.push(renderWire(step.if_true, "true", step.if_true_target_port || "text", "#10b981"));
-                if (step.if_false) elements.push(renderWire(step.if_false, "false", step.if_false_target_port || "text", "#f59e0b"));
-              }
-              if (step.type === "approval") {
-                if (step.on_approve)
-                  elements.push(renderWire(step.on_approve, "approve", step.on_approve_target_port || "text", "#10b981"));
-                if (step.on_reject)
-                  elements.push(renderWire(step.on_reject, "reject", step.on_reject_target_port || "text", "#ef4444"));
-              }
+              const WIRE_COLOR_BY_PORT: Record<"out" | "true" | "false" | "approve" | "reject", string> = {
+                out: "color-mix(in srgb, var(--ink-muted) 55%, transparent)",
+                true: "#10b981",
+                false: "#f59e0b",
+                approve: "#10b981",
+                reject: "#ef4444",
+              };
+              const elements = getStepEdges(step).map((edge) =>
+                renderWire(
+                  edge.target_step_id,
+                  edge.port,
+                  edge.target_port,
+                  WIRE_COLOR_BY_PORT[edge.port]
+                )
+              );
 
               return <g key={`wires-${step.id}`}>{elements}</g>;
             })}
@@ -3528,7 +3432,7 @@ export function WorkflowCanvas({
               if (!source) return null;
               const sourcePosition = nodePositions[source.id] || { x: 420, y: 140 };
               const sourceSize = getNodeSize(source);
-              const sourceX = sourcePosition.x + sourceSize.width + 19 / zoom;
+              const sourceX = sourcePosition.x + sourceSize.width + workflowPortCenterOffset(zoom);
               const sourceY = sourcePosition.y + getOutputPortOffsetY(source, wireDropMenu.fromPort);
               return (
                 <path
@@ -3670,8 +3574,8 @@ export function WorkflowCanvas({
             const isSelected = selectedNodeIds.includes(step.id) || selectedNodeId === step.id;
             const isLocked = lockedNodes.has(step.id);
             const isRunningThis =
-              runningStepId === step.id || (isExecutingWorkflow && liveRun?.current_step_id === step.id);
-            const stepRunState = liveRun?.step_states?.[step.id];
+              runningStepId === step.id || (isExecutingWorkflow && activeExecutionStepId === step.id);
+            const stepRunState = trackedRun?.step_states?.[step.id];
             const isCompleted = stepRunState?.status === "completed" || Boolean(stepOutputs[step.id] && !stepErrors[step.id]);
             const outputText = stepOutputs[step.id] || stepRunState?.output;
             const stepError = stepErrors[step.id] || stepRunState?.error;
@@ -3694,10 +3598,52 @@ export function WorkflowCanvas({
             const isGeneratedName = !step.name || new RegExp(`^${defaultNamePrefix}(?: \\d+)?$`, "i").test(step.name.trim());
             const usesCardShell = !["note", "shape", "section", "text"].includes(step.type);
             const hasCardFrame = usesCardShell || step.type === "note";
-            const shellLabelHeight = usesCardShell ? 22 / zoom : 0;
-            const portCenterOffset = 19 / zoom;
-            const selectedModel = availableModels.find((model) => model.id === step.model) ?? availableModels[0];
+            const shellLabelHeight = usesCardShell ? 22 : 0;
+            const portCenterOffset = workflowPortCenterOffset(zoom);
             const selectedAgent = agents.find((agent) => agent.id === Number(step.agent_id)) ?? agents[0];
+            const resolvedModel = resolveWorkflowStepModel(step, modelOptions, engines, selectedAgent);
+            const renderModelSelect = (maxWidthClass: string, toneClass: string) => {
+              const needsReselection = resolvedModel.kind === "legacy-needs-provider";
+              const isConditionAuto = step.type === "condition" && resolvedModel.kind === "agent-default";
+              const providerTitle = resolvedModel.kind !== "legacy-needs-provider"
+                ? resolvedModel.providerLabel
+                : resolvedModel.matchingProviders.length > 0
+                ? `Select provider (${resolvedModel.matchingProviders.join(", ")})`
+                : "Select provider";
+              return (
+                <Select
+                  value={resolvedModel.key}
+                  onChange={(e) => {
+                    const picked = decodeWorkflowModelKey(e.target.value);
+                    handleUpdateStep(step.id, { provider: picked.provider, model: picked.model });
+                  }}
+                  title={providerTitle ?? undefined}
+                  containerClassName={cn("w-auto min-w-0", maxWidthClass)}
+                  triggerClassName={cn("workflow-model-pill-trigger h-7 !py-0 !px-2 text-xs rounded-full border-0 bg-transparent hover:bg-hover min-w-0", toneClass)}
+                  triggerLabel={
+                    <span className="workflow-model-pill-label">
+                      <span className={cn("truncate", needsReselection && "text-amber-600 dark:text-amber-400")}>
+                        {resolvedModel.label}
+                      </span>
+                      {needsReselection ? (
+                        <span className="workflow-model-provider">Select provider</span>
+                      ) : null}
+                    </span>
+                  }
+                  leadingIcon={
+                    isConditionAuto ? undefined : (
+                      <span className="workflow-model-provider-mark" aria-hidden="true">
+                        {needsReselection
+                          ? "?"
+                          : resolvedModel.providerLabel?.slice(0, 1).toUpperCase() ?? "M"}
+                      </span>
+                    )
+                  }
+                  menuClassName="bg-raised border-line text-ink z-50 max-h-56"
+                  options={buildModelSelectOptions(step.type, resolvedModel)}
+                />
+              );
+            };
             const renderStepResult = () => {
               if (!stepError && !outputText) return null;
               return (
@@ -3819,11 +3765,15 @@ export function WorkflowCanvas({
                   position: "absolute",
                   touchAction: "none",
                   width: `${nodeW}px`,
-                  height: nodeH ? `${nodeH + shellLabelHeight}px` : undefined,
+                  height: !usesCardShell && nodeH ? `${nodeH + shellLabelHeight}px` : undefined,
                   minWidth: `${cfg.minWidth}px`,
                   maxWidth: `${cfg.maxWidth}px`,
-                  minHeight: cfg.minHeight ? `${cfg.minHeight + shellLabelHeight}px` : undefined,
-                  maxHeight: cfg.maxHeight ? `${cfg.maxHeight + shellLabelHeight}px` : undefined,
+                  minHeight: usesCardShell && nodeH
+                    ? `${Math.max(nodeH, cfg.minHeight ?? 0) + shellLabelHeight}px`
+                    : cfg.minHeight
+                    ? `${cfg.minHeight + shellLabelHeight}px`
+                    : undefined,
+                  maxHeight: !usesCardShell && cfg.maxHeight ? `${cfg.maxHeight + shellLabelHeight}px` : undefined,
                   ...(step.type === "note"
                     ? {
                         "--wfn-note": noteToneVar(step.tone),
@@ -4785,7 +4735,7 @@ export function WorkflowCanvas({
 
                 {/* Trigger Node Form (Matches workflow WorkflowTriggerNode options) */}
                 {step.type === "trigger" && (
-                  <div className="flex flex-col gap-3">
+                  <div className="flex flex-1 min-h-0 flex-col justify-between gap-3">
                     {/* Trigger type picker */}
                     <div className="flex items-center justify-between gap-2">
                       <div className="relative flex-1">
@@ -4858,6 +4808,14 @@ export function WorkflowCanvas({
                           </div>
                         )}
                       </div>
+                      {resolvedModel.kind === "legacy-needs-provider" && (
+                        <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                          &ldquo;{resolvedModel.model}&rdquo; has no saved provider
+                          {resolvedModel.matchingProviders.length > 0
+                            ? ` (currently listed under ${resolvedModel.matchingProviders.join(", ")})`
+                            : ""}. Select a provider and model above.
+                        </p>
+                      )}
 
                     </div>
 
@@ -5240,43 +5198,17 @@ export function WorkflowCanvas({
                       />
 
                       {/* Bottom Controls Row */}
-                      <div className="flex items-center justify-between gap-2 text-xs shrink-0">
+                      <div className="flex items-center justify-between gap-2 text-xs shrink-0 min-w-0">
                         {step.type === "llm" ? (
-                          <Select
-                            value={step.model || availableModels[0]?.id || "gemini-2.0-flash"}
-                            onChange={(e) => handleUpdateStep(step.id, { model: e.target.value })}
-                            containerClassName="w-auto max-w-[200px]"
-                            triggerClassName="workflow-model-pill-trigger h-7 !py-0 !px-2 text-xs rounded-full border-0 bg-transparent hover:bg-hover text-ink"
-                            triggerLabel={
-                              <span className="workflow-model-pill-label">
-                                <span className="truncate">{selectedModel?.label ?? step.model ?? "Select model"}</span>
-                                {selectedModel?.provider && <span className="workflow-model-provider">{selectedModel.provider}</span>}
-                              </span>
-                            }
-                            leadingIcon={
-                              <span className="workflow-model-provider-mark" aria-hidden="true">
-                                {selectedModel?.provider?.slice(0, 1).toUpperCase() ?? "M"}
-                              </span>
-                            }
-                            menuClassName="bg-raised border-line text-ink z-50 max-h-56"
-                            options={availableModels.map((m) => ({
-                              value: m.id,
-                              label: (
-                                <div className="flex items-center justify-between gap-3 w-full">
-                                  <span className="truncate">{m.label}</span>
-                                  <span className="text-[10px] text-faint shrink-0">{m.provider}</span>
-                                </div>
-                              ),
-                            }))}
-                          />
+                          renderModelSelect("min-w-0 flex-1 max-w-[215px]", "text-ink")
                         ) : (
-                          <div className="flex items-center gap-1.5 flex-wrap">
+                          <div className="flex items-center justify-between gap-1.5 min-w-0 flex-1">
                             {/* Agent Select */}
                             <Select
                               value={String(step.agent_id || agents[0]?.id || 1)}
                               onChange={(e) => handleUpdateStep(step.id, { agent_id: Number(e.target.value) })}
-                              containerClassName="w-auto max-w-[150px]"
-                              triggerClassName="workflow-agent-pill-trigger h-7 !py-0 !px-2 text-xs rounded-full border-0 bg-transparent hover:bg-hover text-ink"
+                              containerClassName="w-auto min-w-0 max-w-[148px]"
+                              triggerClassName="workflow-agent-pill-trigger h-7 !py-0 !px-2 text-xs rounded-full border-0 bg-transparent hover:bg-hover text-ink min-w-0"
                               triggerLabel={<span className="workflow-agent-pill-label">{selectedAgent?.name ?? "Select agent"}</span>}
                               menuClassName="bg-raised border-line text-ink z-50 max-h-56"
                               leadingIcon={<span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />}
@@ -5292,33 +5224,7 @@ export function WorkflowCanvas({
                             />
 
                             {/* Agent Model Select */}
-                            <Select
-                              value={step.model || availableModels[0]?.id || "gemini-2.0-flash"}
-                              onChange={(e) => handleUpdateStep(step.id, { model: e.target.value })}
-                              containerClassName="w-auto max-w-[160px]"
-                              triggerClassName="workflow-model-pill-trigger h-7 !py-0 !px-2 text-xs rounded-full border-0 bg-transparent hover:bg-hover text-ink/85"
-                              triggerLabel={
-                                <span className="workflow-model-pill-label">
-                                  <span className="truncate">{selectedModel?.label ?? step.model ?? "Select model"}</span>
-                                  {selectedModel?.provider && <span className="workflow-model-provider">{selectedModel.provider}</span>}
-                                </span>
-                              }
-                              menuClassName="bg-raised border-line text-ink z-50 max-h-56"
-                              leadingIcon={
-                                <span className="workflow-model-provider-mark" aria-hidden="true">
-                                  {selectedModel?.provider?.slice(0, 1).toUpperCase() ?? "M"}
-                                </span>
-                              }
-                              options={availableModels.map((m) => ({
-                                value: m.id,
-                                label: (
-                                  <div className="flex items-center justify-between gap-3 w-full">
-                                    <span className="truncate">{m.label}</span>
-                                    <span className="text-[10px] text-faint shrink-0">{m.provider}</span>
-                                  </div>
-                                ),
-                              }))}
-                            />
+                            {renderModelSelect("min-w-0 flex-1", "text-ink/85")}
                           </div>
                         )}
 
@@ -5326,8 +5232,8 @@ export function WorkflowCanvas({
                           <Select
                             value={step.effort || "medium"}
                             onChange={(e) => handleUpdateStep(step.id, { effort: e.target.value })}
-                            containerClassName="w-auto min-w-[105px]"
-                            triggerClassName="workflow-effort-pill-trigger h-7 !py-0 !px-2 text-xs rounded-full border-0 bg-transparent hover:bg-hover text-ink capitalize"
+                            containerClassName="w-auto shrink-0"
+                            triggerClassName="workflow-effort-pill-trigger h-7 !py-0 !px-2 text-xs rounded-full border-0 bg-transparent hover:bg-hover text-ink capitalize whitespace-nowrap"
                             menuClassName="bg-raised border-line text-ink z-50"
                             leadingIcon={
                               <div className="flex items-end gap-0.5 h-3">
@@ -5344,6 +5250,14 @@ export function WorkflowCanvas({
                           />
                         )}
                       </div>
+                      {resolvedModel.kind === "legacy-needs-provider" && (
+                        <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                          &ldquo;{resolvedModel.model}&rdquo; has no saved provider
+                          {resolvedModel.matchingProviders.length > 0
+                            ? ` (currently listed under ${resolvedModel.matchingProviders.join(", ")})`
+                            : ""}. Select a provider and model above.
+                        </p>
+                      )}
 
                     </div>
 
@@ -5393,7 +5307,7 @@ export function WorkflowCanvas({
                       className="w-full py-2 rounded-xl bg-ink hover:opacity-90 text-app text-xs font-semibold flex items-center justify-center gap-1.5 transition-all active:scale-98 disabled:opacity-50 shrink-0"
                     >
                       {isRunningThis ? (
-                        <span className="w-3 h-3 border-2 border-ink border-t-transparent rounded-full animate-spin" />
+                        <span className="w-3 h-3 border-2 border-app border-t-transparent rounded-full animate-spin" />
                       ) : stepError ? (
                         <RotateCcw size={11} />
                       ) : (
@@ -5404,12 +5318,112 @@ export function WorkflowCanvas({
                   </div>
                 )}
 
-                {/* Condition Form */}
-                {step.type === "condition" && (
-                  <div className="flex min-h-0 flex-1 flex-col gap-2.5 text-xs">
-                    <div className="workflow-task-field flex min-h-0 flex-1 flex-col gap-2 rounded-xl p-3">
-                      <label className="flex min-w-0 flex-col gap-1 text-[10px] font-medium uppercase tracking-wide text-muted">
-                        Compare this value
+                {/* Condition Form (openbot Yes/No rule judgment + legacy expression support) */}
+                {step.type === "condition" && (() => {
+                  const isLegacyCondition = isLegacyConditionStep(step);
+                  const takenBranch: "yes" | "no" | undefined = isRunningThis
+                    ? undefined
+                    : stepBranches[step.id] ??
+                      stepRunState?.branch ??
+                      (stepRunState?.result === true ? "yes" : stepRunState?.result === false ? "no" : undefined);
+
+                  if (!isLegacyCondition) {
+                    return (
+                      <div className="flex min-h-0 flex-1 flex-col gap-2 text-xs">
+                        <div className="workflow-task-field flex h-[120px] !min-h-[120px] shrink-0 flex-col justify-between gap-2 rounded-xl p-3">
+                          <textarea
+                            aria-label="Condition rule"
+                            readOnly={isLocked}
+                            value={step.rule || ""}
+                            placeholder="Describe when the run takes Yes"
+                            onChange={(e) => handleUpdateStep(step.id, { rule: e.target.value })}
+                            className="w-full flex-1 min-h-0 bg-transparent border-none text-sm text-ink placeholder:text-faint focus:outline-none resize-none overflow-y-auto font-sans leading-relaxed"
+                          />
+                          <div className="flex items-center justify-between gap-2 text-xs shrink-0 min-w-0">
+                            {renderModelSelect("min-w-0 flex-1", "text-ink")}
+                            {Boolean(step.model) && (
+                              <Select
+                                value={step.effort || "medium"}
+                                onChange={(e) => handleUpdateStep(step.id, { effort: e.target.value })}
+                                containerClassName="w-auto shrink-0"
+                                triggerClassName="workflow-effort-pill-trigger h-7 !py-0 !px-2 text-xs rounded-full border-0 bg-transparent hover:bg-hover text-ink capitalize whitespace-nowrap"
+                                menuClassName="bg-raised border-line text-ink z-50"
+                                leadingIcon={
+                                  <div className="flex items-end gap-0.5 h-3">
+                                    <span className={cn("w-0.5 rounded-full bg-ink", step.effort === "high" || step.effort === "medium" || !step.effort ? "h-2" : "h-1.5")} />
+                                    <span className={cn("w-0.5 rounded-full", step.effort === "high" || step.effort === "medium" || !step.effort ? "h-2.5 bg-ink" : "h-1 bg-line")} />
+                                    <span className={cn("w-0.5 rounded-full", step.effort === "high" ? "h-3 bg-ink" : "h-1 bg-line")} />
+                                  </div>
+                                }
+                                options={[
+                                  { value: "low", label: "Low" },
+                                  { value: "medium", label: "Medium" },
+                                  { value: "high", label: "High" },
+                                ]}
+                              />
+                            )}
+                          </div>
+                        </div>
+                        {resolvedModel.kind === "legacy-needs-provider" && (
+                          <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                            &ldquo;{resolvedModel.model}&rdquo; has no saved provider
+                            {resolvedModel.matchingProviders.length > 0
+                              ? ` (currently listed under ${resolvedModel.matchingProviders.join(", ")})`
+                              : ""}. Select a provider and model above.
+                          </p>
+                        )}
+                        <div
+                          className={cn(
+                            "h-8 shrink-0 rounded-lg bg-raised px-3 flex items-center justify-between text-xs font-medium text-ink transition-opacity",
+                            takenBranch === "no" && "opacity-50"
+                          )}
+                        >
+                          <span>Yes</span>
+                          {takenBranch === "yes" && (
+                            <CheckCircle2 size={13} className="text-emerald-500 shrink-0" aria-label="Taken" />
+                          )}
+                        </div>
+                        <div
+                          className={cn(
+                            "h-8 shrink-0 rounded-lg bg-raised px-3 flex items-center justify-between text-xs font-medium text-ink transition-opacity",
+                            takenBranch === "yes" && "opacity-50"
+                          )}
+                        >
+                          <span>No</span>
+                          {takenBranch === "no" && (
+                            <CheckCircle2 size={13} className="text-emerald-500 shrink-0" aria-label="Taken" />
+                          )}
+                        </div>
+                        {stepError ? renderStepResult() : null}
+                        <button
+                          type="button"
+                          disabled={isRunningThis || isLocked}
+                          onClick={() => handleRunStep(step.id)}
+                          className="workflow-run-button w-full py-2 rounded-xl bg-ink text-app text-xs font-semibold flex items-center justify-center gap-1.5 transition-all active:scale-[0.99] disabled:opacity-50 shrink-0"
+                        >
+                          {isRunningThis ? <span className="w-3 h-3 border-2 border-app border-t-transparent rounded-full animate-spin" /> : stepError ? <RotateCcw size={12} /> : <Play size={12} className="fill-current" />}
+                          <span>{stepError ? "Retry" : "Run"}</span>
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className="flex min-h-0 flex-1 flex-col gap-2.5 text-xs">
+                      <div className="workflow-task-field flex min-h-0 flex-1 flex-col gap-2 rounded-xl p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-medium uppercase tracking-wide text-muted">
+                            Compare this value
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isLocked}
+                            onClick={() => handleUpdateStep(step.id, { target: "", value: "", rule: "" })}
+                            className="text-[10px] font-medium text-accent hover:underline disabled:opacity-50"
+                          >
+                            Switch to Yes/No rule
+                          </button>
+                        </div>
                         <input
                           type="text"
                           value={step.target || ""}
@@ -5417,49 +5431,49 @@ export function WorkflowCanvas({
                           onChange={(e) => handleUpdateStep(step.id, { target: e.target.value })}
                           className="w-full rounded-lg border border-line bg-inset px-2.5 py-2 text-xs normal-case tracking-normal text-ink font-mono placeholder:font-sans placeholder:text-faint"
                         />
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <Select
-                        value={step.operator || "contains"}
-                        onChange={(e) =>
-                          handleUpdateStep(step.id, {
-                            operator: e.target.value as WorkflowStep["operator"],
-                          })
-                        }
-                        containerClassName="w-auto min-w-[125px]"
-                        triggerClassName="h-8 !py-1 !px-2.5 text-xs rounded-lg bg-inset border-line hover:bg-hover text-ink"
-                        menuClassName="bg-raised border-line text-ink z-50"
-                        options={[
-                          { value: "contains", label: "contains" },
-                          { value: "equals", label: "equals" },
-                          { value: "not_equals", label: "not equals" },
-                          { value: "matches_regex", label: "matches regex" },
-                          { value: "is_empty", label: "is empty" },
-                          { value: "is_not_empty", label: "is not empty" },
-                        ]}
-                        />
+                        <div className="flex items-center gap-2">
+                          <Select
+                            value={step.operator || "contains"}
+                            onChange={(e) =>
+                              handleUpdateStep(step.id, {
+                                operator: e.target.value as WorkflowStep["operator"],
+                              })
+                            }
+                            containerClassName="w-auto min-w-[125px]"
+                            triggerClassName="h-8 !py-1 !px-2.5 text-xs rounded-lg bg-inset border-line hover:bg-hover text-ink"
+                            menuClassName="bg-raised border-line text-ink z-50"
+                            options={[
+                              { value: "contains", label: "contains" },
+                              { value: "equals", label: "equals" },
+                              { value: "not_equals", label: "not equals" },
+                              { value: "matches_regex", label: "matches regex" },
+                              { value: "is_empty", label: "is empty" },
+                              { value: "is_not_empty", label: "is not empty" },
+                            ]}
+                          />
 
-                        <input
-                        type="text"
-                        value={step.value || ""}
-                        placeholder="Value to check"
-                        onChange={(e) => handleUpdateStep(step.id, { value: e.target.value })}
-                        className="min-w-0 flex-1 bg-inset border border-line rounded-lg px-2.5 py-2 text-xs text-ink placeholder:text-faint"
-                        />
+                          <input
+                            type="text"
+                            value={step.value || ""}
+                            placeholder="Value to check"
+                            onChange={(e) => handleUpdateStep(step.id, { value: e.target.value })}
+                            className="min-w-0 flex-1 bg-inset border border-line rounded-lg px-2.5 py-2 text-xs text-ink placeholder:text-faint"
+                          />
+                        </div>
                       </div>
+                      {renderStepResult()}
+                      <button
+                        type="button"
+                        disabled={isRunningThis || isLocked}
+                        onClick={() => handleRunStep(step.id)}
+                        className="workflow-run-button w-full py-2 rounded-xl bg-ink text-app text-xs font-semibold flex items-center justify-center gap-1.5 transition-all active:scale-[0.99] disabled:opacity-50 shrink-0"
+                      >
+                        {isRunningThis ? <span className="w-3 h-3 border-2 border-app border-t-transparent rounded-full animate-spin" /> : stepError ? <RotateCcw size={12} /> : <Play size={12} className="fill-current" />}
+                        <span>{stepError ? "Retry" : "Run"}</span>
+                      </button>
                     </div>
-                    {renderStepResult()}
-                    <button
-                      type="button"
-                      disabled={isRunningThis || isLocked}
-                      onClick={() => handleRunStep(step.id)}
-                      className="workflow-run-button w-full py-2 rounded-xl bg-ink text-app text-xs font-semibold flex items-center justify-center gap-1.5 transition-all active:scale-[0.99] disabled:opacity-50 shrink-0"
-                    >
-                      {isRunningThis ? <span className="w-3 h-3 border-2 border-app border-t-transparent rounded-full animate-spin" /> : stepError ? <RotateCcw size={12} /> : <Play size={12} className="fill-current" />}
-                      <span>{stepError ? "Retry" : "Run"}</span>
-                    </button>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {/* Human Approval Form */}
                 {step.type === "approval" && (
@@ -5474,7 +5488,7 @@ export function WorkflowCanvas({
                       />
                     </div>
 
-                    {liveRun?.status === "waiting_approval" && (
+                    {trackedRun?.status === "waiting_approval" && (
                       <div className="rounded-xl bg-amber-950/20 border border-amber-600/40 p-2.5 flex flex-col gap-2">
                         <span className="text-[11px] font-semibold text-amber-300">
                           Waiting for your approval:
@@ -5757,7 +5771,11 @@ export function WorkflowCanvas({
                 )}
 
                 {/* Right Output Ports */}
-                {step.type === "condition" ? (
+                {step.type === "condition" ? (() => {
+                  const isLegacyCondition = isLegacyConditionStep(step);
+                  const yesPortY = isLegacyCondition ? 46 : 152;
+                  const noPortY = isLegacyCondition ? 74 : 192;
+                  return (
                   <>
                     {(() => {
                       const isTrueActive =
@@ -5780,24 +5798,28 @@ export function WorkflowCanvas({
                       return (
                         <div
                           onPointerDown={(e) =>
-                            handlePortPointerDown(e, step.id, "true", pos.x + nodeW + portCenterOffset, pos.y + 46)
+                            handlePortPointerDown(e, step.id, "true", pos.x + nodeW + portCenterOffset, pos.y + yesPortY)
                           }
-                          style={{ top: "46px" }}
-                          data-connected={step.if_true ? "true" : undefined}
-                          data-workflow-tooltip="True"
+                          style={{ top: `${yesPortY}px` }}
+                          data-connected={getStepEdges(step).some((edge) => edge.port === "true") ? "true" : undefined}
+                          data-workflow-tooltip={isLegacyCondition ? "True" : "Yes"}
                           className={cn(
-                            "workflow-port workflow-output-port absolute -translate-y-1/2 w-[22px] h-[22px] rounded-full bg-emerald-50 border border-emerald-500 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950 dark:border-emerald-500/90 dark:text-emerald-300 dark:hover:bg-emerald-900 hover:scale-115 dark:hover:border-emerald-300 cursor-crosshair flex items-center justify-center z-20 shadow-md transition-all select-none",
+                            isLegacyCondition
+                              ? "workflow-port workflow-output-port absolute -translate-y-1/2 w-[22px] h-[22px] rounded-full bg-emerald-50 border border-emerald-500 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950 dark:border-emerald-500/90 dark:text-emerald-300 dark:hover:bg-emerald-900 hover:scale-115 dark:hover:border-emerald-300 cursor-crosshair flex items-center justify-center z-20 shadow-md transition-all select-none"
+                              : "workflow-port workflow-output-port absolute -translate-y-1/2 w-[22px] h-[22px] rounded-full bg-raised border border-line text-muted hover:border-ink hover:text-ink hover:scale-115 hover:bg-hover cursor-crosshair flex items-center justify-center z-20 text-[10px] font-mono font-bold shadow-md transition-all select-none",
                             isTrueInvalid
                               ? "border-red-400 bg-red-600 text-white scale-125 ring-4 ring-red-500/40 shadow-lg"
                               : isTrueValid
                               ? "scale-125 ring-4 ring-emerald-500/40 shadow-lg border-emerald-300"
                               : isTrueActive
                               ? "border-ink bg-emerald-600 text-white scale-115"
+                              : !isLegacyCondition && getStepEdges(step).some((edge) => edge.port === "true")
+                              ? "border-muted text-ink bg-hover"
                               : ""
                           )}
-                          title="True branch port"
+                          title={isLegacyCondition ? "True branch port" : "Yes branch (drag to connect)"}
                         >
-                          <Check size={11} strokeWidth={2.5} />
+                          {isLegacyCondition ? <Check size={11} strokeWidth={2.5} /> : "T"}
                           {isTrueActive && (
                             <div
                               className={cn(
@@ -5805,7 +5827,7 @@ export function WorkflowCanvas({
                                 isTrueInvalid ? "border-red-500/80 text-red-600 dark:text-red-300" : "border-line text-ink"
                               )}
                             >
-                              True
+                              {isLegacyCondition ? "True" : "Yes"}
                             </div>
                           )}
                         </div>
@@ -5832,24 +5854,28 @@ export function WorkflowCanvas({
                       return (
                         <div
                           onPointerDown={(e) =>
-                            handlePortPointerDown(e, step.id, "false", pos.x + nodeW + portCenterOffset, pos.y + 74)
+                            handlePortPointerDown(e, step.id, "false", pos.x + nodeW + portCenterOffset, pos.y + noPortY)
                           }
-                          style={{ top: "74px" }}
-                          data-connected={step.if_false ? "true" : undefined}
-                          data-workflow-tooltip="False"
+                          style={{ top: `${noPortY}px` }}
+                          data-connected={getStepEdges(step).some((edge) => edge.port === "false") ? "true" : undefined}
+                          data-workflow-tooltip={isLegacyCondition ? "False" : "No"}
                           className={cn(
-                            "workflow-port workflow-output-port absolute -translate-y-1/2 w-[22px] h-[22px] rounded-full bg-amber-50 border border-amber-500 text-amber-700 hover:bg-amber-100 dark:bg-amber-950 dark:border-amber-500/90 dark:text-amber-300 dark:hover:bg-amber-900 hover:scale-115 dark:hover:border-amber-300 cursor-crosshair flex items-center justify-center z-20 shadow-md transition-all select-none",
+                            isLegacyCondition
+                              ? "workflow-port workflow-output-port absolute -translate-y-1/2 w-[22px] h-[22px] rounded-full bg-amber-50 border border-amber-500 text-amber-700 hover:bg-amber-100 dark:bg-amber-950 dark:border-amber-500/90 dark:text-amber-300 dark:hover:bg-amber-900 hover:scale-115 dark:hover:border-amber-300 cursor-crosshair flex items-center justify-center z-20 shadow-md transition-all select-none"
+                              : "workflow-port workflow-output-port absolute -translate-y-1/2 w-[22px] h-[22px] rounded-full bg-raised border border-line text-muted hover:border-ink hover:text-ink hover:scale-115 hover:bg-hover cursor-crosshair flex items-center justify-center z-20 text-[10px] font-mono font-bold shadow-md transition-all select-none",
                             isFalseInvalid
                               ? "border-red-400 bg-red-600 text-white scale-125 ring-4 ring-red-500/40 shadow-lg"
                               : isFalseValid
                               ? "scale-125 ring-4 ring-amber-500/40 shadow-lg border-amber-300"
                               : isFalseActive
                               ? "border-ink bg-amber-600 text-white scale-115"
+                              : !isLegacyCondition && getStepEdges(step).some((edge) => edge.port === "false")
+                              ? "border-muted text-ink bg-hover"
                               : ""
                           )}
-                          title="False branch port"
+                          title={isLegacyCondition ? "False branch port" : "No branch (drag to connect)"}
                         >
-                          <X size={11} strokeWidth={2.5} />
+                          {isLegacyCondition ? <X size={11} strokeWidth={2.5} /> : "T"}
                           {isFalseActive && (
                             <div
                               className={cn(
@@ -5857,14 +5883,15 @@ export function WorkflowCanvas({
                                 isFalseInvalid ? "border-red-500/80 text-red-600 dark:text-red-300" : "border-line text-ink"
                               )}
                             >
-                              False
+                              {isLegacyCondition ? "False" : "No"}
                             </div>
                           )}
                         </div>
                       );
                     })()}
                   </>
-                ) : step.type === "approval" ? (
+                  );
+                })() : step.type === "approval" ? (
                   <>
                     {(() => {
                       const isApproveActive =
@@ -5890,7 +5917,7 @@ export function WorkflowCanvas({
                             handlePortPointerDown(e, step.id, "approve", pos.x + nodeW + portCenterOffset, pos.y + 46)
                           }
                           style={{ top: "46px" }}
-                          data-connected={step.on_approve ? "true" : undefined}
+                          data-connected={getStepEdges(step).some((edge) => edge.port === "approve") ? "true" : undefined}
                           data-workflow-tooltip="Approve"
                           className={cn(
                             "workflow-port workflow-output-port absolute -translate-y-1/2 w-[22px] h-[22px] rounded-full bg-emerald-50 border border-emerald-500 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950 dark:border-emerald-500/90 dark:text-emerald-300 dark:hover:bg-emerald-900 hover:scale-115 dark:hover:border-emerald-300 cursor-crosshair flex items-center justify-center z-20 shadow-md transition-all select-none",
@@ -5942,7 +5969,7 @@ export function WorkflowCanvas({
                             handlePortPointerDown(e, step.id, "reject", pos.x + nodeW + portCenterOffset, pos.y + 74)
                           }
                           style={{ top: "74px" }}
-                          data-connected={step.on_reject ? "true" : undefined}
+                          data-connected={getStepEdges(step).some((edge) => edge.port === "reject") ? "true" : undefined}
                           data-workflow-tooltip="Reject"
                           className={cn(
                             "workflow-port workflow-output-port absolute -translate-y-1/2 w-[22px] h-[22px] rounded-full bg-rose-50 border border-rose-500 text-rose-700 hover:bg-rose-100 dark:bg-rose-950 dark:border-rose-500/90 dark:text-rose-300 dark:hover:bg-rose-900 hover:scale-115 dark:hover:border-rose-300 cursor-crosshair flex items-center justify-center z-20 shadow-md transition-all select-none",
@@ -6004,7 +6031,7 @@ export function WorkflowCanvas({
                         style={{
                           top: `${step.type === "trigger" ? getTriggerPortOffsetY(step) : 48}px`,
                         }}
-                        data-connected={step.next_step_id ? "true" : undefined}
+                        data-connected={getStepEdges(step).some((edge) => edge.port === "out") ? "true" : undefined}
                         data-workflow-tooltip="Text"
                         className={cn(
                           "workflow-port workflow-output-port absolute -translate-y-1/2 w-[22px] h-[22px] rounded-full bg-raised border transition-all cursor-crosshair flex items-center justify-center z-20 text-[10px] font-mono font-bold select-none shadow-md",
@@ -6266,7 +6293,7 @@ export function WorkflowCanvas({
                   onClick={() => {
                     const edge = canvasContextMenu.edge;
                     if (!edge) return;
-                    handleDisconnectWire(edge.fromStepId, edge.port);
+                    handleDisconnectWire(edge.fromStepId, edge.port, edge.toStepId, edge.targetPort);
                     setCanvasContextMenu(null);
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-rose-600 transition-colors hover:bg-hover"
@@ -6514,13 +6541,7 @@ export function WorkflowCanvas({
                   >
                     {/* Connections keep the overview readable when the nodes are far apart. */}
                     {effectiveSteps.flatMap((step) => {
-                      const targets = step.type === "condition"
-                        ? [step.if_true, step.if_false]
-                        : step.type === "approval"
-                        ? [step.on_approve, step.on_reject]
-                        : "next_step_id" in step
-                        ? [step.next_step_id]
-                        : [];
+                      const targets = getStepEdges(step).map((edge) => edge.target_step_id);
                       const from = nodePositions[step.id] || { x: 420, y: 140 };
                       const fromSize = getNodeSize(step);
                       return targets.flatMap((targetId, index) => {

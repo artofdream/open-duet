@@ -2,7 +2,7 @@
   "expo": {
     "name": "Suparagent",
     "slug": "suparagent",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "orientation": "portrait",
     "scheme": "suparagent",
     "userInterfaceStyle": "automatic",
@@ -17,7 +17,7 @@
     },
     "android": {
       "package": "ai.suparagent.app",
-      "versionCode": 5
+      "versionCode": 6
     },
     "plugins": [
       "expo-router",
@@ -26,7 +26,7 @@
         "expo-camera",
         {
           "cameraPermission": "Suparagent uses the camera only to scan the pairing QR code shown by your own server.",
-          "microphonePermission": false,
+          "microphonePermission": "Suparagent uses the microphone only while you record a message to dictate.",
           "recordAudioAndroid": false
         }
       ],
@@ -35,11 +35,38 @@
         {
           "photosPermission": "Suparagent reads a photo only when you choose one to attach to a message.",
           "cameraPermission": "Suparagent uses the camera only to scan the pairing QR code shown by your own server.",
-          "microphonePermission": false
+          "microphonePermission": "Suparagent uses the microphone only while you record a message to dictate."
         }
       ],
       "expo-font",
-      "expo-sharing",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Suparagent uses the microphone only while you record a message to dictate.",
+          "enableBackgroundPlayback": false
+        }
+      ],
+      ["expo-local-authentication", { "faceIDPermission": "Suparagent uses Face ID only to unlock the app when you turn on app lock." }],
+      [
+        "expo-sharing",
+        {
+          "ios": {
+            "enabled": true,
+            "activationRule": {
+              "supportsText": true,
+              "supportsWebUrlWithMaxCount": 1,
+              "supportsImageWithMaxCount": 8,
+              "supportsFileWithMaxCount": 8
+            }
+          },
+          "android": {
+            "enabled": true,
+            "singleShareMimeTypes": ["text/*", "image/*", "application/json"],
+            "multipleShareMimeTypes": ["text/*", "image/*", "application/json"]
+          }
+        }
+      ],
+      "expo-notifications",
       [
         "expo-build-properties",
         {

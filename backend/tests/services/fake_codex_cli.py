@@ -51,7 +51,17 @@ args = sys.argv[1:]
 log(event="argv", argv=args, cwd=os.getcwd())
 
 if args[:1] == ["--version"]:
-    if plan.get("version_hang"):
+    hang_attempts = int(plan.get("version_hang_attempts", 0) or 0)
+    version_calls = (
+        sum(
+            1
+            for line in (base / "log.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip() and (json.loads(line).get("argv") or [])[:1] == ["--version"]
+        )
+        if hang_attempts > 0
+        else 0
+    )
+    if plan.get("version_hang") or (hang_attempts > 0 and version_calls <= hang_attempts):
         time.sleep(60)
     print("codex-cli 0.162.1")
     sys.exit(0)

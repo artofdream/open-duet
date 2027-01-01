@@ -15,6 +15,9 @@ from pathlib import Path
 
 DATABASE_FILE_NAME = "suparagent.db"
 WORKSPACE_DIR_NAME = "local"
+# Set on a request by the phone access listener (app/desktop/phone_access.py). Only that server-side code
+# writes it: nothing a client sends can reach the request scope.
+PHONE_SCOPE_KEY = "suparagent.phone"
 
 
 @dataclass(frozen=True)

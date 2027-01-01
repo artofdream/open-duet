@@ -11,6 +11,7 @@ account's email or organisation.
 import asyncio
 import os
 import signal
+import subprocess
 import sys
 from dataclasses import dataclass
 
@@ -19,6 +20,32 @@ from app.services.local_claude_runner import child_env
 from app.core import host_exec
 
 MAX_PROBE_OUTPUT_BYTES = 64_000
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+_LOCAL_NO_PROXY = ("127.0.0.1", "localhost", "::1")
+
+
+def with_local_no_proxy(env: dict[str, str]) -> dict[str, str]:
+    """Ensure local loopback addresses bypass configured proxies (Windows/POSIX)."""
+    has_proxy = any(
+        key.upper() in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY") and str(val).strip()
+        for key, val in env.items()
+    )
+    if not has_proxy:
+        return env
+    existing = ""
+    for key in list(env.keys()):
+        if key.upper() == "NO_PROXY" and str(env[key]).strip():
+            existing = env[key]
+            if sys.platform == "win32" and key != "NO_PROXY":
+                del env[key]
+    merged: list[str] = []
+    for entry in [*existing.split(","), *_LOCAL_NO_PROXY]:
+        cleaned = entry.strip()
+        if cleaned and cleaned not in merged:
+            merged.append(cleaned)
+    out = dict(env)
+    out["NO_PROXY"] = ",".join(merged)
+    return out
 
 
 @dataclass
@@ -40,12 +67,16 @@ def kill_group(proc: asyncio.subprocess.Process) -> None:
     started. Never raises."""
     try:
         if sys.platform == "win32":
-            import subprocess
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=_CREATE_NO_WINDOW,
+            )
             proc.kill()
         else:
             os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired, OSError):
         pass
     try:
         proc.kill()
@@ -56,15 +87,17 @@ def kill_group(proc: asyncio.subprocess.Process) -> None:
 async def run(args: list[str], *, timeout: float, cwd: str | None = None, env: dict | None = None) -> ProbeRun:
     try:
         host_exec.ensure_allowed("an engine check")
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd or os.path.expanduser("~"),
-            env=env if env is not None else child_env(),
-            start_new_session=sys.platform != "win32",
-        )
+        kwargs: dict = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": cwd or os.path.expanduser("~"),
+            "env": with_local_no_proxy(env if env is not None else child_env()),
+            "start_new_session": sys.platform != "win32",
+        }
+        if _CREATE_NO_WINDOW:
+            kwargs["creationflags"] = _CREATE_NO_WINDOW
+        proc = await asyncio.create_subprocess_exec(*args, **kwargs)
     except (OSError, ValueError) as exc:
         return ProbeRun(None, "", "", failed_to_start=exc.__class__.__name__)
     await asyncio.to_thread(engine_processes.record, proc.pid, args[0])
@@ -93,7 +126,7 @@ async def _finish_probe(proc: asyncio.subprocess.Process, timeout: float) -> Pro
     try:
         out, err = await asyncio.wait_for(finish(), timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-        kill_group(proc)
+        await asyncio.to_thread(kill_group, proc)
         try:
             await asyncio.wait_for(proc.wait(), 2)
         except (asyncio.TimeoutError, ProcessLookupError):

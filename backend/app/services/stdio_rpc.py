@@ -10,12 +10,15 @@ size is capped; past it the process is killed and `over_limit` is set.
 
 import asyncio
 import json
+import subprocess
 import sys
 
 from app.core import engine_processes
-from app.services.cli_probe import kill_group
+from app.services.cli_probe import kill_group, with_local_no_proxy
 from app.services.local_claude_runner import child_env
 from app.core import host_exec
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 STDERR_TAIL_BYTES = 4000
 # Everything a turn's process may send. Tool results are most of it, so this is
@@ -62,21 +65,23 @@ class StdioRpc:
     @classmethod
     async def spawn(cls, args: list[str], *, cwd: str, max_bytes: int, env: dict | None = None, diagnostic=None, sandbox: bool = False, sandbox_writable=(), sandbox_readonly=()) -> "StdioRpc":
         host_exec.ensure_allowed("an engine process")
-        env = env if env is not None else child_env()
+        env = with_local_no_proxy(env if env is not None else child_env())
         if sandbox:
             from app.core import turn_sandbox
             await asyncio.to_thread(turn_sandbox.self_check)
             args = turn_sandbox.command(args, cwd=cwd, env=env, writable=sandbox_writable, readonly=sandbox_readonly)
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd,
-            env=env,
-            start_new_session=sys.platform != "win32",
-            limit=LINE_LIMIT_BYTES,
-        )
+        kwargs: dict = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": cwd,
+            "env": env,
+            "start_new_session": sys.platform != "win32",
+            "limit": LINE_LIMIT_BYTES,
+        }
+        if _CREATE_NO_WINDOW:
+            kwargs["creationflags"] = _CREATE_NO_WINDOW
+        proc = await asyncio.create_subprocess_exec(*args, **kwargs)
         # Recorded until it ends, so a hard kill of the backend leaves nothing
         # the next start cannot find (app/core/engine_processes.py).
         await asyncio.to_thread(engine_processes.record, proc.pid, args[0])
@@ -207,7 +212,10 @@ class StdioRpc:
                     await asyncio.wait_for(self.proc.wait(), grace_seconds)
                 except asyncio.TimeoutError:
                     pass
-            self.kill()
+            if sys.platform == "win32":
+                await asyncio.to_thread(self.kill)
+            else:
+                self.kill()
         try:
             await asyncio.wait_for(self.proc.wait(), 5)
         except (asyncio.TimeoutError, ProcessLookupError):

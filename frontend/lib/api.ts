@@ -1366,6 +1366,14 @@ export type CalendarCallInput = {
 };
 
 
+export type WorkflowStepPort = "out" | "true" | "false" | "approve" | "reject";
+export type WorkflowTargetPortType = "text" | "image" | "file";
+export type WorkflowStepEdge = {
+  port: WorkflowStepPort;
+  target_step_id: string;
+  target_port: WorkflowTargetPortType;
+};
+
 export type WorkflowStep = {
   id: string;
   name: string;
@@ -1391,12 +1399,15 @@ export type WorkflowStep = {
   size?: string | number;
   align?: string;
   bold?: boolean;
-  model?: string;
+  provider?: string | null;
+  model?: string | null;
   effort?: string | null;
   system_prompt?: string | null;
   approval_mode?: ApprovalMode;
   next_step_id?: string | null;
   target_port?: "text" | "image" | "file";
+  edges?: WorkflowStepEdge[];
+  rule?: string | null;
   target?: string;
   operator?: "contains" | "not_contains" | "equals" | "not_equals" | "matches_regex" | "is_empty" | "is_not_empty";
   value?: string;
@@ -1447,6 +1458,7 @@ export type WorkflowRun = {
     output?: string;
     error?: string;
     result?: boolean;
+    branch?: "yes" | "no";
     branch_taken?: string;
     decision?: string;
     notes?: string;
@@ -2616,7 +2628,7 @@ export const api = {
   cancelWorkflowRun: (runId: number) =>
     request<WorkflowRun>(`/workflows/runs/${runId}/cancel`, { method: "POST" }),
   runWorkflowStep: (workflowId: number, stepId: string, input: Record<string, unknown> = {}) =>
-    request<{ step_id: string; status: string; output: string }>(
+    request<{ step_id: string; status: string; output: string; result?: boolean; branch?: "yes" | "no" }>(
       `/workflows/${workflowId}/steps/${stepId}/run`,
       { method: "POST", body: JSON.stringify({ input }) }
     ),

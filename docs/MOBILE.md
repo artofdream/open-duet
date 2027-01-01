@@ -1,6 +1,6 @@
 # Phone app
 
-A phone app for the server you run yourself. It pairs with your server as a
+A phone app for your Suparagent desktop app or the server you run yourself. It pairs as a
 chat-only device, so you can read and start conversations, watch answers arrive,
 stop one, and allow or deny a tool call from your phone. The server keeps
 everything: agents, conversations, keys and files stay on it.
@@ -42,11 +42,32 @@ an Android emulator in Expo Go, not on iOS or a physical phone. See
   Markdown (headings, lists, tables, bold, italic, code, quotes, links). A wide table
   scrolls sideways so no column is cut off. There is no HTML, and only `http` and
   `https` links can be tapped; they open in your browser.
+- **Queued messages.** While an answer runs you can write the next message; it waits above the box
+  and is sent when the answer ends. The phone holds it, not the server, so it is sent only while that
+  conversation is open on the phone. A message written while the connection is down waits the same way.
+  If the connection broke during a send, the phone cannot know whether the server got it: it says so and
+  never sends it again by itself. Check the conversation, then choose **Send again** or **Discard**.
+- **Offline reading.** The phone keeps the conversation list and the newest 200 entries of the last 20
+  conversations you opened, and shows them while the server cannot be reached. They and unsent messages are
+  stored in the app's own storage, without extra encryption, and are deleted when you sign out or the phone
+  is revoked (a revoked phone that is offline keeps them until it next reaches the server). Attached images
+  are not saved, and new conversations, rooms and file uploads need a connection.
+- **Routines.** A phone paired with **Chat, files and agents** shows **Routines** in Settings: each routine
+  with its schedule, and on a tap its recent runs and **Run now**. A run opens its conversation. A routine with
+  uninterrupted access or connected app grants can only be started from the web app. Creating, editing and
+  pausing stay there too. Checked by automated tests only, not on a device.
+- **Cards.** What the web app draws as a card shows on the phone too. A request to sign in, to connect an app
+  or to turn a setting on says what is needed and to do it on your computer. Check-backs, automatic continues,
+  delegated work, team notices and routine or skill changes show what happened. A page, chart or table an agent
+  made shows its title; open it on your computer. A proposed team change shows every field it would set, with
+  **Approve** and **Decline** on a phone paired with **Chat, files and agents**.
+- **Continue.** When the last answer stopped because the engine went quiet, ran out of time or hit its length
+  limit, **Continue** under it sends "Continue where you left off."
 - **Chat look.** A conversation's header shows the agent's picture, the title and the agent's
   name. Your messages are a neutral bubble and the agent's answers are plain text, as on the web.
   A round button appears over the corner while you are scrolled up from the newest message and
   takes you back to it. Every tappable control is at least 44 points.
-- **Look.** The colors, corner radii, typeface (Geist and Geist Mono) and agent colors are the web
+- **Look.** The colors, corner radii, typeface (Inter and Geist Mono) and agent colors are the web
   app's, in the light and dark looks. An agent is shown as a circle with its first letter on its own
   color, as on the web; a plain chat gets a chat glyph. A test reads the web stylesheet and fails when a
   phone color or radius differs from the web's.
@@ -70,9 +91,24 @@ an Android emulator in Expo Go, not on iOS or a physical phone. See
   [everyday features](EVERYDAY.md)), up to 8 per message. Files upload as you pick
   them, you can remove one before sending, and a file the server refuses is named
   with the reason while the others still attach. Photos use the system photo
-  picker and files the system file picker; the app asks for no camera or
-  microphone permission for this. Sent photos show as thumbnails in the
+  picker and files the system file picker; attaching asks for no camera or
+  microphone permission. Sent photos show as thumbnails in the
   conversation.
+- **Voice.** The microphone button in the message box records up to five minutes and puts the
+  words in the box; you still press Send. The first time in each app session the phone names who
+  will transcribe (local Whisper on your server, or OpenAI with your server's key) and asks you to
+  agree. The recording goes to your server, which stores neither it nor the words; the phone
+  deletes its copy. Your server needs ffmpeg and one of those two. **Read aloud** under an answer
+  uses the phone's own voice; code blocks are skipped. There are no voice calls. Not yet tried on
+  a device.
+- **Share into the app.** Share text, a link, images or text files from another app
+  and choose a new or recent conversation. Nothing is sent until you tap **Send**, and
+  **Cancel** drops it. The same size and type limits as attachments apply. This needs a
+  built app, not Expo Go.
+- **App lock.** **App lock** in Settings asks for your fingerprint, face or passcode when
+  the app opens, and again after 30 seconds or more away. It is off by default and only
+  hides the app on this phone; it does not hide the preview in the app switcher.
+  "Sign out instead" on the lock screen forgets the server.
 - **Dark theme.** The app follows the phone's light or dark setting. There is no
   switch of its own. Text and background pairs are checked for contrast in both
   looks. Only checked by tests so far, not by eye on a device (see below).
@@ -97,9 +133,27 @@ an Android emulator in Expo Go, not on iOS or a physical phone. See
   session. If the phone cannot reach the server at that moment, it only forgets
   the token on the phone; revoke it in **Settings → Devices** on the web app.
 
-It does not do: push notifications (an approval reaches you only while the app is
-open), deleting agents, engine, routine or settings management, exporting a room, or
-more than one server. "Always allow" rules are not offered; use the web app for those.
+It does not do: adding to an answer while it is running (a message waits for it to end), signing in to
+sites or connecting apps, cancelling a check-back, deleting agents, engine or settings management, creating
+or editing routines, exporting a room, or more than one server. [Alerts](#alerts) are opt-in and have not
+been tried on a real phone.
+"Always allow" rules are not offered; use the web app for those.
+
+## Alerts
+
+**Settings → Alerts** is off until you turn it on. Your server then checks every few seconds and
+sends an alert when a tool call waits for approval, or a turn you started finishes or fails.
+The alert holds a fixed sentence and the conversation's number, never a title, prompt, file name or
+tool input. It travels from your server to Expo's push service (`exp.host`) and on to Apple or
+Google, so your server needs outbound HTTPS, and those services see the push token and that an alert
+happened. Tapping it opens the conversation; you approve there. Signing out or revoking the phone
+ends the alerts. Delivery is best effort. Hosted workspaces have no alerts yet.
+
+Alerts need an installed build: Expo Go on Android cannot receive them. To make one, run
+`npx eas-cli init` in `mobile/` (your own Expo account, which adds the project id to `app.json`),
+set up push credentials with `npx eas-cli credentials` (an FCM key and `google-services.json` for
+Android, an Apple push key for iOS), then `npx eas-cli build --profile preview`. None of this has
+been run, and no alert has been received on a phone.
 
 ## What your server needs
 
@@ -120,6 +174,14 @@ more than one server. "Always allow" rules are not offered; use the web app for 
   server answers 421 and the app says it does not accept the address.
 
 ## Pair the phone
+
+**With the desktop app** (no server of your own needed): open **Settings → Account & privacy → Devices**, choose
+**Turn on phone access**, then **Create pairing code**, and scan the QR code with the phone app. The phone must be on
+the same network, and the computer awake with the app open. See [phone access](AUTH.md#phone-access-desktop-app),
+including what plain HTTP exposes,
+the keep-awake, Tailscale and relay switches, and **Find my computer on this Wi-Fi**. Not yet tried from a packaged desktop app with a real phone.
+
+**With your own server:**
 
 1. In the web app, open **Settings → Devices**, set Access to **Chat only**, and
    choose **Create pairing code**. A chat-only code shows a second QR code and link
@@ -201,6 +263,7 @@ from a short folder path, or build on EAS, WSL, Linux or macOS. See `mobile/AGEN
 | Tables and search | Automated: Jest tests, lint, typecheck and a bundle export; the server's paged search with its own tests on SQLite. On an Android emulator in Expo Go against a throwaway backend with seeded data (no agent run): a seven-column table with long cells scrolls sideways to every column, wraps, keeps right alignment and inline code, and shows the text after it, also at 1.5x system font size; search for a word in 91 hits loaded five pages (offsets 0 to 80, each once), marked the matches, closed the keyboard on drag, and a result in the middle of a 14-turn conversation opened at that message. Not checked: a standalone build, a physical phone, iOS, a server with thousands of conversations. In that same Expo Go session the message box was still hidden under the full Gboard keyboard (see the keyboard note below). |
 | QR scanning and HTTPS | The Android emulator in Expo Go: scanning the QR code from the web app filled in the server and code and waited for Connect; pairing worked over HTTPS with a valid certificate, and a server with an untrusted certificate was refused. |
 | Agents, rooms and plain HTTP on the local network | Automated: Jest tests, lint, typecheck and a bundle export, and backend tests for the `manage` scope and its field guards. On an Android emulator in Expo Go against a throwaway backend (no agent run): pairing with `http://10.0.2.2:8000` (the "Not encrypted" note showed), a "Chat, files and agents" phone seeing Settings → Agents, creating an agent that asks first, duplicating it, archiving the copy and showing archived ones, editing a name and a title, and the discard prompt; creating a room with two agents, holding a member, editing the instructions and removing a member (the server confirmed each), the discard prompt on room settings, and deleting a room by typing its name. Over real HTTP with a `manage` token the server refused a workspace folder, Accept edits and the lead role, refused deleting an agent and importing, and accepted a Plan only agent. |
+| Cards, team changes, Continue and the Inter typeface (0.5.0) | Automated only: Jest tests, lint, typecheck and a bundle export. Event fields were taken from the web app's readers; not run against a server, device or emulator. |
 | CI | The `mobile` job (install, lint, typecheck, tests, bundle export) passed on GitHub Actions on Linux. |
 
 Partly checked: the Android keyboard. A Galaxy S23 Ultra report showed the
@@ -213,6 +276,9 @@ scrolling body. These changes still need verification in a rebuilt release APK
 on the phone: open the Samsung keyboard, scroll a long response to its end,
 type and send a multiline message, expand a long approval input and scroll it,
 then repeat in a room and with the keyboard closed.
+
+Sharing into the app and app lock are checked by automated tests and a bundle export
+only. Neither has been tried in a development or release build, on a device or emulator.
 
 Not checked: the Markdown, attachments and dark theme screens on a device or
 emulator (only by tests and against the server, as above); photos and files on iOS;

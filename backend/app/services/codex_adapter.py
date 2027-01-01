@@ -39,9 +39,11 @@ never started silently.
 import asyncio
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -147,22 +149,78 @@ def codex_policy(mode: str | None, tools: bool, computer: bool = False, never_wa
     return CodexPolicy("untrusted", "workspace-write", "workspaceWrite", "user")
 
 
+_NPM_SHIM_ENTRY_RE = re.compile(r'(?:%~?dp0%?|\$basedir)[\\/]+([^"%\r\n]*?@openai[\\/]codex[\\/]bin[\\/]codex\.js)', re.IGNORECASE)
+_WINDOWS_CODEX_TARGETS = {
+    "AMD64": "x86_64-pc-windows-msvc",
+    "X86_64": "x86_64-pc-windows-msvc",
+    "ARM64": "aarch64-pc-windows-msvc",
+}
+_WINDOWS_PLATFORM_PKG = {
+    "x86_64-pc-windows-msvc": "codex-win32-x64",
+    "aarch64-pc-windows-msvc": "codex-win32-arm64",
+}
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _unwrap_windows_codex(exe: Path) -> Path:
+    """Resolve an npm `.cmd`/`.ps1` Codex shim directly to the native `codex.exe` binary."""
+    if not _is_windows() or exe.suffix.lower() not in (".cmd", ".ps1"):
+        return exe
+    try:
+        head = exe.read_bytes()[:8192].decode("utf-8", errors="ignore")
+    except OSError:
+        return exe
+    match = _NPM_SHIM_ENTRY_RE.search(head)
+    if not match:
+        return exe
+    relative_entry = match.group(1).replace("\\", "/")
+    entry = (exe.parent / relative_entry).resolve()
+    codex_root = entry.parent.parent
+    if codex_root.name != "codex" or codex_root.parent.name != "@openai":
+        return exe
+    target = _WINDOWS_CODEX_TARGETS.get(platform.machine().upper())
+    if not target:
+        return exe
+    vendor_roots: list[Path] = []
+    pkg_name = _WINDOWS_PLATFORM_PKG.get(target)
+    if pkg_name:
+        cursor = codex_root / "bin"
+        while True:
+            if cursor.name != "node_modules":
+                candidate_pkg = cursor / "node_modules" / "@openai" / pkg_name
+                if (candidate_pkg / "package.json").is_file():
+                    vendor_roots.append(candidate_pkg / "vendor")
+            parent = cursor.parent
+            if parent == cursor:
+                break
+            cursor = parent
+    vendor_roots.append(codex_root / "vendor")
+    for vendor_root in vendor_roots:
+        native = vendor_root / target / "bin" / "codex.exe"
+        if native.is_file():
+            return native
+    return exe
+
+
 def resolve_codex_executable() -> Path | None:
     configured = (settings.LOCAL_CODEX_CLI_PATH or "").strip()
     if configured:
         path = Path(configured)
-        return path if path.is_file() else None
+        return _unwrap_windows_codex(path) if path.is_file() else None
     try:
         from app.services import engine_install
         if engine_install.installed("codex"):
             managed = engine_install.executable_path("codex")
             if managed.is_file():
-                return managed
+                return _unwrap_windows_codex(managed)
     except Exception:
         pass
-    found = shutil.which("codex.cmd") if os.name == "nt" else None
+    found = shutil.which("codex.cmd") if _is_windows() else None
     found = found or shutil.which("codex")
-    return Path(found) if found else None
+    return _unwrap_windows_codex(Path(found)) if found else None
 
 
 def _mcp_text(result) -> str | None:
@@ -258,7 +316,7 @@ class CodexAdapter:
     models: list[ModelOption] = []
     custom_models = True
     needs_config = False
-    version_timeout = 5.0
+    version_timeout = 8.0
     login_timeout = 8.0
 
     def __init__(self) -> None:
@@ -272,6 +330,23 @@ class CodexAdapter:
         # The app's own id for the conversation's session; Codex's thread id
         # is learned on the first turn and kept in provider_state.
         return str(uuid4())
+
+    async def _run_version_probe(
+        self,
+        exe: Path,
+        *,
+        retry_on_timeout: bool,
+        deadline: float | None = None,
+    ) -> cli_probe.ProbeRun:
+        version = await cli_probe.run([str(exe), "--version"], timeout=self.version_timeout)
+        if not version.ok and version.timed_out and retry_on_timeout:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is None or remaining >= min(self.version_timeout, 1.0):
+                retry_timeout = self.version_timeout if remaining is None else min(self.version_timeout, remaining)
+                # Turn-time status checks run inside a 45s budget and can hit Windows CLI cold-start latency.
+                logger.warning("codex.version_probe_retry timeout_s=%.1f", retry_timeout)
+                version = await cli_probe.run([str(exe), "--version"], timeout=retry_timeout)
+        return version
 
     async def status(self) -> ProviderStatus:
         probe = await self.probe(models=False)
@@ -287,7 +362,9 @@ class CodexAdapter:
         exe = resolve_codex_executable()
         if exe is None:
             return EngineProbe(installed=False, ready=False, reason=NOT_FOUND)
-        version = await cli_probe.run([str(exe), "--version"], timeout=self.version_timeout)
+        # Keep non-catalog status probes strictly under ThreadRuntime's 45s timeout so specific CLI diagnostics surface.
+        deadline = None if models else time.monotonic() + 30.0
+        version = await self._run_version_probe(exe, retry_on_timeout=not models, deadline=deadline)
         if not version.ok:
             return EngineProbe(
                 installed=False,
@@ -297,7 +374,8 @@ class CodexAdapter:
                 else "The Codex CLI could not be started.",
             )
         number = version.stdout.strip() or None
-        login = await cli_probe.run([str(exe), "login", "status"], timeout=self.login_timeout)
+        login_timeout = self.login_timeout if deadline is None else max(1.0, min(self.login_timeout, deadline - time.monotonic()))
+        login = await cli_probe.run([str(exe), "login", "status"], timeout=login_timeout)
         said = f"{login.stdout}\n{login.stderr}"
         # Only the first words are read; the rest can name the account.
         if login.ok and re.search(r"^\s*logged in\b", said, re.IGNORECASE | re.MULTILINE):

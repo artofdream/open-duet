@@ -9,6 +9,7 @@ import { JumpToLatest } from '@/components/jump-to-latest';
 import { KeyboardScreen } from '@/components/keyboard-screen';
 import { RoomMessage } from '@/components/room-message';
 import { mentionNames, workingNames, type RoomItem } from '@/lib/rooms';
+import { useApi } from '@/lib/use-api';
 import { touch, useStyles, useTheme, type Palette } from '@/lib/theme';
 import { useRoom } from '@/lib/use-room';
 
@@ -22,6 +23,7 @@ export default function RoomScreen() {
   const styles = useStyles(createStyles);
   const theme = useTheme();
   const router = useRouter();
+  const api = useApi();
   const list = useRef<FlatList<RoomItem>>(null);
   const stuckToEnd = useRef(true);
   // Shown while the reader is scrolled up from the newest message.
@@ -116,7 +118,7 @@ export default function RoomScreen() {
           </Pressable>
         </View>
       ) : null}
-      <Composer running={false} onSend={(text) => send(text)} onStop={stop} mentions={mentionNames(room)} maxLength={MESSAGE_LIMIT} />
+      <Composer dictation={api ?? undefined} running={false} onSend={(text) => send(text)} onStop={stop} mentions={mentionNames(room)} maxLength={MESSAGE_LIMIT} />
     </KeyboardScreen>
   );
 }

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Res
 from fastapi.responses import StreamingResponse
 from pydantic import AwareDatetime
 
+from app.auth.middleware import principal_of
 from app.core.config import settings
 from app.schemas.routine import (
     AppEventStatus,
@@ -164,6 +165,22 @@ def _hook_path(routine_id: int) -> str:
     return f"/hooks/t/{tenant[2:]}/{routine_id}" if tenant else f"/hooks/{routine_id}"
 
 
+def _limited_device(request: Request) -> bool:
+    """For the routes a `manage` device reaches (auth/policy.py): True for a paired device without admin.
+    A signed-in member holds the same scope but has no routines (docs/AUTH.md), so is refused."""
+    principal = principal_of(request.scope)
+    if principal is None or principal.is_admin:
+        return False
+    if principal.permissions is not None:
+        raise _error(403, "scope_denied", "Routines need an admin.")
+    return True
+
+
+def _without_inputs(run) -> RoutineRunResponse:
+    """A run without its prompt and trigger payload, which can carry what a webhook or event delivered."""
+    return RoutineRunResponse.model_validate(run).model_copy(update={"prompt": None, "trigger_payload": None})
+
+
 @router.get("/routines", response_model=list[RoutineResponse])
 async def list_routines(
     agent_id: int | None = Query(default=None, ge=1),
@@ -171,6 +188,7 @@ async def list_routines(
     trigger_kind: str | None = Query(default=None),
     q: str | None = Query(default=None),
     sch: service.RoutineScheduler = Depends(service.get_scheduler),
+    limited: bool = Depends(_limited_device),
 ):
     async with sch.session() as db:
         routines = await service.list_routines(
@@ -502,7 +520,10 @@ async def run_routine_now(
     routine_id: int,
     payload: RoutineRunNowRequest | None = Body(default=None),
     sch: service.RoutineScheduler = Depends(service.get_scheduler),
+    limited: bool = Depends(_limited_device),
 ):
+    if limited and payload and payload.model_dump(exclude_none=True):
+        raise _error(403, "field_requires_admin", "Only an admin can change what a run is given.")
     async with sch.session() as db:
         try:
             run = await service.run_now(
@@ -513,13 +534,16 @@ async def run_routine_now(
                 content_type=payload.content_type if payload else None,
                 event_name=payload.event_name if payload else None,
                 override_prompt=payload.override_prompt if payload else None,
+                asks_first_only=limited,
             )
         except service.RoutineNotFound:
             raise _not_found() from None
+        except service.RoutineNeedsAdmin:
+            raise _error(403, "routine_requires_admin", "This routine acts without asking. Run it from the web app.") from None
         except service.RoutineBusy:
             raise _error(409, "routine_busy", "A run of this routine is still in progress.") from None
     sch.kick()
-    return run
+    return _without_inputs(run) if limited else run
 
 
 @router.get("/routines/{routine_id}/runs", response_model=list[RoutineRunResponse])
@@ -530,15 +554,17 @@ async def routine_runs(
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     sch: service.RoutineScheduler = Depends(service.get_scheduler),
+    limited: bool = Depends(_limited_device),
 ):
     async with sch.session() as db:
         try:
             await service.get_routine(db, sch.owner_id, routine_id)
         except service.RoutineNotFound:
             raise _not_found() from None
-        return await service.list_runs(
+        runs = await service.list_runs(
             db, sch.owner_id, routine_id, state=state, trigger=trigger, limit=limit, offset=offset
         )
+        return [_without_inputs(run) for run in runs] if limited else runs
 
 
 @router.post("/routines/{routine_id}/runs/{run_id}/cancel", response_model=RoutineRunResponse)

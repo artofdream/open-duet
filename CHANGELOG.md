@@ -2,8 +2,37 @@
 
 ## Unreleased
 
+### Fixed
+
+- Phone app: a hosted workspace that failed to start is tried again when you open the app or tap Try again, instead of staying on "has a problem".
+
+### Changed
+
+- Phone app: a free account with its own Boat or Muapi key can use its hosted workspace, as on the web. A paid plan is no longer required to sign in.
+
 ### Added
 
+- Phone app: Continue with Google on the hosted workspace sign-in. Needs an installed build and a hosted service that has phone sign-in, which is not deployed yet. Checked by automated tests only.
+
+### Fixed
+
+- Creating a Muapi cloud computer no longer fails with an invalid provider error.
+
+## 0.8.22 - 2027-01-01
+
+Desktop 0.8.22 lets the phone app pair with the desktop app. Installed apps pick it up from Settings → App updates. The phone app is still run or built from source.
+
+### Added
+
+- Phone access in Settings → Account & privacy → Devices, off by default: pair the phone app with the desktop app over your own network, with no server of your own. A paired phone never gets full access. Tried with one Android phone on Wi-Fi.
+- Phone access can keep the computer awake, and offer an encrypted address through your own Tailscale (not yet tried with Tailscale). The phone app can search its Wi-Fi for the computer (automated tests only).
+- A switch for reaching the desktop through the Suparagent relay is shown but does not connect yet: the relay service is not live.
+- Phone app: write the next message while an answer runs and it is sent when the answer ends; read recent conversations while the server is unreachable. A message whose delivery is uncertain is never re-sent by itself. Checked by automated tests only, not on a device.
+- A phone paired with Chat, files and agents can list routines, see recent runs and run one now. It cannot create or edit them, change what a run is given, or start a routine that acts without asking. Phones already paired with that access get this without pairing again.
+- Phone app: dictate a message (transcribed by your own server after you agree to the provider, nothing stored) and read an answer aloud. Needs a server with this change and an app build with microphone permission. Checked by automated tests only, not on a device.
+- Phone app: share text, links, images and text files from other apps into a conversation you choose, sent only when you tap Send; and an optional app lock using the phone's biometrics or passcode. Both need a new app build. Checked by automated tests only, not on a device.
+- Phone app: optional alerts when an agent waits for your approval, finishes or fails, turned on per phone in Settings. Your server sends them through Expo's push service with no conversation text. Needs an installed build tied to an Expo project; EAS build profiles are in `mobile/eas.json`.
+- Phone app 0.5.0: cards for sign-in, app connection and setting requests, check-backs, automatic continues, pages, data results, team changes and notices, in place of "An update this version of the app cannot show". A phone paired with Chat, files and agents can approve or decline a proposed team change, a stopped answer offers Continue, and the app uses Inter like the web app. Checked by automated tests only, not on a device.
 - A message sent while a local Claude agent is working now goes into the running turn, as with Codex, when the turn has tools and the Claude CLI is 2.1.282 or newer. Otherwise it is queued for the next turn.
 
 ### Fixed

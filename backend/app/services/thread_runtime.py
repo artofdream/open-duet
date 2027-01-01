@@ -104,7 +104,7 @@ APPROVAL_POLL_SECONDS = 1.0
 STALL_GRACE_SECONDS = 5.0
 # How many times longer a turn may stay silent while a tool call is running.
 STALL_TOOL_FACTOR = 6
-STATUS_CACHE_SECONDS = 30.0
+STATUS_CACHE_SECONDS = 300.0
 # The longest a turn's start waits for its engine's status. Claude's own check
 # runs two CLI calls of up to 20 seconds each.
 STATUS_TIMEOUT_SECONDS = 45.0

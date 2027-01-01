@@ -184,6 +184,25 @@ async def dictate_audio(
         raise HTTPException(status_code=500, detail={"error_code": "dictation_failed", "message": "Dictation failed. Try again."})
 
 
+class TranscriptionResponse(BaseModel):
+    text: str
+
+
+@router.post("/audio/transcribe", response_model=TranscriptionResponse)
+async def transcribe_recording(request: Request, file: UploadFile = File(...), consent_provider: str | None = Form(None)):
+    """Words for a short recording a paired phone dictated. Nothing is stored. `consent_provider` must name the
+    provider the person agreed to (`GET /threads/audio/capabilities`), as for an audio attachment."""
+    data = await file.read(audio_ingestion.MAX_BYTES + 1)
+    try:
+        transcript = await _while_connected(
+            request, audio_ingestion.transcribe(attachments.display_name(file.filename), data, consent_provider)
+        )
+    except attachments.AttachmentError as error:
+        raise _refuse(error) from None
+    text = transcript.get("text", "").strip()
+    return TranscriptionResponse(text="" if text == "[No speech detected]" else text)
+
+
 class AudioURLRequest(BaseModel):
     url: str
     consent_provider: str

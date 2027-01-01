@@ -29,7 +29,7 @@ from app.db import tenant_schema
 from app.auth.policy import Principal, allows, is_public, is_stream, read_only_allows, required_scope
 from app.core.config import settings
 from app.db.models.auth import AuthSession
-from app.desktop import profile
+from app.desktop import phone_access, profile
 
 logger = logging.getLogger("dots.auth")
 
@@ -114,12 +114,13 @@ class AuthMiddleware:
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
-        if profile.active():
+        from_phone = bool(scope.get(profile.PHONE_SCOPE_KEY))
+        if profile.active() and not from_phone:
             set_principal(scope, DESKTOP_PRINCIPAL)
             await self.app(scope, receive, send)
             return
 
-        refusal = await self._authorize(scope)
+        refusal = await (self._authorize_phone(scope) if from_phone else self._authorize(scope))
         if refusal is None:
             principal = principal_of(scope)
             if settings.TENANT_SCHEMAS_ENABLED and principal is not None and principal.tenant_id:
@@ -183,6 +184,29 @@ class AuthMiddleware:
         if principal.read_only and method not in SAFE_METHODS and not read_only_allows(method, path):
             return (403, "read_only", "You can read but not send or change anything here.", False)
         set_principal(scope, principal)
+        return None
+
+    async def _authorize_phone(self, scope: Scope) -> tuple[int, str, str, bool] | None:
+        """The desktop app's network listener: a paired device's bearer token or nothing. No cookies,
+        no loopback trust, and never a session with full access."""
+        method = scope.get("method", "GET").upper()
+        path = scope.get("path", "")
+        if phone_access.is_public(method, path):
+            return None
+        bearer = _bearer(scope)
+        session = None
+        if bearer is not None:
+            async with self.sessions()() as db:
+                session = await store.authenticate(db, bearer, kind="device")
+        if session is None:
+            return (401, "session_invalid" if bearer else "auth_required", "Pair this device again.", False)
+        if "admin" in session.scopes or session.person_id is not None:
+            return (403, "scope_denied", "Full access cannot be used from the network.", False)
+        needed = required_scope(method, path)
+        if not allows(session.scopes, needed):
+            return (403, "scope_denied", f"This device needs the {needed} scope for that.", False)
+        set_principal(scope, Principal(kind="device", scopes=session.scopes,
+                                       session_id=session.id, label=session.label))
         return None
 
     async def _authorize(self, scope: Scope) -> tuple[int, str, str, bool] | None:

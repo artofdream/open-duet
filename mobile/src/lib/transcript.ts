@@ -4,12 +4,13 @@
 // so a replay after a reconnect can never show anything twice. Typing text (text.delta) has no seq and
 // is never stored: it is a preview that the stored assistant.message replaces.
 //
-// v1 draws messages, one-line tool steps, approvals and how a turn ended. Metadata events with nothing
-// to show are skipped; any other type becomes one muted "unsupported" row, so the app never fails on a
-// newer server.
+// It draws messages, one-line tool steps, approvals, how a turn ended and the cards in `cards.ts`. Metadata
+// events with nothing to show are skipped; any other type becomes one muted "unsupported" row, so the app never
+// fails on a newer server.
 
 import type { ThreadEvent } from './api';
 import { readAttachments, type Attachment } from './attachments';
+import { cardFor, readTeamSetup, type Card, type TeamSetup } from './cards';
 
 export type TurnEndStatus = 'completed' | 'failed' | 'cancelled' | 'interrupted';
 export type ApprovalStatus = 'pending' | 'allowed' | 'denied' | 'expired' | 'cancelled';
@@ -19,8 +20,10 @@ export type TranscriptItem =
   | { kind: 'assistant'; key: string; turnId: number | null; text: string; incomplete: boolean; ts?: string | null }
   | { kind: 'tool'; key: string; turnId: number | null; callId: string; name: string; summary: string; state: 'running' | 'done' | 'error' | 'stopped'; ts?: string | null }
   | { kind: 'approval'; key: string; turnId: number | null; approvalId: string; tool: string; approvalKind: string; summary: string; input: Record<string, unknown>; status: ApprovalStatus; ts?: string | null }
-  | { kind: 'turn_end'; key: string; turnId: number | null; status: Exclude<TurnEndStatus, 'completed'>; error: string; ts?: string | null }
+  | { kind: 'turn_end'; key: string; turnId: number | null; status: Exclude<TurnEndStatus, 'completed'>; error: string; errorCode: string; ts?: string | null }
   | { kind: 'note'; key: string; text: string; ts?: string | null }
+  | ({ kind: 'card'; key: string; ts?: string | null } & Card)
+  | ({ kind: 'team_setup'; key: string; ts?: string | null } & TeamSetup)
   | { kind: 'unsupported'; key: string; type: string; ts?: string | null };
 
 export type Transcript = {
@@ -113,6 +116,31 @@ export function applyEvent(state: Transcript, event: ThreadEvent): Transcript {
     case 'turn.started':
       return { ...base, runningTurnId: turnId, typing: null, items: [...state.items, { kind: 'user', key, turnId, text: text(data.prompt_text), attachments: readAttachments(data.attachments), ts }] };
 
+    // A message the person added to the turn while it was running.
+    case 'turn.steered':
+      return { ...base, items: [...state.items, { kind: 'user', key, turnId, text: text(data.text), attachments: [], ts }] };
+
+    case 'team.setup.proposed': {
+      const setup = readTeamSetup(data);
+      if (!setup) return { ...base, items: [...state.items, { kind: 'unsupported', key, type: event.type, ts }] };
+      const previous = findTeamSetup(state.items, setup.requestId);
+      if (!previous) return { ...base, items: [...state.items, { kind: 'team_setup', key, ...setup, ts }] };
+      if (previous.status === 'applied' || previous.version >= setup.version) return base;
+      return { ...base, items: state.items.map((item) => (item === previous ? { ...previous, ...setup } : item)) };
+    }
+
+    case 'team.setup.dismissed':
+    case 'team.setup.applied': {
+      const previous = findTeamSetup(state.items, text(data.request_id));
+      const status = event.type === 'team.setup.applied' ? ('applied' as const) : ('rejected' as const);
+      if (previous) {
+        if (previous.status === 'applied') return base;
+        return { ...base, items: state.items.map((item) => (item === previous ? { ...previous, status } : item)) };
+      }
+      if (status === 'rejected') return base;
+      return { ...base, items: [...state.items, { kind: 'note', key, text: 'The team was set up.', ts }] };
+    }
+
     case 'assistant.message':
       return {
         ...base,
@@ -182,17 +210,41 @@ export function applyEvent(state: Transcript, event: ThreadEvent): Transcript {
         runningTurnId: turnId === state.runningTurnId || turnId === null ? null : state.runningTurnId,
         typing: null,
         // A normal finish needs no row; the answer is the end of the turn.
-        items: status === 'completed' ? closed : [...closed, { kind: 'turn_end', key, turnId, status, error: text(data.error), ts }],
+        items: status === 'completed' ? closed : [...closed, { kind: 'turn_end', key, turnId, status, error: text(data.error), errorCode: text(data.error_code), ts }],
       };
     }
 
     case 'session.reset':
       return { ...base, items: [...state.items, { kind: 'note', key, text: text(data.message) || 'The conversation was started over.', ts }] };
 
-    default:
+    default: {
       if (SKIPPED.has(event.type)) return base;
+      const card = cardFor(event, key);
+      if (card) {
+        const previous = state.items.find((item) => item.kind === 'card' && item.id === card.id);
+        if (!previous) return { ...base, items: [...state.items, { kind: 'card', key, ...card, ts }] };
+        return { ...base, items: state.items.map((item) => (item === previous ? { ...item, ...card } : item)) };
+      }
       return { ...base, items: [...state.items, { kind: 'unsupported', key, type: event.type, ts }] };
+    }
   }
+}
+
+function findTeamSetup(items: TranscriptItem[], requestId: string) {
+  return items.find((item): item is Extract<TranscriptItem, { kind: 'team_setup' }> => item.kind === 'team_setup' && item.requestId === requestId);
+}
+
+// Stops a longer try can get past. Setup, sign-in and usage-limit failures need something fixed first.
+const CONTINUABLE = new Set(['engine_stalled', 'timeout', 'length']);
+
+/** The line sent by Continue, the same as the web app's. */
+export const CONTINUE_TEXT = 'Continue where you left off.';
+
+/** The key of the stopped line that offers Continue: only the last thing in an idle conversation. */
+export function continuableKey(transcript: Transcript): string | null {
+  const last = transcript.items[transcript.items.length - 1];
+  if (transcript.runningTurnId !== null || last?.kind !== 'turn_end') return null;
+  return last.status === 'failed' && CONTINUABLE.has(last.errorCode) ? last.key : null;
 }
 
 /** The approvals still waiting for an answer, oldest first. */

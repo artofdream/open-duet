@@ -3,6 +3,8 @@ import { Alert, Linking, Modal, Pressable, ScrollView, StyleSheet, Switch, View 
 
 import { useRouter } from 'expo-router';
 
+import { AppLockSetting } from '@/components/app-lock';
+import { PushSettings } from '@/components/push-settings';
 import { Text, TextInput } from '@/components/text';
 import { canManageAgents } from '@/lib/agents';
 import { useAuth } from '@/lib/auth-context';
@@ -193,6 +195,12 @@ export default function Settings() {
           <Text style={styles.value}>Create and edit</Text>
         </Pressable>
       ) : null}
+      {canManageAgents(state.scopes) ? (
+        <Pressable accessibilityRole="button" style={({ pressed }) => [styles.row, pressed && styles.pressed]} onPress={() => router.push('/routines')}>
+          <Text style={styles.rowText}>Routines</Text>
+          <Text style={styles.value}>View and run</Text>
+        </Pressable>
+      ) : null}
       {hosted ? (
         <View style={styles.row}>
           <View style={styles.rowBody}>
@@ -203,12 +211,14 @@ export default function Settings() {
         </View>
       ) : null}
       {hosted && filesError ? <Text style={styles.notice}>{filesError}</Text> : null}
+      <PushSettings />
       {hosted ? (
         <Pressable accessibilityRole="link" style={({ pressed }) => [styles.row, pressed && styles.pressed]} onPress={() => void Linking.openURL(`${HOSTED_ORIGIN}/account/phones`)}>
           <Text style={styles.rowText}>Connected phones</Text>
           <Text style={styles.value}>Manage on suparagent.ai</Text>
         </Pressable>
       ) : null}
+      <AppLockSetting />
       <Pressable accessibilityRole="button" style={[styles.danger, busy && styles.disabled]} disabled={busy} onPress={confirmSignOut}>
         <Text style={styles.dangerText}>{hosted ? 'Sign out of the hosted workspace' : 'Sign out and forget this server'}</Text>
       </Pressable>

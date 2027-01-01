@@ -8,6 +8,10 @@ import {
   type Workflow,
   type WorkflowRun,
 } from "@/lib/api";
+import {
+  buildWorkflowModelGroups,
+  defaultWorkflowModelSelection,
+} from "@/lib/workflow-canvas";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
 interface WorkflowsPanelProps {
@@ -183,6 +187,10 @@ export function WorkflowsPanel({ agents, engines = [] }: WorkflowsPanelProps) {
 
   const handleCreateWorkflow = async () => {
     try {
+      const defaultModel = defaultWorkflowModelSelection(
+        buildWorkflowModelGroups(engines),
+        agents[0]?.provider
+      );
       const newWf = await api.createWorkflow({
         name: `Untitled workflow`,
         description: "New visual automation workflow",
@@ -206,6 +214,7 @@ export function WorkflowsPanel({ agents, engines = [] }: WorkflowsPanelProps) {
             name: "LLM Step",
             type: "llm",
             agent_id: agents[0]?.id ?? 1,
+            ...(defaultModel ? { provider: defaultModel.provider, model: defaultModel.model } : {}),
             prompt: "Type your prompt here...",
             next_step_id: null,
             x: 440,

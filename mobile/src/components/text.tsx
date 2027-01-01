@@ -3,7 +3,7 @@ import { Platform, StyleSheet, Text as NativeText, TextInput as NativeTextInput,
 
 import { FAMILY, familyFor, MONO } from '@/lib/fonts';
 
-// Text and TextInput that draw in Geist. A custom font has one file per weight, so a style's `fontWeight`
+// Text and TextInput that draw in Inter. A custom font has one file per weight, so a style's `fontWeight`
 // is turned into the right file here and no screen has to name a font. Every screen imports these two
 // instead of React Native's. Until the root layout says the fonts have loaded (or failed to), styles pass
 // through unchanged and the system font is used, so the weights still show.
@@ -13,7 +13,7 @@ const InsideTextContext = createContext(false);
 
 const SYSTEM_MONO = Platform.select({ ios: 'Menlo', default: 'monospace' });
 
-/** The style with its `fontWeight` and `fontStyle` replaced by the Geist file that has them. */
+/** The style with its `fontWeight` and `fontStyle` replaced by the Inter file that has them. */
 export function applyFont(style: StyleProp<TextStyle>, loaded: boolean, nested = false): TextStyle {
   const flat = StyleSheet.flatten(style) ?? {};
   const mono = flat.fontFamily === MONO;

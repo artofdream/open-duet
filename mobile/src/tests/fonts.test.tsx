@@ -8,7 +8,7 @@ import { FONT_FILES } from '@/lib/font-assets';
 const flat = (node: { props: { style?: unknown } }) => StyleSheet.flatten(node.props.style as never) as Record<string, unknown>;
 
 describe('familyFor', () => {
-  it('picks the Geist file for a weight, upright or italic', () => {
+  it('picks the Inter file for a weight, upright or italic', () => {
     expect(familyFor(undefined, false)).toBe(FAMILY.regular);
     expect(familyFor('normal', false)).toBe(FAMILY.regular);
     expect(familyFor('400', false)).toBe(FAMILY.regular);
@@ -37,7 +37,7 @@ describe('applyFont', () => {
     expect(applyFont({ fontFamily: MONO }, false).fontFamily).not.toBe(MONO);
   });
 
-  it('turns the weight and slant into the Geist file and drops them from the style', () => {
+  it('turns the weight and slant into the Inter file and drops them from the style', () => {
     expect(applyFont({ fontWeight: '700', color: 'red', fontSize: 14 }, true)).toEqual({ fontFamily: FAMILY.bold, color: 'red', fontSize: 14 });
     expect(applyFont({ fontStyle: 'italic' }, true)).toEqual({ fontFamily: FAMILY.regularItalic });
     expect(applyFont([{ fontWeight: '600' }, { color: 'red' }], true)).toEqual({ fontFamily: FAMILY.semibold, color: 'red' });
@@ -61,7 +61,7 @@ describe('Text and TextInput', () => {
     expect(flat(screen.getByText('hello'))).toEqual({ fontWeight: '700' });
   });
 
-  it('draw in Geist once they have, and a nested piece keeps its parent\'s weight', async () => {
+  it('draw in Inter once they have, and a nested piece keeps its parent\'s weight', async () => {
     await render(
       <FontsLoadedContext.Provider value>
         <Text style={{ fontWeight: '700' }}>

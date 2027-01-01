@@ -33,7 +33,7 @@ describe('Pair', () => {
   it('lists the steps, with the QR code as the main way in and typing as the other', async () => {
     await render(<Pair />);
     expect(screen.getByRole('header', { name: 'Connect to your server' })).toBeTruthy();
-    expect(screen.getByText(/open Settings → Devices/)).toBeTruthy();
+    expect(screen.getByText(/open Settings → Account & privacy → Devices/)).toBeTruthy();
     expect(screen.getByText(/Chat only/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Scan QR code' })).toBeTruthy();
     expect(screen.getByText('or type them in')).toBeTruthy();

@@ -152,7 +152,12 @@ function ActiveGate({ accountToken, children }: { accountToken: string; children
               <Text style={styles.primaryText}>Try again</Text>
             </Pressable>
           ) : null}
-          {blocked && !failed ? (
+          {availability === 'error' && !failed ? (
+            <Pressable accessibilityRole="button" style={({ pressed }) => [styles.primary, pressed && styles.pressed]} onPress={() => void look(true)}>
+              <Text style={styles.primaryText}>Try again</Text>
+            </Pressable>
+          ) : null}
+          {blocked && availability !== 'error' && !failed ? (
             <>
               <Pressable accessibilityRole="button" style={({ pressed }) => [styles.primary, pressed && styles.pressed]} onPress={() => void look(false)}>
                 <Text style={styles.primaryText}>Check again</Text>

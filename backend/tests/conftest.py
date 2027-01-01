@@ -75,6 +75,19 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
 
 
 @pytest.fixture(autouse=True)
+def fresh_app_pool():
+    """A test that reaches the application's own engine can leave a pooled
+    asyncpg connection tied to its event loop, and the next test to use it
+    fails with "attached to a different loop". Drop the pool after each test
+    without closing from the wrong loop."""
+    yield
+    if not using_sqlite():
+        from app.db.session import engine
+
+        engine.sync_engine.dispose(close=False)
+
+
+@pytest.fixture(autouse=True)
 def boat_settings(monkeypatch):
     """Boat is optional, so backend/.env may leave these empty (or hold a real
     key). Tests must not depend on that: they run against fake Boat servers and
