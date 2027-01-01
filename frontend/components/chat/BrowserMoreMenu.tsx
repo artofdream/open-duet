@@ -1,7 +1,7 @@
 "use client";
 
 import { Check, EllipsisVertical, Minus, Plus, RotateCcw } from "lucide-react";
-import { useRef, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { nextZoom, ZOOM_LEVELS, type ViewportSetting } from "@/lib/browser-view";
 
 export const VIEWPORT_OPTIONS: ReadonlyArray<{ label: string; setting: ViewportSetting }> = [
@@ -47,6 +47,25 @@ export function BrowserMoreMenu({
   onRestart: () => void;
 }) {
   const menuRef = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const dismiss = (event: Event) => {
+      const menu = menuRef.current;
+      if (!menu?.open) return;
+      if (event instanceof KeyboardEvent) {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        menu.querySelector("summary")?.focus();
+      } else if (menu.contains(event.target as Node)) return;
+      menu.open = false;
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    document.addEventListener("keydown", dismiss, true);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("keydown", dismiss, true);
+    };
+  }, []);
   const run = (action: () => void) => () => {
     menuRef.current?.removeAttribute("open");
     action();
@@ -56,7 +75,11 @@ export function BrowserMoreMenu({
   );
 
   return (
-    <details ref={menuRef} className="relative shrink-0">
+    <details ref={menuRef} className="relative shrink-0" onToggle={(event) => {
+      const el = event.currentTarget;
+      const bottom = el.closest("[data-browser-panel]")?.getBoundingClientRect().bottom ?? window.innerHeight;
+      el.style.setProperty("--menu-height", `${Math.max(80, bottom - el.getBoundingClientRect().bottom - 16)}px`);
+    }}>
       <summary
         className="cursor-pointer list-none rounded-md p-1.5 text-muted transition-colors hover:bg-hover hover:text-ink [&::-webkit-details-marker]:hidden"
         aria-label="Browser menu"
@@ -65,7 +88,7 @@ export function BrowserMoreMenu({
         <EllipsisVertical size={16} aria-hidden="true" />
       </summary>
       <div
-        className="absolute right-0 top-full z-40 mt-2 flex w-56 flex-col rounded-xl border border-line bg-surface p-1 text-xs text-ink shadow-xl"
+        className="absolute right-0 top-full z-40 mt-2 max-h-[var(--menu-height)] w-56 overflow-y-auto rounded-xl border border-line bg-surface p-1 text-xs text-ink shadow-xl"
         role="menu"
       >
         {section(

@@ -2,23 +2,28 @@ import Feather from '@expo/vector-icons/Feather';
 import { useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
+import { DictateButton, useDictation, type DictationApi } from '@/components/dictate-button';
 import { Text, TextInput } from '@/components/text';
 import { MAX_ATTACHMENTS, type Attachment } from '@/lib/attachments';
 import { radius, touch, useStyles, useTheme, type Palette } from '@/lib/theme';
 
 type Props = {
   running: boolean;
+  /** While an answer runs, a message can still be written and is sent after it. */
+  canQueue?: boolean;
   onSend: (text: string, attachmentIds: string[]) => Promise<boolean>;
   onStop: () => Promise<void>;
   /** Opens a picker and uploads the choice; left out, the composer has no attach button. */
   onAttach?: (kind: 'photo' | 'file', room: number) => Promise<Attachment[]>;
   /** Names that can be tagged with `@`; shown as buttons that add the name to the message. */
   mentions?: string[];
+  /** Given, the composer has a microphone button that puts the dictated words in the message box. */
+  dictation?: DictationApi;
   /** A room's messages are at most 8,000 characters; a conversation's turn allows far more. */
   maxLength?: number;
 };
 
-export function Composer({ running, onSend, onStop, onAttach, mentions = [], maxLength = 20_000 }: Props) {
+export function Composer({ running, canQueue = false, onSend, onStop, onAttach, mentions = [], dictation, maxLength = 20_000 }: Props) {
   const styles = useStyles(createStyles);
   const theme = useTheme();
   const [text, setText] = useState('');
@@ -27,7 +32,7 @@ export function Composer({ running, onSend, onStop, onAttach, mentions = [], max
   const [focused, setFocused] = useState(false);
   const [attached, setAttached] = useState<Attachment[]>([]);
   const [multilineExpand, setMultilineExpand] = useState(false);
-  const canSend = text.trim().length > 0 && !running && !sending && !uploading;
+  const canSend = text.trim().length > 0 && (!running || canQueue) && !sending && !uploading;
 
   const isExpanded = multilineExpand || text.includes('\n') || text.length > 32 || attached.length > 0;
 
@@ -71,6 +76,10 @@ export function Composer({ running, onSend, onStop, onAttach, mentions = [], max
   // A name is added after a space, so it is never glued to the word before it.
   const mention = (name: string) => setText((current) => `${current}${current && !/\s$/.test(current) ? ' ' : ''}@${name} `);
 
+  const dictated = (words: string) => setText((current) => `${current}${current && !/\s$/.test(current) ? ' ' : ''}${words}`.slice(0, maxLength));
+  const recorder = useDictation(dictation, dictated);
+  const renderDictateButton = () => (dictation ? <DictateButton {...recorder} /> : null);
+
   const choose = () =>
     Alert.alert('Attach', undefined, [
       { text: 'Photo', onPress: () => void pick('photo') },
@@ -91,15 +100,22 @@ export function Composer({ running, onSend, onStop, onAttach, mentions = [], max
       </Pressable>
     ) : null;
 
+  const renderSend = (label: string) => (
+    <Pressable accessibilityRole="button" accessibilityLabel={label} style={[styles.actionButton, styles.sendButton, !canSend && styles.sendDisabled]} disabled={!canSend} onPress={send}>
+      <Feather name="arrow-up" size={20} color={theme.onAccent} />
+    </Pressable>
+  );
+
   const renderActionButton = () =>
     running ? (
-      <Pressable accessibilityRole="button" accessibilityLabel="Stop" style={[styles.actionButton, styles.stopButton]} onPress={() => void onStop()}>
-        <Feather name="square" size={14} color={theme.danger} />
-      </Pressable>
+      <View style={styles.actionsRight}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Stop" style={[styles.actionButton, styles.stopButton]} onPress={() => void onStop()}>
+          <Feather name="square" size={14} color={theme.danger} />
+        </Pressable>
+        {canQueue && text.trim().length > 0 ? renderSend('Queue message') : null}
+      </View>
     ) : (
-      <Pressable accessibilityRole="button" accessibilityLabel="Send" style={[styles.actionButton, styles.sendButton, !canSend && styles.sendDisabled]} disabled={!canSend} onPress={send}>
-        <Feather name="arrow-up" size={20} color={theme.onAccent} />
-      </Pressable>
+      renderSend('Send')
     );
 
   return (
@@ -147,7 +163,10 @@ export function Composer({ running, onSend, onStop, onAttach, mentions = [], max
             />
             <View style={styles.actionsBar}>
               <View style={styles.actionsLeft}>{renderAttachButton()}</View>
-              <View style={styles.actionsRight}>{renderActionButton()}</View>
+              <View style={styles.actionsRight}>
+                {renderDictateButton()}
+                {renderActionButton()}
+              </View>
             </View>
           </View>
         ) : (
@@ -167,6 +186,7 @@ export function Composer({ running, onSend, onStop, onAttach, mentions = [], max
               accessibilityLabel="Message"
               underlineColorAndroid="transparent"
             />
+            {renderDictateButton()}
             {renderActionButton()}
           </View>
         )}

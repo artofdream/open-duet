@@ -2,6 +2,136 @@
 
 ## Unreleased
 
+### Fixed
+
+- Phone app: a hosted workspace that failed to start is tried again when you open the app or tap Try again, instead of staying on "has a problem".
+
+### Changed
+
+- Phone app: a free account with its own Boat or Muapi key can use its hosted workspace, as on the web. A paid plan is no longer required to sign in.
+
+### Added
+
+- Phone app: Continue with Google on the hosted workspace sign-in. Needs an installed build and a hosted service that has phone sign-in, which is not deployed yet. Checked by automated tests only.
+
+### Fixed
+
+- Creating a Muapi cloud computer no longer fails with an invalid provider error.
+
+## 0.8.22 - 2027-01-01
+
+Desktop 0.8.22 lets the phone app pair with the desktop app. Installed apps pick it up from Settings → App updates. The phone app is still run or built from source.
+
+### Added
+
+- Phone access in Settings → Account & privacy → Devices, off by default: pair the phone app with the desktop app over your own network, with no server of your own. A paired phone never gets full access. Tried with one Android phone on Wi-Fi.
+- Phone access can keep the computer awake, and offer an encrypted address through your own Tailscale (not yet tried with Tailscale). The phone app can search its Wi-Fi for the computer (automated tests only).
+- A switch for reaching the desktop through the Suparagent relay is shown but does not connect yet: the relay service is not live.
+- Phone app: write the next message while an answer runs and it is sent when the answer ends; read recent conversations while the server is unreachable. A message whose delivery is uncertain is never re-sent by itself. Checked by automated tests only, not on a device.
+- A phone paired with Chat, files and agents can list routines, see recent runs and run one now. It cannot create or edit them, change what a run is given, or start a routine that acts without asking. Phones already paired with that access get this without pairing again.
+- Phone app: dictate a message (transcribed by your own server after you agree to the provider, nothing stored) and read an answer aloud. Needs a server with this change and an app build with microphone permission. Checked by automated tests only, not on a device.
+- Phone app: share text, links, images and text files from other apps into a conversation you choose, sent only when you tap Send; and an optional app lock using the phone's biometrics or passcode. Both need a new app build. Checked by automated tests only, not on a device.
+- Phone app: optional alerts when an agent waits for your approval, finishes or fails, turned on per phone in Settings. Your server sends them through Expo's push service with no conversation text. Needs an installed build tied to an Expo project; EAS build profiles are in `mobile/eas.json`.
+- Phone app 0.5.0: cards for sign-in, app connection and setting requests, check-backs, automatic continues, pages, data results, team changes and notices, in place of "An update this version of the app cannot show". A phone paired with Chat, files and agents can approve or decline a proposed team change, a stopped answer offers Continue, and the app uses Inter like the web app. Checked by automated tests only, not on a device.
+- A message sent while a local Claude agent is working now goes into the running turn, as with Codex, when the turn has tools and the Claude CLI is 2.1.282 or newer. Otherwise it is queued for the next turn.
+
+### Fixed
+
+- The notification bell no longer covers the close button of the Usage panel.
+- A turn is no longer stopped after 10 silent minutes while a command or other tool call is still running. It now gets up to an hour.
+- Signing in no longer fails with "database is locked" when something else writes to the database at the same moment.
+
+## 0.8.21 - 2026-12-27
+
+Desktop 0.8.21 lets MuAPI chat models, including its abliterated ones, use tools. Installed apps pick it up from Settings → App updates.
+
+### Changed
+
+- MuAPI chat models that support function calling, including its abliterated models, can now use tools, with at most 64 tools a request. Models without that support stay a plain chat. Checked against a mock endpoint only.
+
+## 0.8.20 - 2026-12-27
+
+Desktop 0.8.20 lets agents on your own model (Ollama, LM Studio, vLLM) or OpenRouter use tools. Installed apps pick it up from Settings → App updates.
+
+### Added
+
+- Agents on an OpenAI-compatible endpoint (Ollama, LM Studio, vLLM) or OpenRouter can use tools when the model supports function calling: files and shell commands in their workspace, team, memory, pages, data and connected apps, each behind the same approvals as other engines. Checked against a mock endpoint only. MuAPI chat stays chat only.
+
+## 0.8.19 - 2026-12-26
+
+Desktop 0.8.19 adds a Coding helper, lets Customer support search a copy of your repositories, and adds a Web assistant. Installed apps pick it up from Settings → App updates.
+
+### Added
+
+- Templates: **Coding**, which fixes bugs, builds small features, reviews pull requests, checks failed builds and sorts issues in a local clone you choose. It opens draft pull requests and never merges.
+- A per-agent **Coding tools** setting, off by default: web search, subagents, skills and a to-do list in Claude Code; web search and sandbox network access in Codex.
+- Support tickets: agents search and read their own up-to-date copy of your reference repositories. The download through a connected GitHub account is new and has not been tried against a live account; if it fails, the agent uses GitHub search as before.
+- Routines: **Never wait for me**, on by default for new routines. A run does the safe work and refuses anything that would need your approval, so it can finish.
+- Any agent in a chat you started can ask you to connect MuAPI with a card.
+- Templates: Social media can make images and short videos, with your approval at each paid step, and schedule posts you approve.
+- Sign-in requests: when a site asks for a login in a chat you started, the agent shows a card so you can sign in yourself and then carry on. With the local browser, the sign-in is kept in the agent's own browser profile, so later runs and routines stay signed in. The browser panel's profile settings can also let an agent use the session you signed in to there.
+- Templates: **Web assistant**, which watches prices, new listings and page changes, compares options, and fills in bookings up to the final button, which you press.
+- Muapi cloud computers can have a desktop screen, like Boat: the agent works it by screenshot, click and typing, and you can take control of it. This needs a Muapi server with desktop support.
+
+### Changed
+
+- Templates: the Operations analyst and Web developer roles are gone; SEO takes over the broken link check and draft pull requests.
+
+### Fixed
+
+- Desktop: an update that fails or stalls after shutdown now says so and can restart the app.
+- Templates: GTM engineer works from a company list you paste instead of expecting one it cannot build, and Social media asks for a pasted article draft instead of reading the SEO worker's notes. Customer support's ticket instructions are split into sections and no longer appear to forbid its own notes, and its shared rules allow the triage updates it is told to make. Agents you already added keep their old text.
+
+## 0.8.18 - 2026-12-26
+
+Desktop 0.8.18 lets suggested replies search your reference repositories, and lets you manage those sources from the Tickets tab. Installed apps pick it up from Settings → App updates.
+
+### Added
+
+- Support tickets: **Knowledge sources** in the Tickets settings shows the saved answers the agent can read and lets you add or remove GitHub repositories, with an optional folder. Adding and removing is for admins only.
+- Support tickets: **Suggest again** prepares a new suggested reply on demand. If another ticket's suggestion is running, yours waits for it.
+- Agents with GitHub read access can search the code of one repository.
+- MartLLM is listed under Community in the marketplace.
+
+### Changed
+
+- Support tickets: suggested replies answer each question in the conversation, search beyond the docs folder and may read more files. They take longer and use more of your engine credit than before. GitHub limits how often code can be searched, so some searches in a busy run may be refused.
+
+### Fixed
+
+- Support tickets: a suggestion that took longer than 90 seconds no longer stays on "Preparing a suggestion".
+
+## 0.8.17 - 2026-12-24
+
+Desktop 0.8.17 fixes reference sources in the support Tickets chat, long browsing turns and the local browser, and adds lesson suggestions from agents and Google Meet notes. Installed apps pick it up from Settings → App updates.
+
+### Added
+
+- Google Meet notes: join or schedule a meeting from a conversation, get a transcript, a recap and action items, with optional chat replies. It needs a one-time meeting-browser setup from a source checkout or a self-hosted server with local execution; it has not been checked in the desktop installers. See [docs/EVERYDAY.md](docs/EVERYDAY.md#google-meet-notes).
+- Agents can suggest a lesson when they hit a problem and find a way around it, and a routine run stopped by a time or size limit gets a note. Both wait in the **Proposed** tab until you accept them.
+- An agent with read-only access to a connected app can ask for change access with a card in the chat. Only your click grants it.
+- Magic Hour is listed under Community in the marketplace.
+
+### Fixed
+
+- Support tickets: reference sources now work in the Tickets chat. The read-only GitHub tool was not available there, so the agent used web search instead.
+- Support tickets: the support mail search is filled in for you, and **Turn on** stays off until the search is valid.
+- A long turn that reads many pages no longer fails with "produced more output than allowed".
+- The local browser starts again: a missing dependency made its helper stop. The browser can also read XML pages that have no body.
+- Fixes to screen previews, routine history, browser uploads, data queries, the embedded browser panel and handing the browser to an agent.
+- A job waiting for your answer no longer leaves the agent stuck, and a disconnected account no longer blocks changes to an agent's app access.
+- The Today card explains its app and health messages, and the routine card opens the run in progress.
+
+## 0.8.16 - 2026-12-22
+
+Desktop 0.8.16 adds support tickets with draft and suggested replies, a shared knowledge base and Recorded runs (experimental, off by default). Installed apps pick it up from Settings → App updates.
+
+### Added
+
+- Tickets, follow-up: a new sort verdict **Needs your attention** (status `attention`: a vendor's balance or usage paused or low, a failed payment, an account, legal or domain notice; it needs a priority and stays there on new mail); the same email in two connected Gmail accounts is one ticket (the other account's thread is kept as an alias in the agent's `support-links.json`, no migration) with a **Merge duplicates** button (`POST /api/v1/agents/{id}/tickets/merge-duplicates`); the worker must read the thread when the subject is generic (`Re:`, `Fwd:`, very short, none) and the server refuses a not_support reason that blames the subject; sort lines carry a short preview of the latest message when the mail search returned one; and requests for credit, a grant or a discount are now normal priority, not urgent. Not tried against a real mailbox or engine.
+- Support tickets (`BL-196`): a **Tickets** tab in the drawer of a Customer support agent (an agent with a `support-` template skill or a `care-` skill, shown as `is_support_worker` on the agent API) that has Gmail on. Mail becomes a ticket **To review**; **Sort with the worker** (up to 100 threads a click, 25 per batch) has the worker rank each thread with the new local tool `support_ticket_classify` as needs reply, waiting on the customer or **Not support** (always a visible section with the reason), with a priority (urgent, high, normal, low) and a reason; tickets sort by priority, then longest waiting. The detail shows the conversation (`GET /api/v1/agents/{id}/tickets/{ticket}/thread`, read-only, capped, plain text), the Gmail address of each ticket's account, and the actions to chat, resolve, wait, move or ignore a sender. An optional support filter (a Gmail search added to each refresh) and a list of ignored senders are kept per agent, and a priority is kept on the ticket (migration `e4b7c1d9a362`). Other endpoints: `GET /api/v1/agents/{id}/tickets`, `POST .../tickets/sync`, `PUT .../tickets/{ticket}/status`, `POST .../tickets/{ticket}/chat` and `POST .../tickets/{ticket}/resolve`. A ticket is a view over a Gmail thread plus a small local `support_ticket` record; statuses live only in Open Dots, so nothing changes in the mailbox. A customer reply reopens a waiting or resolved ticket, and returns a Not support ticket to review. Not tried against a real mailbox yet.
+- Recorded runs (experimental, off by default): **Steps** in the workspace panel shows the tool calls of an answer, and a **Recording · N steps** pill shows while the agent works. With **Settings → General → Recorded runs** on, **Save as recorded run** turns an answer's steps into a saved recorded run (switched off, with optional input blanks and Undo), and **Steps → Recorded runs** switches one on and asks the agent to repeat it with new values. A repeat is a guided turn: every action still asks for approval and the result is compared with the recording (followed, deviated, incomplete or unverified). Tried on a few small tasks, mostly with Claude. See [docs/RECORDED_RUNS.md](docs/RECORDED_RUNS.md).
+
 ## 0.8.15 - 2026-12-19
 
 Desktop 0.8.15 adds the Chrome extension, an outward MCP server and Point and ask. Installed apps pick it up from Settings → App updates.

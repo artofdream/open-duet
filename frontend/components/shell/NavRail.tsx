@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bot,
   CalendarCheck2,
+  BookOpen,
   CalendarClock,
   HelpCircle,
   LayoutGrid,
@@ -72,6 +73,7 @@ export function NavRail() {
   const isTasks = pathname.startsWith("/tasks") || view === "planner";
   const isAutomations =
     pathname.startsWith("/automations") || view === "routines" || view === "automations";
+  const isKnowledge = pathname.startsWith("/knowledge-base");
   const isApps = pathname.startsWith("/apps");
   const isMarketplace = pathname.startsWith("/marketplace");
   const isDocs = pathname.startsWith("/docs");
@@ -173,6 +175,21 @@ export function NavRail() {
             {automationsAttention > 0 && (
               <span className="absolute right-1.5 top-1.5 size-2 rounded-full bg-danger ring-2 ring-surface" />
             )}
+          </Link>
+        </Tooltip>
+
+        <Tooltip
+          side="right"
+          content="Knowledge base"
+          description="What your agents know, and who can read each entry"
+        >
+          <Link
+            href="/knowledge-base/"
+            aria-label="Knowledge base"
+            aria-current={isKnowledge ? "page" : undefined}
+            className={cn(RAIL_ITEM, isKnowledge && RAIL_ITEM_ACTIVE)}
+          >
+            <BookOpen size={17} aria-hidden="true" />
           </Link>
         </Tooltip>
 

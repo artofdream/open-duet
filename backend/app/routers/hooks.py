@@ -7,6 +7,7 @@ is size-limited while it is read.
 """
 
 import hashlib
+import json
 import re
 
 from fastapi import APIRouter, Depends, Request
@@ -17,6 +18,8 @@ from app.core.config import settings
 from app.db import tenant_schema
 from app.services import room_webhook
 from app.services import routine_service as service
+from app.routers.threads import get_runtime
+from app.services.workflow_service import WorkflowService
 
 router = APIRouter(tags=["Webhooks"])
 
@@ -173,3 +176,67 @@ async def receive_room_post(
             default_runtime.hub.notify(thread_id)
     return JSONResponse(status_code=201 if created else 200, content={"seq": seq, "duplicate": not created},
                         headers={"Cache-Control": "no-store"})
+
+
+@router.post("/hooks/workflows/{workflow_id}", status_code=202)
+async def receive_workflow_webhook(workflow_id: int, request: Request, rt=Depends(get_runtime)):
+    if settings.TENANT_SCHEMAS_ENABLED:
+        return JSONResponse(status_code=404, content={"detail": "Not Found"}, headers={"Cache-Control": "no-store"})
+    return await _deliver_workflow_webhook(workflow_id, request, rt)
+
+
+@router.post("/hooks/t/{tenant_hex}/workflows/{workflow_id}", status_code=202)
+async def receive_workflow_webhook_for_account(
+    tenant_hex: str, workflow_id: int, request: Request, rt=Depends(get_runtime)
+):
+    """Account-scoped webhook route for hosted deployments with tenant schemas."""
+    unknown = _refuse(401, "Unknown webhook or wrong secret")
+    if not settings.TENANT_SCHEMAS_ENABLED or not re.fullmatch(r"[0-9a-f]{32}", tenant_hex):
+        return unknown
+    tenant = f"u_{tenant_hex}"
+    if tenant not in await tenant_jobs.tenants():
+        return unknown
+    with tenant_schema.use_tenant(tenant):
+        return await _deliver_workflow_webhook(workflow_id, request, rt)
+
+
+async def _deliver_workflow_webhook(workflow_id: int, request: Request, rt):
+    """Start a workflow only after its one-time-issued bearer secret is verified."""
+    secret = _bearer(request) or request.headers.get("x-workflow-secret")
+    if not secret:
+        return _refuse(401, "Unknown webhook or wrong secret")
+    async with rt.session() as db:
+        if not await WorkflowService.verify_webhook_secret(db, workflow_id, secret):
+            return _refuse(401, "Unknown webhook or wrong secret")
+
+    body = await _read_limited(request, settings.ROUTINE_WEBHOOK_MAX_BYTES)
+    if body is None:
+        return _refuse(413, f"Body larger than {settings.ROUTINE_WEBHOOK_MAX_BYTES} bytes")
+    try:
+        payload = json.loads(body.decode("utf-8")) if body else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _refuse(400, "The body must be a UTF-8 JSON object")
+    if not isinstance(payload, dict):
+        return _refuse(400, "The body must be a JSON object")
+
+    async with rt.session() as db:
+        try:
+            run, duplicate = await WorkflowService.accept_webhook(
+                db,
+                workflow_id,
+                secret,
+                payload,
+                delivery_id=request.headers.get("idempotency-key") or request.headers.get("webhook-id"),
+                rt=rt,
+            )
+        except PermissionError:
+            return _refuse(401, "Unknown webhook or wrong secret")
+        except ValueError as exc:
+            return _refuse(400, str(exc))
+        except RuntimeError as exc:
+            return _refuse(409, str(exc))
+    return JSONResponse(
+        status_code=202,
+        content={"accepted": True, "run_id": run.id, "duplicate": duplicate},
+        headers={"Cache-Control": "no-store"},
+    )

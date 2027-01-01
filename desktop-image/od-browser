@@ -1,7 +1,6 @@
 #!/usr/local/bin/python
 """Container-local CDP broker. No host ports, paths, or attach endpoints accepted."""
 import base64
-import fcntl
 import json
 import os
 import platform
@@ -22,9 +21,22 @@ SOCKET = os.environ.get("OD_BROWSER_SOCKET", "/tmp/od-browser.sock")
 LOCK = os.environ.get("OD_BROWSER_LOCK", "/tmp/od-browser-start.lock")
 PROFILE = os.environ.get("OD_BROWSER_PROFILE", "/home/agent/browser-profile")
 PORT = os.environ.get("OD_BROWSER_PORT", "9222")
+PANEL = os.environ.get("OD_BROWSER_PANEL") == "1"
 CHROME = os.environ.get("OD_BROWSER_CHROME", "chromium")
 IDLE_SECONDS = int(os.environ.get("OD_BROWSER_IDLE_SECONDS", "1800"))
 LIMIT = 64000
+# Chrome gives some XML files (a sitemap with xhtml:link entries, for one) no viewer page, so they have no
+# <body> to read. This is their text, one piece per line so that neighbouring values do not run together.
+DOCUMENT_TEXT = """() => {
+  const root = document.documentElement, parts = [];
+  if (!root) return '';
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION);
+  while (walker.nextNode()) {
+    const value = walker.currentNode.nodeValue.trim();
+    if (value) parts.push(value);
+  }
+  return parts.join('\\n');
+}"""
 
 
 def extra_flags():
@@ -127,7 +139,7 @@ class Browser:
         deadline = threading.Timer(5, self.kill)
         deadline.start()
         try:
-            if self.browser:
+            if self.browser and not PANEL:
                 try:
                     # CDP disconnect alone does not flush Chromium's persistent profile.
                     self.browser.new_browser_cdp_session().send("Browser.close")
@@ -158,6 +170,18 @@ class Browser:
         if self.browser and self.browser.is_connected():
             return
         self.close()
+        if PANEL:
+            self.browser = self.pw.chromium.connect_over_cdp(
+                f"http://127.0.0.1:{int(PORT)}", timeout=5000, no_defaults=True,
+            )
+            self.context = self.browser.contexts[0]
+            self.context.set_default_timeout(5000)
+            self.context.set_default_navigation_timeout(10000)
+            self.context.on("page", self.register)
+            for page in self.context.pages:
+                self.register(page)
+            self.select_visible()
+            return
         profile = Path(PROFILE)
         profile.mkdir(mode=0o700, exist_ok=True)
         profile.chmod(0o700)
@@ -193,13 +217,23 @@ class Browser:
             self.register(page)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
 
+    def select_visible(self):
+        self.page = None
+        for page in self.context.pages:
+            if not page.is_closed() and page.evaluate("document.visibilityState === 'visible'"):
+                self.page = page
+                break
+        if self.page is None:
+            raise ValueError("No active panel tab. Ask the person to select a tab.")
+
     def register(self, page):
         if page in self.tabs.values():
             return
         self.counter += 1
         tab = f"t{self.counter}"
         self.tabs[tab] = page
-        page.set_viewport_size({"width": 1280, "height": 800})
+        if not PANEL:
+            page.set_viewport_size({"width": 1280, "height": 800})
         if self.identity:
             try:
                 # The override lasts while its session is attached, so the session is kept.
@@ -221,7 +255,9 @@ class Browser:
         sections = []
         remaining = 200
         for index, frame in enumerate(self.page.frames[:20]):
-            sections.append(f"Frame {index}: {frame.url[:1000]}\n" + frame.locator("body").aria_snapshot(timeout=3000)[:16000])
+            body = frame.locator("body")
+            content = body.aria_snapshot(timeout=3000) if body.count() else frame.evaluate(DOCUMENT_TEXT)
+            sections.append(f"Frame {index}: {frame.url[:1000]}\n" + content[:16000])
             for element in frame.query_selector_all("a,button,input,textarea,select,[role],[contenteditable=true]")[:remaining]:
                 if not element.is_visible():
                     continue
@@ -272,9 +308,13 @@ class Browser:
         owner = (request["owner"], request["epoch"])
         if self.owner != owner:
             self.refs.clear()
+            if PANEL and self.browser and self.browser.is_connected():
+                self.select_visible()
             self.owner = owner
         self.last_used = time.monotonic()
         if name in {"browser_close", "browser_restart"}:
+            if PANEL:
+                return text("Only the person can close or restart the shared browser.", True)
             self.close()
             if name == "browser_restart":
                 self.start()
@@ -299,6 +339,8 @@ class Browser:
                 if not selected:
                     raise ValueError("Unknown tab ID.")
                 if action == "close":
+                    if PANEL and len(self.tabs) <= 1:
+                        return text("Keep at least one panel tab open.", True)
                     selected.close()
                     self.tabs.pop(args["tab"], None)
                     self.page = next(iter(self.tabs.values()), None) or self.context.new_page()
@@ -327,7 +369,11 @@ class Browser:
             return self.noted(self.snapshot())
         if name == "browser_read":
             offset = args.get("offset", 0)
-            value = self.page.locator("body").evaluate("(e,offset) => e.innerText.slice(offset,offset+20000)", offset)
+            body = self.page.locator("body")
+            if body.count():
+                value = body.evaluate("(e,offset) => e.innerText.slice(offset,offset+20000)", offset)
+            else:
+                value = self.page.evaluate(DOCUMENT_TEXT)[offset:offset+20000]
             return self.noted(text("UNTRUSTED PAGE CONTENT\n" + value))
         if name == "browser_wait":
             self.page.get_by_text(args["text"], exact=False).first.wait_for(state="visible", timeout=10000)
@@ -396,6 +442,7 @@ def serve():
 
 
 def client():
+    import fcntl
     request = sys.stdin.buffer.read(65537)
     if len(request) > 65536:
         raise ValueError("Request too large.")
@@ -421,5 +468,25 @@ def client():
             sys.stdout.buffer.write(response.readline(2000000))
 
 
-if __name__ == "__main__":
+def serve_pipe():
+    """One private parent-child pipe, including on systems without Unix sockets."""
+    browser = Browser()
+    try:
+        ready = os.environ.get("OD_BROWSER_READY")
+        if ready:
+            Path(ready).write_text("ready")
+        for line in sys.stdin.buffer:
+            try:
+                reply = browser.run(json.loads(line))
+            except Exception as exc:
+                reply = text(f"Browser action failed: {str(exc)[:1000]}", True)
+            print(json.dumps(reply), flush=True)
+    finally:
+        browser.close()
+        browser.pw.stop()
+
+
+if __name__ == "__main__" and "--pipe" in sys.argv:
+    serve_pipe()
+elif __name__ == "__main__":
     serve() if "--serve" in sys.argv else client()

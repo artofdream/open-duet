@@ -6,7 +6,7 @@ import { cn } from "@/lib/cn";
 import { NavRail } from "./NavRail";
 
 const AUTH_PREFIXES = ["/login", "/onboarding", "/pair", "/join"];
-const LOCKED_VIEWPORT_PREFIXES = ["/chat", "/automations", "/tasks", "/team-map"];
+const LOCKED_VIEWPORT_PREFIXES = ["/chat", "/automations", "/tasks", "/team-map", "/knowledge-base"];
 
 function isAuthRoute(pathname: string): boolean {
   return AUTH_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));

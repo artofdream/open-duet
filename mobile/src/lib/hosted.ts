@@ -77,6 +77,8 @@ export type HostedErrorCode =
   | 'too_many_devices'
   | 'scope_not_allowed'
   | 'device_id_invalid'
+  | 'google_no_account'
+  | 'google_failed'
   | 'server_error';
 
 export class HostedError extends Error {
@@ -95,7 +97,7 @@ export class HostedError extends Error {
 
 const CODES: readonly string[] = [
   'rate_limited', 'code_invalid', 'no_eligible_workspace', 'session_invalid', 'plan_required', 'usage_limit',
-  'workspace_not_ready', 'workspace_unavailable', 'workspace_error', 'too_many_devices', 'scope_not_allowed', 'device_id_invalid',
+  'workspace_not_ready', 'workspace_unavailable', 'workspace_error', 'too_many_devices', 'scope_not_allowed', 'device_id_invalid', 'google_failed',
 ];
 
 export type AccountSession = { token: string; expiresAt: string; email: string; workspace: Workspace | null };
@@ -175,6 +177,15 @@ export function createHostedApi(options: { fetchImpl?: FetchLike; origin?: strin
         body: { email: args.email, code: args.code, device_id: args.deviceId, label: args.label, platform: args.platform },
       });
       return sessionFrom(body, args.email);
+    },
+    /** The page the system browser opens for Google sign-in. Nothing in it is secret. */
+    googleStartUrl: (args: { challenge: string; nonce: string }): string =>
+      `${base}/google/start?challenge=${encodeURIComponent(args.challenge)}&nonce=${encodeURIComponent(args.nonce)}`,
+    exchangeGoogle: async (args: { grant: string; verifier: string; deviceId: string; label: string; platform: Platform }): Promise<AccountSession> => {
+      const { body } = await call('POST', '/google/exchange', {
+        body: { grant: args.grant, verifier: args.verifier, device_id: args.deviceId, label: args.label, platform: args.platform },
+      });
+      return sessionFrom(body, '');
     },
     session: async (token: string): Promise<{ email: string; expiresAt: string; workspace: Workspace | null }> => {
       const { body } = await call('GET', '/session', { token });
@@ -258,7 +269,7 @@ export function describeAvailability(availability: Availability): { title: strin
     case 'usage_limit':
       return { title: 'This month’s hours are used up', detail: 'Your workspace is stopped until your plan renews or you change plans on suparagent.ai.' };
     case 'needs_provider':
-      return { title: 'Your workspace needs a provider', detail: 'Connect a sandbox provider on suparagent.ai, then come back.' };
+      return { title: 'Your workspace needs a provider', detail: 'Add your Boat or Muapi key on suparagent.ai, or choose a hosted plan, then come back.' };
     default:
       return { title: 'Your workspace has a problem', detail: 'Something went wrong starting it. Try again in a moment.' };
   }
@@ -285,6 +296,10 @@ export function describeHostedError(error: HostedError): string {
       return 'Too many phones are connected to this account. Remove one on suparagent.ai/account/phones, then try again.';
     case 'workspace_error':
       return 'Your workspace could not set up this phone. Try again.';
+    case 'google_no_account':
+      return 'That Google account has no Suparagent account. Create one on suparagent.ai first, or use another.';
+    case 'google_failed':
+      return 'Google sign-in did not finish. Try again, or use an email code.';
     default:
       return 'Something went wrong. Try again.';
   }

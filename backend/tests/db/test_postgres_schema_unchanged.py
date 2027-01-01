@@ -37,6 +37,7 @@ ROUTINE_TABLES = {
 }
 NEEDS_YOU_TABLES = {"needs_you_state"}
 NOTICE_TABLES = {"team_notice"}
+PUSH_TABLES = {"push_device"}
 PLANNER_TABLES = {"work_board", "work_column", "work_item"}
 WORK_EXECUTION_TABLES = {"work_item_run", "work_item_event"}
 COMMUNITY_MCP_TABLES = {"community_mcp_connection", "community_mcp_tool_grant"}
@@ -50,11 +51,14 @@ PEOPLE_TABLES = {"person", "person_invite", "people_audit"}
 MUAPI_TABLES = {"muapi_tool_grant"}
 SHADOW_TABLES = {"shadow_prediction"}
 WORKER_LABEL_TABLES = {"worker_label", "worker_label_action"}
+SUPPORT_TICKET_TABLES = {"support_ticket"}
 APP_EVENT_TABLES = {"app_event_trigger", "app_event_receipt", "app_event_day"}
 SHADOW_FEEDBACK_TABLES = {"shadow_feedback"}
 SAVED_APP_TABLES = {"saved_app"}
 CHECK_BACK_TABLES = {"check_back"}
 INBOX_TABLES = {"inbox_seen_ask"}
+KNOWLEDGE_TABLES = {"knowledge_entry"}
+MEETING_TABLES = {"meeting"}
 
 
 def postgres_ddl(table_names: set[str]) -> str:
@@ -115,14 +119,22 @@ def test_every_table_is_covered_by_one_of_the_snapshots():
         | MUAPI_TABLES
         | SHADOW_TABLES
         | WORKER_LABEL_TABLES
+        | SUPPORT_TICKET_TABLES
         | APP_EVENT_TABLES
         | SHADOW_FEEDBACK_TABLES
         | SAVED_APP_TABLES
         | CHECK_BACK_TABLES
         | INBOX_TABLES
+        | KNOWLEDGE_TABLES
+        | MEETING_TABLES
+        | PUSH_TABLES
     )
     assert covered_tables == set(Base.metadata.tables)
     assert not original_tables() & F04_TABLES
+
+
+def test_push_tables_compile_to_their_reviewed_postgres_schema():
+    assert postgres_ddl(PUSH_TABLES) == snapshot_text(HERE / "postgres_schema_push.sql")
 
 
 def test_settings_tables_compile_to_their_reviewed_postgres_schema():
@@ -215,6 +227,10 @@ def test_worker_label_tables_compile_to_their_reviewed_postgres_schema():
     assert postgres_ddl(WORKER_LABEL_TABLES) == snapshot_text(HERE / "postgres_schema_worker_labels.sql")
 
 
+def test_support_ticket_table_compiles_to_its_reviewed_postgres_schema():
+    assert postgres_ddl(SUPPORT_TICKET_TABLES) == snapshot_text(HERE / "postgres_schema_support_tickets.sql")
+
+
 def test_app_event_tables_compile_to_their_reviewed_postgres_schema():
     assert postgres_ddl(APP_EVENT_TABLES) == snapshot_text(HERE / "postgres_schema_app_events.sql")
 
@@ -233,3 +249,11 @@ def test_check_back_table_compiles_to_its_reviewed_postgres_schema():
 
 def test_inbox_table_compiles_to_its_reviewed_postgres_schema():
     assert postgres_ddl(INBOX_TABLES) == snapshot_text(HERE / "postgres_schema_inbox.sql")
+
+
+def test_knowledge_entry_table_compiles_to_its_reviewed_postgres_schema():
+    assert postgres_ddl(KNOWLEDGE_TABLES) == snapshot_text(HERE / "postgres_schema_knowledge.sql")
+
+
+def test_meeting_table_compiles_to_its_reviewed_postgres_schema():
+    assert postgres_ddl(MEETING_TABLES) == snapshot_text(HERE / "postgres_schema_meetings.sql")

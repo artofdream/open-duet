@@ -275,3 +275,24 @@ async def test_a_check_back_turn_gets_no_connected_app_tools(composio_world, ses
         assert await runtime._composio_apps(run, engine) == {}
     finally:
         await _remove_runtime_routine(sessions, routine.id)
+
+
+async def test_an_owners_ticket_turn_mounts_github_only_and_read_only(composio_world, sessions, owner):
+    # Ticket turns are marked "restricted" (no setup, no configuration). They used to get no connected apps at all, so the agent
+    # could not read a reference repository and fell back to the engine's web search. Now GitHub is mounted, read-only; mail is not.
+    runtime, engine, _ = composio_world
+    context = await _runtime_mount_context(composio_world, sessions, owner, scopes={"github": "write", "gmail": "write"})
+    runtime, engine, agent, routine, rr, turn, run = context
+    try:
+        async with sessions() as db:
+            row = await db.get(Turn, turn.id)
+            row.origin = "restricted"
+            await db.commit()
+        run.routine_run_id = None
+        run.tickets_only = True
+        assert await runtime._composio_apps(run, engine) == {"github": "read"}
+        assert set(run.ctx.composio_account_scopes) == {"github"}
+        run.tickets_only = False   # an ordinary restricted turn (no ticket flags) still gets nothing
+        assert await runtime._composio_apps(run, engine) == {}
+    finally:
+        await _remove_runtime_routine(sessions, routine.id)

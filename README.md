@@ -13,8 +13,8 @@ or model subscription.
 **[Desktop downloads](https://github.com/Anil-matcha/suparagent/releases) · [Self-hosting](docs/SELF-HOSTING.md) · [Hosted app](https://suparagent.ai) · [Watch the demo](https://youtu.be/vtFy94DfETE) · [Discord](https://discord.com/invite/zpnuBRXhKg)**
 
 
-<p align="center"><a href="https://youtu.be/vtFy94DfETE"><img src="https://i.ytimg.com/vi/vtFy94DfETE/maxresdefault.jpg" width="720"></a></p>
-<p align="center"><a href="https://youtu.be/vtFy94DfETE"><b>▶ Watch: Free Unlimited Grok Bot Alternative: Open-Source, Any Model, No Restrictions </b></a></p>
+<p align="center"><a href="https://youtu.be/Ak2X5R_5OBk"><img src="https://i.ytimg.com/vi/Ak2X5R_5OBk/maxresdefault.jpg" width="720"></a></p>
+<p align="center"><a href="https://youtu.be/Ak2X5R_5OBk"><b>▶ Watch: How To use Free Uncensored Grok Bot Alternative: 800+ Video, Image and LLM Tools (How to Get Them) </b></a></p>
 
 > **Status:** Suparagent is in active development. Desktop releases, self-hosting,
 > agent computers, and newer team features are still evolving. Review
@@ -103,6 +103,9 @@ end.
 - **Reuse instructions.** Save skills and start agents from templates. Skills
   are instructions you choose for a message. See [skills](docs/SKILLS.md) and
   [templates](docs/TEMPLATES.md).
+- **Repeat what an agent did (experimental).** See an answer's steps, save them as
+  a recorded run, and ask the agent to repeat them with new values. Off by default.
+  See [recorded runs](docs/RECORDED_RUNS.md).
 - **Use it from your phone.** Pair the phone app with your own server to chat,
   stop an answer, allow or deny a tool call, or create and edit agents and rooms.
   See the [phone app guide](docs/MOBILE.md).
@@ -200,7 +203,8 @@ details](backend/README.md#scheduling) and [environment settings](backend/.env.e
   [docs/AUTH.md](docs/AUTH.md#hosted-workspace-grants)).
 - Team delegation is new; lead agents need to use Claude or Codex.
 - The phone app has been tried on an Android emulator and an Android phone, not
-  on iOS. It has no push notifications or store release.
+  on iOS. It has no store release, and its opt-in alerts have not been tried on
+  a real phone.
 - Docker computers, browser tools, and the macOS native desktop preview are
   experimental and opt-in.
 - Desktop installers are unsigned and have limited platform verification. See
@@ -236,6 +240,7 @@ details](backend/README.md#scheduling) and [environment settings](backend/.env.e
 - [Connected apps](docs/CONNECTED_APPS.md)
 - [App language settings](docs/LOCALIZATION.md)
 - [Skills](docs/SKILLS.md) and [templates](docs/TEMPLATES.md)
+- [Recorded runs](docs/RECORDED_RUNS.md) (experimental)
 - [Agent computers](docs/COMPUTERS.md), [native desktop](docs/NATIVE-DESKTOP.md),
   and [browser tools](docs/BROWSER.md)
 - [Features](docs/FEATURES.md) and [capability matrix](docs/CAPABILITIES.md)

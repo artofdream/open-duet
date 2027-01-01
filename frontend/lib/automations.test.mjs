@@ -154,3 +154,9 @@ test("workspace routine quick summary and card diagnostic helpers format expecte
   assert.equal(routineComputerMeta("cloud"), "Runs on cloud sandbox");
   assert.equal(routineComputerMeta(null), null);
 });
+
+test('a run started by hand on a paused routine reads as running', () => {
+  const routine = makeRoutine({ paused: true, latest_run: { state: 'running', thread_id: 5 } });
+  assert.equal(statusLine(routine), 'Running now · schedule paused');
+  assert.match(statusLine(makeRoutine({ latest_run: { state: 'running' } })), /running now/);
+});

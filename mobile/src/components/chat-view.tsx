@@ -10,10 +10,12 @@ import { JumpToLatest } from '@/components/jump-to-latest';
 import { KeyboardScreen } from '@/components/keyboard-screen';
 import { MobileSidebar } from '@/components/mobile-sidebar';
 import { ModelEffortModal, type ModelSelection } from '@/components/model-effort-modal';
+import { OutboxList } from '@/components/outbox-list';
 import { Text } from '@/components/text';
 import { DateDivider, TranscriptRow, type Row } from '@/components/transcript-row';
 import { WelcomeCard } from '@/components/welcome-card';
-import { agentName, type Agent } from '@/lib/agents';
+import { agentName, canManageAgents, type Agent } from '@/lib/agents';
+import { useAuth } from '@/lib/auth-context';
 import type { Attachment } from '@/lib/attachments';
 import { type Engine, modelLabel } from '@/lib/engines';
 import {
@@ -27,7 +29,8 @@ import {
 } from '@/lib/reactions';
 import { findDateDividerItemKeys, formatDateDivider } from '@/lib/relative-time';
 import { rowKeyForSeq } from '@/lib/search';
-import { pendingApprovals } from '@/lib/transcript';
+import { CONTINUE_TEXT, continuableKey, pendingApprovals } from '@/lib/transcript';
+import { stopReading } from '@/lib/read-aloud';
 import { useApi } from '@/lib/use-api';
 import { useThread } from '@/lib/use-thread';
 import { radius, touch, useStyles, useTheme, type Palette } from '@/lib/theme';
@@ -44,6 +47,8 @@ export function ChatView({ threadId = null, seq }: Props) {
   const theme = useTheme();
   const router = useRouter();
   const api = useApi();
+  const { state: auth } = useAuth();
+  const mayManage = auth.status === 'paired' && canManageAgents(auth.scopes);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -77,7 +82,12 @@ export function ChatView({ threadId = null, seq }: Props) {
     attachmentSource,
     stop,
     answerApproval,
+    decideTeamSetup,
     updateModel,
+    fromSaved,
+    outbox,
+    retrySend,
+    discardSend,
   } = useThread(isDraft ? null : threadId);
 
   // Active thread model info
@@ -101,6 +111,9 @@ export function ChatView({ threadId = null, seq }: Props) {
       await updateModel({ model: selection.model, effort: selection.effort });
     }
   };
+
+  // Leaving a conversation ends reading it aloud.
+  useEffect(() => stopReading, [threadId]);
 
   const list = useRef<FlatList<Row>>(null);
   const stuckToEnd = useRef(targetKey === null);
@@ -188,12 +201,14 @@ export function ChatView({ threadId = null, seq }: Props) {
     return attach(kind, room);
   };
 
-  const waiting = isDraft ? [] : pendingApprovals(transcript.items);
+  // Nothing in a saved copy can be acted on: it may be out of date.
+  const waiting = isDraft || fromSaved ? [] : pendingApprovals(transcript.items);
   const rows: Row[] = isDraft
     ? []
     : transcript.typing
       ? [...transcript.items, { kind: 'typing', key: 'typing', text: transcript.typing }]
       : transcript.items;
+  const continueKey = isDraft || fromSaved ? null : continuableKey(transcript);
   const dividerKeys = findDateDividerItemKeys(rows);
 
   const targetIndex = targetKey ? rows.findIndex((row) => row.key === targetKey) : -1;
@@ -280,7 +295,7 @@ export function ChatView({ threadId = null, seq }: Props) {
 
       {!isDraft && BANNER[connection] ? <Text style={styles.banner}>{BANNER[connection]}</Text> : null}
 
-      {!isDraft && !loaded ? (
+      {!isDraft && !loaded && !fromSaved ? (
         <View style={styles.center}>
           <ActivityIndicator />
         </View>
@@ -330,6 +345,8 @@ export function ChatView({ threadId = null, seq }: Props) {
                     reaction={reactions[item.key] ?? null}
                     onReact={canReply ? (r) => void handleReact(item.key, r) : undefined}
                     disabled={running || sendingReaction}
+                    onContinue={item.key === continueKey ? () => void send(CONTINUE_TEXT) : undefined}
+                    onDecideTeam={mayManage ? decideTeamSetup : undefined}
                   />
                 </View>
               );
@@ -361,6 +378,8 @@ export function ChatView({ threadId = null, seq }: Props) {
         </View>
       )}
 
+      {fromSaved && connection === 'reconnecting' ? <Text style={styles.banner}>Showing the copy saved on this phone.</Text> : null}
+
       {error ? (
         <Text style={styles.error} accessibilityRole="alert">
           {error}
@@ -376,11 +395,15 @@ export function ChatView({ threadId = null, seq }: Props) {
         />
       ) : null}
 
+      {!isDraft && outbox ? <OutboxList items={outbox} onRetry={retrySend} onDiscard={discardSend} /> : null}
+
       <Composer
+        canQueue={!isDraft && !starting}
         running={running || starting}
         onSend={handleSend}
         onStop={isDraft ? async () => {} : stop}
         onAttach={handleAttach}
+        dictation={api ?? undefined}
       />
 
       <MobileSidebar

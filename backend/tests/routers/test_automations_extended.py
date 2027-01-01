@@ -73,6 +73,15 @@ async def agents(sessions, owner):
         return a1, a2
 
 
+@pytest.fixture
+async def stop_webhook_workers(scheduler, rt):
+    yield
+    # Webhook acceptance kicks the routine scheduler in the background. Stop
+    # its pass and any fake turn before ext_cleanup deletes the routine rows.
+    await scheduler.shutdown(timeout=5)
+    await rt.shutdown()
+
+
 async def test_routine_filters_bulk_pause_duplicate_move_and_cancel(api, agents):
     a1, a2 = agents
     future = (datetime.now(UTC) + timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
@@ -159,7 +168,7 @@ async def test_routine_filters_bulk_pause_duplicate_move_and_cancel(api, agents)
     assert any(ev["routine_id"] == r2["id"] and ev["agent_id"] == a2.id and ev["duration_minutes"] == 60 for ev in cal["events"])
 
 
-async def test_webhook_filters_attempts_and_test_fire(api, agents):
+async def test_webhook_filters_attempts_and_test_fire(api, agents, stop_webhook_workers):
     a1, _ = agents
     r = (
         await api.post(
@@ -208,6 +217,51 @@ async def test_webhook_filters_attempts_and_test_fire(api, agents):
     attempts = (await api.get(f"/api/v1/routines/{r['id']}/webhook/attempts")).json()
     outcomes = [a["outcome"] for a in attempts]
     assert "ignored" in outcomes and "accepted" in outcomes
+
+
+async def test_webhook_payload_filter_matches_json_booleans(api, agents, stop_webhook_workers):
+    # The filter editor stores {"pull_request.merged": true} as the string "true".
+    a1, _ = agents
+    r = (
+        await api.post(
+            "/api/v1/routines",
+            json={
+                "agent_id": a1.id,
+                "name": "Merged PR Hook",
+                "prompt": "Handle event",
+                "schedule_kind": "manual",
+                "webhook_payload_filter": {"pull_request.merged": "true"},
+                "webhook_max_pending": 5,
+            },
+        )
+    ).json()
+    secret = (await api.post(f"/api/v1/routines/{r['id']}/webhook")).json()["secret"]
+
+    merged = await api.post(
+        f"/hooks/{r['id']}",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"action": "closed", "pull_request": {"merged": True}},
+    )
+    assert merged.status_code == 202
+    assert isinstance(merged.json()["run_id"], int)
+
+    closed = await api.post(
+        f"/hooks/{r['id']}",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"action": "closed", "pull_request": {"merged": False}},
+    )
+    assert closed.status_code == 202
+    assert closed.json()["run_id"] is None
+
+    # A filter saved as "True" (how str() spells it) still matches.
+    patched = await api.patch(f"/api/v1/routines/{r['id']}", json={"webhook_payload_filter": {"pull_request.merged": "True"}})
+    assert patched.status_code == 200
+    again = await api.post(
+        f"/hooks/{r['id']}",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"action": "closed", "pull_request": {"merged": True}},
+    )
+    assert isinstance(again.json()["run_id"], int)
 
 
 async def test_calendar_calls_crud_room_and_calendar_projection(api, agents):

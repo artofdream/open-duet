@@ -23,15 +23,19 @@ from app.computers import local_browser_egress
 from app.computers import local_browser_viewer as live
 from app.computers import screen
 from app.computers.local_browser import (
+    LocalBrowserError,
     browser_profile_info,
     ensure_local_browser,
+    open_sign_in_browser,
     reset_local_browser_profile,
     restart_local_browser,
+    share_browser,
 )
 from app.computers.service import local_browser_enabled
 from app.db.models.auth import AuthSession
 from app.routers.computer_viewer import identity, viewers
 from app.routers.computers import _agent_or_404, _error, get_runtime
+from app.services import sign_in_request
 from app.services.local_access_policy import LocalAccessDenied, get_local_access_policy, require_local_access
 from app.services.thread_runtime import ThreadRuntime
 
@@ -53,7 +57,7 @@ class BrowserStartPayload(BaseModel):
 
 
 class BrowserProfileAction(BaseModel):
-    action: Literal["switch", "reset"]
+    action: Literal["switch", "reset", "share", "unshare"]
     mode: Literal["persistent", "guest"] | None = None
 
 
@@ -114,6 +118,26 @@ async def browser_start(agent_id: int, payload: BrowserStartPayload | None = Non
     return {"status": "started", "port": port}
 
 
+class BrowserSignInPayload(BaseModel):
+    url: str = Field(max_length=sign_in_request.SITE_MAX)
+
+
+@router.post("/agents/{agent_id}/browser/sign-in", dependencies=[Depends(require_local_access)])
+async def browser_sign_in(agent_id: int, payload: BrowserSignInPayload, rt: ThreadRuntime = Depends(get_runtime)):
+    """Open the agent's own browser profile for the person to sign in (the sign-in card's button)."""
+    if not local_browser_enabled():
+        raise _error(409, "browser_off", "The browser is off on this machine.")
+    await _agent_or_404(rt, agent_id)
+    try:
+        address, _ = sign_in_request._address(payload.url)
+        await rt.computers._call(open_sign_in_browser, rt.computers.state_dir(), agent_id, address)
+    except sign_in_request.SignInError as exc:
+        raise _error(422, exc.code, str(exc)) from exc
+    except LocalBrowserError as exc:
+        raise _error(409, "sign_in_unavailable", str(exc)) from exc
+    return {"status": "started"}
+
+
 @router.post("/agents/{agent_id}/browser/restart", dependencies=[Depends(require_local_access)])
 async def browser_restart(agent_id: int, payload: BrowserStartPayload | None = None, rt: ThreadRuntime = Depends(get_runtime)):
     if not local_browser_enabled():
@@ -142,6 +166,11 @@ async def update_browser_profile(agent_id: int, payload: BrowserProfileAction, r
     if not local_browser_enabled():
         raise _error(409, "browser_off", "The browser is off on this machine.")
     await _agent_or_404(rt, agent_id)
+    if payload.action in ("share", "unshare"):
+        try:
+            return await rt.computers._call(share_browser, rt.computers.state_dir(), agent_id, payload.action == "share")
+        except LocalBrowserError as exc:
+            raise _error(409, "browser_share_failed", str(exc)) from exc
     if payload.action == "reset":
         return await rt.computers._call(reset_local_browser_profile, rt.computers.state_dir(), agent_id)
     mode = payload.mode or "persistent"

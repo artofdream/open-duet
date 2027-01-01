@@ -56,7 +56,7 @@ class LinkCodes:
         if not self.active:
             self._code = None
             return False
-        if secrets.compare_digest(candidate, self._code or ""):
+        if secrets.compare_digest(candidate.encode(), (self._code or "").encode()):
             self.clear()
             return True
         self._failures += 1

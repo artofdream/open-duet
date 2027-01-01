@@ -5,7 +5,7 @@ import Index from '../app';
 import Thread from '../app/thread/[id]';
 import { ConversationsList as Conversations } from '@/components/conversations-list';
 import { Composer } from '@/components/composer';
-import { emptyTranscript } from '@/lib/transcript';
+import { applyEvents, emptyTranscript } from '@/lib/transcript';
 
 const mockPush = jest.fn();
 const mockReplace = jest.fn();
@@ -24,9 +24,10 @@ jest.mock('expo-router', () => {
 });
 
 let mockWelcome = false;
+let mockScopes: string[] = ['chat'];
 const mockDismiss = jest.fn();
 jest.mock('@/lib/auth-context', () => ({
-  useAuth: () => ({ state: { status: 'paired', server: 'https://dots.example.com', token: 't', label: 'My phone' }, welcome: mockWelcome, dismissWelcome: mockDismiss }),
+  useAuth: () => ({ state: { status: 'paired', server: 'https://dots.example.com', token: 't', label: 'My phone', scopes: mockScopes }, welcome: mockWelcome, dismissWelcome: mockDismiss }),
 }));
 jest.mock('@/lib/use-api', () => ({ useApi: () => mockApi }));
 jest.mock('@/lib/use-thread', () => ({ useThread: () => mockThreadState }));
@@ -46,6 +47,7 @@ const thread = (id: number, title: string | null) => ({
 beforeEach(() => {
   jest.clearAllMocks();
   mockWelcome = false;
+  mockScopes = ['chat'];
   mockParams = { id: '3' };
   mockApi.listAgents.mockResolvedValue([]);
   mockThreadState = {
@@ -263,6 +265,37 @@ describe('Thread', () => {
     mockThreadState = { ...mockThreadState, error: 'An answer is already running. Wait for it, or stop it.' };
     await render(<Thread />);
     expect(screen.getByText(/already running/)).toBeTruthy();
+  });
+});
+
+describe('Cards in a conversation', () => {
+  const transcript = (...events: [string, Record<string, unknown>][]) =>
+    applyEvents(emptyTranscript(), events.map(([type, data], index) => ({ seq: index + 1, type, turn_id: 1, data })));
+  const proposal: [string, Record<string, unknown>] = ['team.setup.proposed', { request_id: 'r', version: 2, plan: { operations: [{ op: 'create', name: 'Scout', instructions: 'Find leads' }] } }];
+
+  it('continues a turn that ran out of time', async () => {
+    mockThreadState = { ...mockThreadState, transcript: transcript(['turn.started', { prompt_text: 'go' }], ['turn.failed', { error_code: 'timeout' }]) };
+    await render(<Thread />);
+    await fireEvent.press(screen.getByLabelText('Continue'));
+    expect(mockThreadState.send).toHaveBeenCalledWith('Continue where you left off.');
+  });
+
+  it('approves the team change that was read, on a phone that may manage agents', async () => {
+    mockScopes = ['chat', 'files', 'manage'];
+    const decideTeamSetup = jest.fn().mockResolvedValue('The plan changed.');
+    mockThreadState = { ...mockThreadState, transcript: transcript(proposal), decideTeamSetup };
+    await render(<Thread />);
+    expect(screen.getByText('instructions: Find leads')).toBeTruthy();
+    await fireEvent.press(screen.getByLabelText('Approve team change'));
+    expect(decideTeamSetup).toHaveBeenCalledWith('r', 2, 'approve');
+    expect(await screen.findByText('The plan changed.')).toBeTruthy();
+  });
+
+  it('shows a chat-only phone the plan with no way to approve it', async () => {
+    mockThreadState = { ...mockThreadState, transcript: transcript(proposal) };
+    await render(<Thread />);
+    expect(screen.getByText('New agent: Scout')).toBeTruthy();
+    expect(screen.queryByLabelText('Approve team change')).toBeNull();
   });
 });
 

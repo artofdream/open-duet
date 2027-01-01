@@ -80,7 +80,7 @@ def test_a_routine_on_an_agent_with_a_computer_waits_for_an_approval_under_sign_
         b.script({"type": "tool", "tool_name": "mcp__computer__exec",
                   "tool_input": {"command": "echo built > out.txt && cat out.txt"}})
         routine = owner.post("/api/v1/routines", json={
-            "agent_id": agent_id, "name": "Build", "prompt": "build it", "approval_mode": "ask",
+            "agent_id": agent_id, "name": "Build", "prompt": "build it", "approval_mode": "ask", "never_wait": False,
         })
         assert routine.status_code == 201, routine.text
         run = owner.post(f"/api/v1/routines/{routine.json()['id']}/run")

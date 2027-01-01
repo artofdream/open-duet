@@ -40,7 +40,11 @@ bearer header, so a token copied out of one cannot be replayed as the other.
   The server also refuses, for any device without `admin`,
   an agent's workspace folder, the "Accept edits" approval mode (a device may choose "Ask first" or
   "Plan only", or move an agent to either), connected apps and the team lead role, with `403
-  field_requires_admin`. A duplicate made by such a device gets its own folder and "Ask first" in place
+  field_requires_admin`. It also lists routines, reads a routine's recent runs and runs one now
+  (`GET /routines`, `GET /routines/{id}/runs`, `POST /routines/{id}/run`), without creating or editing them. A run
+  takes no input from such a device, its prompt and trigger payload are not returned, a routine with uninterrupted
+  access or connected app grants is refused (`403 routine_requires_admin`), and a member is refused all three.
+  A duplicate made by such a device gets its own folder and "Ask first" in place
   of "Accept edits". Import, export, notes, skills, computers and team routes stay admin-only.
 - `mcp` / `mcp_write`: outward MCP gateway (`POST /api/v1/mcp`, see `docs/MCP_SERVER.md`).
   `mcp` grants read-only access to agents, threads, search and waiting; `mcp_write` adds creating/sending/stopping turns.
@@ -313,6 +317,40 @@ service is separate from the standalone self-hosted passphrase flow, which
 retains its existing policy. See [first-run setup](specs/onboarding/first-run.md)
 for the user flow and deployment/qualification limits.
 
+## Phone access (desktop app)
+
+Off by default. **Settings → Account & privacy → Devices → Turn on phone access** makes the desktop backend open a
+second listener on this computer's private IPv4 address (10/8, 172.16/12 or 192.168/16), port 47821, beside the
+loopback one the app window uses. It follows the address when the network changes, and closes when turned off or when
+the app quits. The choice is kept in `phone-access.json` in the app's data folder.
+
+The listener (`backend/app/desktop/phone_access.py`) is narrower than a self-hosted server:
+
+- Only the routes behind the `chat`, `files` and `manage` scopes, plus status, health, version, pairing and sign-out,
+  are served. Everything else answers 404, including the app's own pages and all admin routes.
+- Only a paired device's bearer token signs in. There are no cookies and no loopback trust, the launch token means
+  nothing there, and a session with `admin` is refused.
+- `Host` must be the numeric address and port (DNS rebinding), and a page from another origin is refused.
+- The app account must still be signed in on the desktop.
+
+Extras are separate switches, all off by default:
+
+- **Keep this computer awake** stops idle sleep while phone access is on (`caffeinate`, `systemd-inhibit` or the
+  Windows execution state). It ends with the app, and does not stop sleep from closing a laptop lid.
+- **Use it away from home with Tailscale** asks the installed Tailscale to serve `https://<computer>.<tailnet>.ts.net:47821`
+  (`tailscale serve`, never Funnel) to a second listener on `127.0.0.1:47822` with the same rules. The tailnet needs
+  HTTPS certificates turned on. Turning it off, or quitting the app, removes only that port's serve entry.
+- **Use it from anywhere through the Suparagent relay** connects outwards to the account service, which gives an HTTPS
+  address and passes each phone request down to the desktop (`app/desktop/relay_access.py`), where it goes through the
+  same gate and needs the same paired token. The relay ends TLS, so it can read messages, files and the token in
+  transit. It needs the hosted service to offer it; it is not deployed yet.
+
+The phone app can also search its own Wi-Fi for the desktop app: it asks each address the public status question and
+sends nothing else. An answer is only a suggestion, so check the address; scanning the QR code avoids the question.
+
+The local connection is plain HTTP: anyone who can watch that network can read it, the device token included, so use it only
+on a network you trust. Revoke a phone in the same Devices list.
+
 ## Web identity (Telegram and guest ids)
 
 The web UI used to keep its identity (a Telegram user id, or a `web_…` guest
@@ -373,6 +411,7 @@ All under `/api/v1`.
 | `POST /auth/login` | public | passphrase → session cookie |
 | `POST /auth/logout` | public | revoke the presented cookie or bearer |
 | `GET /auth/session` | chat | who am I, scopes, `user_id`, `csrf_token` |
+| `GET`, `PUT`, `DELETE /push/device` | chat, paired device only | this phone's push alerts ([phone app](MOBILE.md#alerts)) |
 | `POST /auth/pairing-codes` | admin | open a one-time code |
 | `POST /auth/pair` | public | code → cookie session or bearer token |
 | `GET /auth/devices` | admin | list sessions and devices |

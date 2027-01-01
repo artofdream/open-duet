@@ -248,6 +248,23 @@ other ways. Conversations are read when the queue is looked at (opening the
 tab, or `GET .../memory/proposals`), not by a background loop; each
 conversation is read once up to its latest turn.
 
+## Lessons from problems
+
+An agent with its notes on has the `suggest_lesson` memory tool. When a tool
+fails or a site refuses and it finds what works instead, it suggests one short
+sentence for its later runs, at most 3 a turn:
+
+```
+- 2026-12-24 · lesson from "Competitor watch" · example.com blocks the browser; download its sitemap with curl
+```
+
+It calls the tool as soon as it knows, so the lesson is kept if the run fails
+later. A routine run stopped by the time limit or the output size limit cannot
+write one, so a fixed sentence is suggested for it. Lessons wait in the same
+**Proposed** tab: nothing reaches `MEMORY.md` until you accept it, because a
+lesson can rest on text from an outside page. Accepted lessons load into every
+later turn, routine runs included.
+
 ## Noticed facts (memory upkeep)
 
 The proposer above only quotes the person's literal statements. **Memory upkeep**
@@ -379,14 +396,9 @@ The agent is told about the tools in its instructions.
   that names the tool but carries other arguments, is refused or asked about as
   before, and an agent that sends none is simply never asked). An agent that does
   not support or ignores MCP servers has no search and keeps the brief and recall.
-- **OpenAI-compatible endpoints and OpenRouter: not available.** That engine sends
-  one streamed `chat/completions` request per turn with no `tools`, reads only
-  `delta.content` from the answer, and has no loop that runs a tool and sends its
-  result back. Adding the search would mean adding that loop (tool definitions
-  sent to every endpoint, many local models do not support them, parsing streamed
-  tool calls, a bounded round trip, and its own disclosure and stop handling), which
-  is a different feature. Until then these agents have the recent-work brief and
-  automatic recall.
+- **OpenAI-compatible endpoints and OpenRouter** mount it when the model supports
+  function calling ([ENGINES.md](ENGINES.md#tools)). A model without that support
+  keeps the brief and recall.
 
 ## About me
 
@@ -627,7 +639,7 @@ adds `agent.memory_upkeep`, `a5c3e8b1d7f2` adds `agent.compaction_summary` and
 - There is one helper for the installation, not one per agent or per engine; token counts of a helper call are recorded only when its engine reports them (an OpenAI-compatible endpoint does, the Claude CLI's text output does not).
 - Noticed facts come from one conversation at a time, one call each; several quiet conversations are not batched into one call.
 - Rooms are read for facts only with **Learn from group chats** on, and only a member agent's own turns.
-- Past-conversation search is a tool on Claude, Codex and ACP agents; an OpenAI-compatible endpoint has the brief and recall (it has no tool-call loop).
+- Past-conversation search is a tool on Claude, Codex and ACP agents, and on an OpenAI-compatible endpoint whose model supports function calling.
 - Recall remains lexical (no stemming or embeddings). Saved topic aliases can
   bridge related conversations when the current message matches that topic, but
   arbitrary paraphrases with no shared word or saved alias can still miss.
@@ -665,3 +677,19 @@ are redacted before they are stored.
 This is source and automated coverage, including a fake Codex process and
 fresh-chat note recall. Live-provider response truthfulness and packaged-app
 qualification remain separate checks.
+
+## Shared knowledge base (BL-197)
+
+One place the owner writes entries (FAQs, scheduling rules, brand tone) and chooses which agents may read each:
+all agents (the default) or a chosen list. Open **Knowledge base** under an agent's memory tabs.
+
+- Store: table `knowledge_entry` (`backend/app/db/models/knowledge_entry.py`), logic and visibility in
+  `backend/app/services/knowledge_base.py`, owner API `/api/v1/knowledge-base` (`backend/app/routers/knowledge_base.py`).
+- Agents read through two tools on the memory server, `knowledge_list` and `knowledge_read`
+  (`app/memory_mcp_server.py`, `app/services/memory_bridge.py`). Visibility is enforced in the backend by the turn's own
+  agent id; a request cannot name another agent. An entry the agent may not read looks the same as one that does not exist.
+- Caps: 100 entries, 120-character titles, 4,000-character bodies. Text that looks like a key or password is refused.
+- No cache: an edit or delete is seen by the next read. Entry text is returned as reference data, not instructions.
+- It does not replace an agent's own notes or answer library, which are unchanged. A later step could let a lesson the
+  owner accepted into an agent's answer library be offered as a knowledge base entry (owner-approved, copied, never moved).
+- Not covered: the tools are mounted with the memory tools, so an agent with memory tools switched off has no knowledge base access.

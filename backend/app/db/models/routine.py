@@ -62,6 +62,9 @@ class Routine(Base):
     approval_timeout_minutes: Mapped[int] = mapped_column(
         Integer, nullable=False, default=30, server_default="30"
     )
+    # A run never waits for the owner: what would need a card is refused at once (sandboxed commands and edits in the
+    # workspace still run where the engine can keep them there).
+    never_wait: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=expression.false())
     catch_up_minutes: Mapped[int] = mapped_column(
         Integer, nullable=False, default=60, server_default="60"
     )

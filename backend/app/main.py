@@ -22,6 +22,7 @@ from app.routers.environment import well_known_router as environment_well_known_
 from app.routers.mcp_oauth import well_known_router as mcp_oauth_well_known_router
 from app.routers.composio_hooks import router as composio_hooks_router
 from app.routers.hooks import router as hooks_router
+from app.services import push_alerts
 from app.services import routine_service, schedule_service, task_execution_service
 from app.services.thread_runtime import runtime as thread_runtime
 from app.services.box_operations import BoatNotConfigured
@@ -30,6 +31,7 @@ BACKGROUND_INTERVAL_SECONDS = 30
 # How often the lease sweep looks for turns whose owner stopped. Much shorter
 # than THREAD_LEASE_SECONDS, so a dead turn is noticed soon after its lease ends.
 THREAD_SWEEP_INTERVAL_SECONDS = 15
+SUPPORT_SYNC_TICK_SECONDS = 30   # how often the automatic ticket sync timer looks for an agent that is due
 
 
 configure_logging()
@@ -143,10 +145,16 @@ async def _serving(app: FastAPI):
         # The Needs you card: refreshed once a minute, started only for something
         # that needs the person (app/team/needs_you.py).
         asyncio.create_task(run_every(60, per_tenant(_desktop_account_job(_needs_you_tick)))),
+        # Push alerts to phones that asked for them; does nothing until one registers.
+        asyncio.create_task(run_every(push_alerts.INTERVAL_SECONDS, per_tenant(_desktop_account_job(_push_tick)))),
         # Optional: keep the prompt cache of recently used chats warm (off by default).
         asyncio.create_task(run_every(60, per_tenant(_desktop_account_job(_keep_warm_tick)))),
         # Local routines: due occurrences, starts, approvals, run limits, endings.
         asyncio.create_task(run_every(settings.ROUTINE_POLL_SECONDS, per_tenant(routines.tick))),
+        # The owner's optional 'Sync automatically' timer for support workers (off by default; opt-in polling, see the module).
+        asyncio.create_task(run_every(SUPPORT_SYNC_TICK_SECONDS, per_tenant(_desktop_account_job(_support_sync_tick)))),
+        # Dispatch scheduled meetings and recover unfinished meeting recaps.
+        asyncio.create_task(run_every(BACKGROUND_INTERVAL_SECONDS, per_tenant(_desktop_account_job(_meeting_tick)))),
         # Task board auto-dispatch, snoozed follow-up wakes, and lease recovery.
         asyncio.create_task(run_every(settings.ROUTINE_POLL_SECONDS, per_tenant(_desktop_account_job(_work_dispatcher_tick)))),
     ]
@@ -172,9 +180,20 @@ async def _serving(app: FastAPI):
     if profile.active():
         from app.services import event_stream
         event_stream_task = event_stream.start()
+    if profile.active():
+        from app.desktop.phone_access import PhoneAccess
+
+        app.state.phone_access = PhoneAccess(app, profile.current().data_dir)
+        try:
+            await app.state.phone_access.start()
+        except Exception:  # noqa: BLE001
+            logger.exception("phone access could not be started")
     yield
     # Stopping (SIGTERM, Ctrl+C, the desktop launcher going away). First the
-    # background jobs, so no routine starts a new turn while we stop.
+    # phone listener and the background jobs, so nothing starts a new turn while we stop.
+    if getattr(app.state, "phone_access", None) is not None:
+        await app.state.phone_access.stop()
+        app.state.phone_access = None
     if event_stream_task is not None:
         from app.services import event_stream
         await event_stream.stop()
@@ -184,10 +203,15 @@ async def _serving(app: FastAPI):
     # The chat channel, before the runtime: no new turn may start from Slack while we stop.
     await slack_service.stop()
     await discord_service.stop()
+    from app.meetings.runtime import shutdown as shutdown_meetings
+    await shutdown_meetings(thread_runtime)
     # Kill this process's provider processes (and their MCP servers, which
     # share their process group) and interrupt its own turns now, rather than
     # leaving them for the lease to expire.
     await thread_runtime.shutdown()
+    if guard.held:
+        from app.services import workflow_scheduler
+        await for_each(workflow_scheduler.scheduler.shutdown)
     try:
         from app.services.data_engine import data_engine
         await data_engine.close_all()
@@ -201,11 +225,32 @@ async def _serving(app: FastAPI):
     await guard.release()
 
 
+async def _push_tick() -> None:
+    from app.db.session import AsyncSessionLocal
+    from app.services.thread_runtime import runtime
+
+    await push_alerts.run_check(AsyncSessionLocal, runtime.owner_id)
+
+
 async def _needs_you_tick() -> None:
     from app.routers.needs_you import service_for
     from app.services.thread_runtime import runtime
 
     await service_for(runtime).tick()
+
+
+async def _support_sync_tick() -> None:
+    from app.services import support_sync_scheduler
+
+    # Like the routine scheduler: only the backend holding the scheduler lock (one per database) runs it.
+    if routine_service.scheduler.enabled:
+        await support_sync_scheduler.tick()
+
+
+async def _meeting_tick() -> None:
+    from app.meetings.runtime import recover
+
+    await recover(thread_runtime)
 
 
 async def _work_dispatcher_tick() -> None:
@@ -230,28 +275,36 @@ class _GuardedRoutines:
     async def ensure(self) -> bool:
         if not await desktop_signed_in():
             routine_service.scheduler.enabled = False
+            from app.services import workflow_scheduler
+            workflow_scheduler.scheduler.enabled = False
             self.app.state.routines_run_here = False
             return False
         held = await self.guard.ensure()
         here = tenant_schema.current_schema()
         if held and here not in self.recovered:
-            self.recovered.add(here)
             try:
                 await routine_service.scheduler.recover()
                 await routine_service.scheduler.trigger_startup_runs()
+                from app.services import workflow_scheduler
+                await workflow_scheduler.scheduler.recover()
+                self.recovered.add(here)
             except Exception:  # noqa: BLE001
-                logger.exception("could not settle routine runs left by the previous process")
+                logger.exception("could not settle automation runs left by the previous process")
         elif not held:
             # Recover again when the lock comes back: runs may have been left
             # by the backend that held it meanwhile.
             self.recovered.clear()
         routine_service.scheduler.enabled = held
+        from app.services import workflow_scheduler
+        workflow_scheduler.scheduler.enabled = held
         self.app.state.routines_run_here = held
         return held
 
     async def tick(self) -> None:
         if await self.ensure():
             await routine_service.scheduler.tick()
+            from app.services import workflow_scheduler
+            await workflow_scheduler.scheduler.tick()
             from app.services.thread_runtime import runtime
             await runtime.rooms.tick()
             await runtime.team_jobs.tick()

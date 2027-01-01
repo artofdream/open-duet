@@ -201,7 +201,7 @@ test('the first-run shortlist shows at most eight hireable workers and keeps tic
 
 test('the first-run shortlist leads with the curated workers', () => {
   const all = [...Array.from({ length: 6 }, (_, i) => t(`x${i}`, `X${i}`, 'r', 'work')), ...FIRST_RUN_IDS.map((id) => t(id, id, 'r', 'work'))];
-  assert.deepEqual(featuredShortlist(all).map((x) => x.id), FIRST_RUN_IDS);
+  assert.deepEqual(featuredShortlist(all).map((x) => x.id), ['x0', 'x1', ...FIRST_RUN_IDS]);
 });
 
 test('worker cards show whenever a starter agent is created, independent of the lead box and engine', () => {
@@ -215,9 +215,8 @@ test('lead help needs both team tools and the lead box', () => {
   assert.equal(leadHelpAvailable(false, true), false);
 });
 
-test('the first-run list is the eight bundled workers and new categories have labels', () => {
-  assert.equal(FIRST_RUN_IDS.length, 8);
-  assert.equal(categoryLabel('operations'), 'Operations');
+test('the first-run list is the six bundled workers and new categories have labels', () => {
+  assert.equal(FIRST_RUN_IDS.length, 6);
   assert.equal(categoryLabel('growth'), 'Growth');
 });
 

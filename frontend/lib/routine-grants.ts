@@ -26,6 +26,7 @@ export const ROUTINE_APP_TOOL_GROUPS: readonly RoutineToolGroup[] = [
       ["github_list_commits", "List commits"],
       ["github_list_branches", "List branches"],
       ["github_get_file", "Read repository files"],
+      ["github_search_code", "Search repository code"],
       ["github_search_issues", "Search issues and pull requests"],
       ["github_list_workflow_runs", "List workflow runs"],
     ],

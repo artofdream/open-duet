@@ -4,8 +4,10 @@ import { StatusBar } from 'expo-status-bar';
 import { ActivityIndicator, useColorScheme, View } from 'react-native';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 
+import { AppLockGate } from '@/components/app-lock';
 import { HostedGate } from '@/components/hosted-gate';
 import { PairingLinkHandler } from '@/components/pairing-link-handler';
+import { PushHandler } from '@/components/push-handler';
 import { FontsLoadedContext, useFont } from '@/components/text';
 import { AuthProvider, useAuth } from '@/lib/auth-context';
 import { UserProfileProvider } from '@/lib/user-profile';
@@ -25,6 +27,7 @@ function RootStack({ ready }: { ready: boolean }) {
   }
   const paired = state.status === 'paired';
   return (
+    <AppLockGate active={paired}>
     <HostedGate>
     <Stack screenOptions={{ headerTitleStyle }}>
       <Stack.Protected guard={paired}>
@@ -37,6 +40,8 @@ function RootStack({ ready }: { ready: boolean }) {
         <Stack.Screen name="files/[id]/view" options={{ title: 'File' }} />
         <Stack.Screen name="new" options={{ title: 'New conversation', presentation: 'modal' }} />
         <Stack.Screen name="settings" options={{ title: 'Settings' }} />
+        <Stack.Screen name="routines" options={{ title: 'Routines' }} />
+        <Stack.Screen name="share" options={{ title: 'Share to Suparagent', presentation: 'modal' }} />
         <Stack.Screen name="agents/index" options={{ title: 'Agents' }} />
         <Stack.Screen name="agents/[id]" options={{ title: 'Agent' }} />
         <Stack.Screen name="room-settings" options={{ title: 'Room' }} />
@@ -49,6 +54,7 @@ function RootStack({ ready }: { ready: boolean }) {
       </Stack.Protected>
     </Stack>
     </HostedGate>
+    </AppLockGate>
   );
 }
 
@@ -72,6 +78,7 @@ export default function RootLayout() {
               <StatusBar style="auto" />
               <PairingLinkHandler />
               <RootStack ready={loaded || failed !== null} />
+              <PushHandler ready={loaded || failed !== null} />
             </UserProfileProvider>
           </AuthProvider>
         </FontsLoadedContext.Provider>

@@ -70,6 +70,7 @@ async def state(runtime, run, db=None, *, lock=False):
 async def load(runtime, run):
     run.uninterrupted_access, run.capability_snapshot = False, {}
     run.ctx.routine_uninterrupted = False
+    run.never_wait = run.ctx.never_wait = False
     if getattr(run, "routine_run_id", None) is None:
         return
     async with runtime.session() as db:
@@ -77,6 +78,8 @@ async def load(runtime, run):
         if occurrence is not None:
             run.routine_id = occurrence.routine_id
             run.uninterrupted_access = bool(occurrence.uninterrupted_access)
+            routine = await db.get(Routine, occurrence.routine_id)
+            run.never_wait = run.ctx.never_wait = bool(routine and routine.never_wait)
         current = await state(runtime, run, db)
         if current is not None:
             run.capability_snapshot = current[2]

@@ -36,6 +36,7 @@ export type AgentTemplate = {
   suggested_apps: string[];
   // The one connected app that fits this role best; null when none does.
   primary_app: string | null;
+  coding_tools?: boolean;
   setup_depth: SetupDepth;
   setup_text: string | null;
 };
@@ -43,12 +44,12 @@ export type AgentTemplate = {
 export type TemplateCatalog = { version: number; categories: string[]; templates: AgentTemplate[] };
 
 export const CATEGORY_LABELS: Record<string, string> = {
-  operations: "Operations",
   growth: "Growth",
   everyday: "Everyday",
   sales: "Sales",
   marketing: "Marketing",
   support: "Support",
+  assistant: "Assistant",
   web: "Web",
 };
 
@@ -170,14 +171,12 @@ export function groupByCategory(templates: AgentTemplate[], categories: string[]
 
 // The workers first-run leads with: the whole bundled catalog, in the order a small business usually wants them.
 export const FIRST_RUN_IDS = [
-  "operations-analyst",
   "growth-gtm-engineer",
   "sales-sales",
   "marketing-seo",
   "marketing-social-media",
   "marketing-ad-manager",
   "support-customer-satisfaction",
-  "web-web-developer",
 ];
 
 // The first-run worker cards no longer depend on the lead checkbox or on the engine's team tools: hiring is a plain

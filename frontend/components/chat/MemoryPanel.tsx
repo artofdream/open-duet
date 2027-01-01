@@ -2,6 +2,7 @@
 
 // Below an agent's MEMORY.md editor: its topic notes, the notes proposed from
 // quiet conversations, and the history of changes with Undo (docs/MEMORY.md).
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, type Agent, type MemoryJournalRow, type MemoryProposal, type TopicDoc, type TopicList } from "@/lib/api";
 import { useT } from "@/lib/use-i18n";
@@ -9,6 +10,7 @@ import { journalLabel, topicFileName } from "@/lib/memory";
 import { profileTabLabel } from "@/lib/business-profile";
 import { AboutMeTab, UpkeepCard } from "./MemoryUpkeep";
 import { BusinessProfileForm } from "./BusinessProfileForm";
+import { KnowledgeBasePanel } from "./KnowledgeBasePanel";
 import { ProfileProposals } from "./ProfileProposals";
 import { EmptyPanel, ErrorState, LoadingState } from "./PanelState";
 
@@ -19,7 +21,7 @@ const SMALL =
 const PRIMARY_SMALL =
   "cursor-pointer rounded-md px-3 py-1 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50 bg-accent text-accent-fg hover:opacity-90";
 
-type Tab = "topics" | "proposed" | "about" | "business" | "history";
+type Tab = "topics" | "proposed" | "about" | "business" | "knowledge" | "history";
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -67,6 +69,7 @@ export function MemoryPanel({
     ["proposed", `Proposed${proposed && proposed.length ? ` (${proposed.length})` : ""}`],
     ["about", "About me"],
     ["business", profileTabLabel(profilePending)],
+    ["knowledge", "Knowledge base"],
     ["history", "History"],
   ];
   return (
@@ -104,6 +107,12 @@ export function MemoryPanel({
           <ProfileProposals onCount={setProfilePending} onApplied={() => setProfileKey((n) => n + 1)} />
           <BusinessProfileForm key={profileKey} />
         </div>
+      )}
+      {tab === "knowledge" && (
+        <>
+          <Link href="/knowledge-base/" className="text-xs font-medium underline">Open the Knowledge base page</Link>
+          <KnowledgeBasePanel />
+        </>
       )}
       {tab === "history" && <History agentId={agentId} onError={setError} onUndone={onNotesChanged} />}
     </section>
@@ -302,8 +311,8 @@ function Proposed({
   return (
     <div className="space-y-2">
       <p className="text-xs text-muted">
-        Lines picked from your own messages once a conversation has been quiet for two minutes. Nothing is saved until
-        you accept it; a rejected line is not proposed again.
+        Lines picked from your own messages once a conversation has been quiet for two minutes, and lessons the agent
+        suggests after hitting a problem. Nothing is saved until you accept it; a rejected line is not proposed again.
       </p>
       {items.length === 0 ? (
         <p className="text-xs text-muted">Nothing proposed right now.</p>

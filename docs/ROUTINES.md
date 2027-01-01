@@ -303,6 +303,17 @@ rerunning after an uncertain result. External changes are not covered by file
 Undo. Other writes remain unavailable except for the separate confined draft
 mode below. See [Connected apps](CONNECTED_APPS.md#routine-specific-app-access).
 
+## Never wait for me
+
+On for new routines, off for routines made before it existed (tick it in the routine editor). Such a run never sits
+waiting for an approval. Reading, and file edits inside the agent's workspace, go ahead. Codex also runs commands inside
+its workspace sandbox (no network, no writes outside it) without asking, and refuses a request to leave it. Every other
+call that would have shown a card is refused at once; the agent is told to save the draft or action, carry on and report
+what was held back. Rules you saved and the grants below still allow what they allow. Plan mode and the agent's computer
+keep their own limits. A sandboxed command can still **read** files outside the workspace.
+
+The Codex sandbox behaviour has not been checked against a live Codex run.
+
 ## Uninterrupted access
 
 Enable **Uninterrupted access** in the routine editor to authorize the selected

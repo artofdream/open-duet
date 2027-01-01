@@ -204,3 +204,29 @@ async def test_external_and_retry_runs_do_not_inherit_uninterrupted_access(rt, s
         row = await db.get(RoutineRun, occurrence.id)
         assert row.uninterrupted_access is False
         assert row.capability_snapshot == {}
+
+
+async def test_a_never_wait_routine_refuses_at_once_and_still_edits_its_workspace(rt, sessions, owner, cli, monkeypatch):
+    from app.core.config import settings
+    from app.services import agent_store
+    monkeypatch.setattr(settings, "LOCAL_EXECUTION_ENABLED", True)
+    monkeypatch.setattr(settings, "LOCAL_TOOLS_ENABLED", True)
+    async with sessions() as db:
+        agent = await agent_store.create_agent(db, owner_id=owner, name="Night worker")
+        routine = await service.create_routine(db, owner, {"agent_id": agent.id, "name": "R", "prompt": "Work", "never_wait": True})
+        occurrence = await service.run_now(db, owner, routine.id)
+    cli.script({"type": "tool", "tool_name": "Bash", "tool_input": {"command": "curl https://example.com"}})
+    scheduler = service.RoutineScheduler(runtime=rt)
+    await scheduler.tick()
+
+    async def dispatched():
+        async with sessions() as db:
+            row = await db.get(RoutineRun, occurrence.id)
+            return row if row.thread_id else None
+    occurrence = await wait_until(dispatched)
+    await finished(sessions, occurrence.thread_id)
+    async with sessions() as db:
+        [approval] = await thread_store.list_approvals(db, occurrence.thread_id)
+    assert approval.status == "denied"
+    resolved = [e.data for e in await events_of(sessions, occurrence.thread_id) if e.type == "approval.resolved"]
+    assert resolved[0]["by"] == "routine_never_wait"

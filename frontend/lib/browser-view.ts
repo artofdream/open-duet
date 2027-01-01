@@ -100,7 +100,7 @@ export function wheelMessage(point: { x: number; y: number }, dx: number, dy: nu
 }
 
 // Modifier bits as the server expects: Alt 1, Ctrl 2, Meta 4, Shift 8.
-export function modifiers(event: KeyEventLike): number {
+export function modifiers(event: Omit<KeyEventLike, "key">): number {
   return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
 }
 
@@ -249,8 +249,8 @@ export function viewState(state: ViewState, event: ViewEvent): ViewState {
   if (event === "release") return "starting"; // handing control back goes straight back to watching
   if (event === "frame") return state === "starting" || state === "waiting" ? "watching" : state === "taking" ? "driving" : state;
   if (event === "notrunning") return state === "driving" || state === "taking" || state === "lost" ? state : "waiting";
-  if (event === "drop") return state === "driving" || state === "lost" ? "lost" : "starting";
-  if (event === "take") return state === "watching" ? "taking" : state === "lost" ? "taking" : state;
+  if (event === "drop") return state === "driving" || state === "taking" || state === "lost" ? "lost" : "starting";
+  if (event === "take") return state === "starting" || state === "waiting" ? state : "taking";
   if (event === "failed") return state === "taking" ? "watching" : state;
   return state;
 }
@@ -287,3 +287,19 @@ export function shouldStream(panelShown: boolean, pageVisible: boolean, state: V
 }
 
 export const PAUSED_NOTE = "Paused while this view is hidden. It resumes when you come back.";
+
+// Check the serialized upload size before FileReader allocates any data URLs.
+export function browserUploadError(files: readonly Pick<File, "name" | "size">[]): string | null {
+  if (files.length > 20) return "Choose up to 20 files at a time.";
+  if (files.some(({ name }) => !name || Array.from(name).length > 255)) {
+    return "File names must contain between 1 and 255 characters.";
+  }
+  if (files.some(({ size }) => size > 25 * 1024 * 1024)) return "Each file must be 25 MiB or smaller.";
+
+  const metadata = { files: files.map(({ name }) => ({ name, data_base64: "" })) };
+  const metadataBytes = new TextEncoder().encode(JSON.stringify(metadata)).byteLength;
+  const base64Bytes = files.reduce((sum, file) => sum + 4 * Math.ceil(file.size / 3), 0);
+  return metadataBytes + base64Bytes > 60 * 1024 * 1024
+    ? "The encoded upload exceeds 60 MiB. Choose fewer or smaller files."
+    : null;
+}

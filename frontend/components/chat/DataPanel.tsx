@@ -91,7 +91,6 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
   // Table stats + histogram inspector drawer state
   const [inspectTable, setInspectTable] = useState<DataTable | null>(null);
   const [tableStats, setTableStats] = useState<DataColumnStats | null>(null);
-  const [statsLoading, setStatsLoading] = useState(false);
   const [histCol, setHistCol] = useState<string | null>(null);
   const [histData, setHistData] = useState<DataHistogram | null>(null);
 
@@ -102,7 +101,7 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
   const [panelHeight, setPanelHeight] = useState(0);
   const [queryHeight, setQueryHeight] = useState<number | null>(null);
   const resizeFrom = useRef<{ pointerId: number; y: number; height: number } | null>(null);
-  const activeRunAbort = useRef<AbortController | null>(null);
+  const activeRun = useRef<{ controller: AbortController; cardId?: string } | null>(null);
   const bounds = queryBounds(panelHeight);
 
   const fetchSheetAsync = (cancelled: () => boolean) => {
@@ -195,9 +194,9 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
   const executeSql = async (sqlToRun: string, targetCard?: DataCardModel | null) => {
     const trimmed = sqlToRun.trim();
     if (!trimmed) return;
-    activeRunAbort.current?.abort();
+    activeRun.current?.controller.abort();
     const ctrl = new AbortController();
-    activeRunAbort.current = ctrl;
+    activeRun.current = { controller: ctrl, cardId: targetCard?.id };
     setRunning(true);
     setRunError(null);
     try {
@@ -219,16 +218,20 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
         setRunError(errorReason(cause));
       }
     } finally {
-      if (activeRunAbort.current === ctrl) activeRunAbort.current = null;
-      setRunning(false);
+      if (activeRun.current?.controller === ctrl) {
+        activeRun.current = null;
+        setRunning(false);
+      }
     }
   };
 
   const handleCancel = async () => {
-    activeRunAbort.current?.abort();
-    if (!activeCard) return;
+    const run = activeRun.current;
+    run?.controller.abort();
+    const cardId = run ? run.cardId : activeCard?.id;
+    if (!cardId) return;
     try {
-      const res = await api.cancelAgentDataRun(agentId, activeCard.id);
+      const res = await api.cancelAgentDataRun(agentId, cardId);
       setSheet(res.sheet);
     } catch {
       // ignore cancel errors
@@ -289,33 +292,42 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
     }
   };
 
-  const openTableStats = async (tbl: DataTable) => {
-    setInspectTable(tbl);
-    setStatsLoading(true);
+  const openTableStats = (table: DataTable) => {
+    if (inspectTable === table) return;
+    setInspectTable(table);
     setTableStats(null);
     setHistCol(null);
     setHistData(null);
-    try {
-      const stats = await api.getAgentTableStats(agentId, tbl.name);
-      setTableStats(stats);
-    } catch (cause) {
-      setRunError(errorReason(cause));
-      setInspectTable(null);
-    } finally {
-      setStatsLoading(false);
-    }
+    setRunError(null);
   };
 
-  const openColumnHistogram = async (tableName: string, colName: string) => {
-    setHistCol(colName);
-    setHistData(null);
-    try {
-      const h = await api.getAgentTableHistogram(agentId, tableName, colName, 20);
-      setHistData(h);
-    } catch {
-      setHistData({ table: tableName, column: colName, bins: [] });
-    }
-  };
+  useEffect(() => {
+    if (!inspectTable) return;
+    const ctrl = new AbortController();
+    void api.getAgentTableStats(agentId, inspectTable.name, ctrl.signal).then(
+      (stats) => { if (!ctrl.signal.aborted) setTableStats(stats); },
+      (cause) => {
+        if (ctrl.signal.aborted) return;
+        setRunError(errorReason(cause));
+        setInspectTable(null);
+      },
+    );
+    return () => ctrl.abort();
+  }, [agentId, inspectTable]);
+
+  useEffect(() => {
+    if (!inspectTable || !histCol) return;
+    const ctrl = new AbortController();
+    void api.getAgentTableHistogram(agentId, inspectTable.name, histCol, 20, ctrl.signal).then(
+      (result) => { if (!ctrl.signal.aborted) setHistData(result); },
+      (cause) => {
+        if (ctrl.signal.aborted) return;
+        setRunError(errorReason(cause));
+        setHistCol(null);
+      },
+    );
+    return () => ctrl.abort();
+  }, [agentId, inspectTable, histCol]);
 
   const onResizePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -485,7 +497,7 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
               setDraftSql(sql);
               void executeSql(sql, editingNew ? null : activeCard);
             }}
-            onInspectTable={(tbl) => void openTableStats(tbl)}
+            onInspectTable={openTableStats}
           />
         </div>
       )}
@@ -502,11 +514,11 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
               <X size={14} />
             </button>
           </div>
-          {statsLoading ? (
+          {!tableStats ? (
             <div className="flex items-center gap-2 text-muted">
               <Loader2 size={13} className="animate-spin" /> Profiling columns…
             </div>
-          ) : tableStats ? (
+          ) : (
             <div className="max-h-48 overflow-auto">
               <table className="w-full border-collapse text-[11px]">
                 <thead>
@@ -534,7 +546,12 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
                       <td className="py-1 text-right">
                         <button
                           type="button"
-                          onClick={() => void openColumnHistogram(inspectTable.name, c.name)}
+                          onClick={() => {
+                            if (histCol === c.name) return;
+                            setHistData(null);
+                            setRunError(null);
+                            setHistCol(c.name);
+                          }}
                           className="cursor-pointer text-accent hover:underline"
                         >
                           bins
@@ -578,7 +595,7 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
                 </div>
               )}
             </div>
-          ) : null}
+          )}
         </div>
       )}
 
@@ -687,10 +704,8 @@ function AgentDataPanel({ agentId, agentName, requestedCard, refreshNonce = 0 }:
             {activeCard && !editingNew && (
               <button
                 type="button"
-                onClick={() => {
-                  setEditingNew(true);
-                  setRunError(null);
-                }}
+                disabled={running || !draftSql.trim()}
+                onClick={() => void executeSql(draftSql, null)}
                 className="cursor-pointer rounded-md border border-line/70 px-2 py-1 text-[11px] text-muted hover:bg-inset hover:text-ink"
               >
                 Run as new card

@@ -192,3 +192,12 @@ test('the web and phone Markdown components have no way to draw a picture or a f
   assert.doesNotMatch(sources.phone, /\bImage\b/, 'the phone Markdown component imports or uses Image');
   assert.doesNotMatch(sources.web + sources.phone + sources.webParser + sources.phoneParser, /type: ['"]image['"]/, 'a Markdown node type "image" was added');
 });
+
+test('only secure image and video links get a preview', async () => {
+  const { remoteMediaKind } = await import('./markdown.ts');
+  assert.equal(remoteMediaKind('https://cdn.example.com/a/b.PNG?x=1'), 'image');
+  assert.equal(remoteMediaKind('https://cdn.example.com/clip.mp4'), 'video');
+  assert.equal(remoteMediaKind('http://cdn.example.com/a.png'), null);
+  assert.equal(remoteMediaKind('https://example.com/page?file=a.png'), null);
+  assert.equal(remoteMediaKind('not a link'), null);
+});

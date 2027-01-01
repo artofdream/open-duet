@@ -80,6 +80,18 @@ def hexid(rule, wanted):
 
 # -- one event, one queued wake ---------------------------------------------------------------------------------------
 
+async def test_an_accepted_event_wakes_the_ticket_sync_for_that_agent_only_and_a_duplicate_does_not(sessions, owner, agent, clock, monkeypatch):
+    from app.services import support_auto
+    woken = []
+    monkeypatch.setattr(support_auto, "on_mail_event", lambda rt, agent_id, outcome: woken.append((agent_id, outcome)))
+    await mail_routine(sessions, owner, agent, clock)
+    first = await accept(sessions, owner, event())
+    again = await accept(sessions, owner, event())
+    assert (first["outcome"], again["outcome"]) == ("queued", "duplicate")
+    assert woken == [(agent.id, "queued"), (agent.id, "duplicate")]   # the hook filters by outcome; only agent-routed events carry an id
+    assert (await accept(sessions, owner, event(trigger_id="ti_unknown")))["agent_id"] is None
+
+
 async def test_an_event_queues_one_run_after_the_debounce_with_the_thread_id_in_its_prompt(sessions, owner, agent, clock):
     routine = await mail_routine(sessions, owner, agent, clock, prompt="Rank the support threads")
     result = await accept(sessions, owner, event())

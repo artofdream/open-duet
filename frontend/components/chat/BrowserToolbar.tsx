@@ -15,7 +15,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { forwardRef, useState, type ReactNode } from "react";
+import { forwardRef, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   tabLabel,
   type BrowserNavState,
@@ -87,8 +87,13 @@ export const BrowserToolbar = forwardRef<
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const pill = controlPill(state, paused);
+  const tabStrip = useRef<HTMLDivElement>(null);
+  const activeId = tabs.find((tab) => tab.active)?.id;
+  useEffect(() => {
+    tabStrip.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeId]);
   const connected = state === "watching" || state === "driving" || state === "taking";
-  const commandsReady = connected;
+  const commandsReady = driving || state === "watching";
   const shown = !nav.url || nav.url === "about:blank" ? "" : nav.url;
 
   const pillLabel =
@@ -107,8 +112,9 @@ export const BrowserToolbar = forwardRef<
   return (
     <div className="shrink-0 border-b border-line/60 bg-surface">
       {/* Row 1: Tab strip + Control pill + Window/Profile buttons */}
-      <div className="flex min-h-10 items-center gap-1 px-2 pt-1">
+      <div className="@container flex min-h-10 items-center gap-1 px-2 pt-1">
         <div
+          ref={tabStrip}
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           role="tablist"
           aria-label="Browser tabs"
@@ -156,6 +162,7 @@ export const BrowserToolbar = forwardRef<
               <span>New tab</span>
             </div>
           )}
+        </div>
           <button
             type="button"
             className={ICON_BTN}
@@ -166,7 +173,6 @@ export const BrowserToolbar = forwardRef<
           >
             <Plus size={16} aria-hidden="true" />
           </button>
-        </div>
 
         <button
           type="button"
@@ -190,11 +196,11 @@ export const BrowserToolbar = forwardRef<
           ) : (
             <Hand size={12} className="shrink-0" aria-hidden="true" />
           )}
-          <span className="truncate">{pillLabel}</span>
+          <span className="sr-only @min-[465px]:not-sr-only">{pillLabel}</span>
           {pill === "watching" ? (
-            <span className="shrink-0 text-ink">· Take over</span>
+            <span className="shrink-0 text-ink">Take over</span>
           ) : driving ? (
-            <span className="shrink-0">· Hand back</span>
+            <span className="shrink-0">Hand back</span>
           ) : pill === "sleeping" ? (
             <span className="shrink-0 text-ink">· Wake</span>
           ) : null}
@@ -283,7 +289,7 @@ export const BrowserToolbar = forwardRef<
         <input
           ref={addressRef}
           aria-label="Browser address"
-          readOnly={state === "taking"}
+          readOnly={state === "taking" || state === "starting"}
           value={editing ? draft : shown}
           onChange={(event) => setDraft(event.target.value)}
           onFocus={(event) => {

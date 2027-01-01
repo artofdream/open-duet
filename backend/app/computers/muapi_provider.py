@@ -2,8 +2,9 @@
 
 Reuses BoatProvider's tool bridge, path rules and output handling; replaces
 only what differs on the wire: x-api-key auth, the Muapi sandbox record shape,
-synchronous create/stop/delete, and plain-text file bodies. Shell computers
-only: Muapi sandboxes have no desktop/screen yet.
+synchronous create/stop/delete, and plain-text file bodies for the file tools.
+A desktop computer uses Boat's screen code unchanged: the desktop endpoint and
+base64 file reads have the same paths on Muapi.
 """
 
 from __future__ import annotations
@@ -25,6 +26,10 @@ from app.core.config import settings
 from app.desktop import muapi_credentials, profile
 
 MUAPI_IMAGE = "muapi/default"
+_DESKTOP_SETUP = (
+    "if ! command -v xdotool >/dev/null 2>&1 || ! command -v scrot >/dev/null 2>&1; then "
+    "sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xdotool scrot; fi"
+)
 # The computer's existing `memory_mb` carries the size (no DB change): 4/8/16 GB -> small/default/large.
 SIZE_BY_MEMORY_MB = {4096: ("small", 2), 8192: ("default", 4), 16384: ("large", 8)}
 
@@ -120,7 +125,7 @@ class MuapiProvider(BoatProvider):
             return Status("missing")
         state = self._get(sandbox_id).get("state")
         if state == "running":
-            return Status("running", container_id=sandbox_id, image=MUAPI_IMAGE)
+            return Status("running", container_id=sandbox_id, image=MUAPI_IMAGE, desktop_ready=spec.kind == "desktop")
         if state == "stopped":
             return Status("stopped", container_id=sandbox_id, image=MUAPI_IMAGE)
         if state == "creating":
@@ -130,10 +135,12 @@ class MuapiProvider(BoatProvider):
         return Status("unavailable", container_id=sandbox_id, problem="The Muapi computer is unavailable. Remove it and create a new one.")
 
     def create(self, spec) -> Status:
-        if spec.kind != "shell":
-            raise ComputerError("Muapi computers are shell-only for now.", "muapi_shell_only")
         sandbox_id = self._id(spec)
         if sandbox_id is None:
+            desktop = spec.kind == "desktop"
+            # Ask first: an older Muapi server would create a machine whose screen can never be opened.
+            if desktop and not self._request("GET", "/sandboxes/capabilities").get("desktop"):
+                raise ComputerError("Muapi does not offer desktop computers yet. Choose a shell computer.", "muapi_no_desktop")
             # Muapi creates synchronously: it returns once the machine is ready.
             data = self._request("POST", "/sandboxes", body={"profile": profile_for(spec)}, timeout=180)
             new_id = data.get("id")
@@ -143,7 +150,16 @@ class MuapiProvider(BoatProvider):
                 "POST", f"/sandboxes/{new_id}/commands",
                 body={"command": "mkdir -p /home/user/workspace", "timeout_seconds": 30},
             )
-            return Status("running", container_id=new_id, image=MUAPI_IMAGE)
+            if desktop:
+                try:
+                    result = self._command(new_id, _DESKTOP_SETUP, 300, cwd=".")
+                    if result.get("exitCode") != 0:
+                        raise ComputerError("The desktop tools could not be installed. Try again.", "boat_setup_failed")
+                except ComputerError:
+                    # The id is not saved yet, so remove the machine or it keeps billing with no record.
+                    self._request("DELETE", f"/sandboxes/{new_id}", timeout=120)
+                    raise
+            return Status("running", container_id=new_id, image=MUAPI_IMAGE, desktop_ready=desktop)
         current = self.status(spec)
         if current.state == "running":
             return current
@@ -231,9 +247,3 @@ class MuapiProvider(BoatProvider):
         i = launch.args.index("--provider")
         launch.args[i + 1] = "muapi"
         return launch, token
-
-    def screenshot(self, spec):
-        raise ComputerError("This computer has no screen.", "not_a_desktop")
-
-    def desktop_url(self, spec):
-        raise ComputerError("This computer has no screen.", "not_a_desktop")

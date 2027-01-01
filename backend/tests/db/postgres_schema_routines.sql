@@ -60,6 +60,7 @@ CREATE TABLE routine (
 	run_limit_minutes INTEGER DEFAULT '30' NOT NULL,
 	approval_mode VARCHAR DEFAULT 'ask' NOT NULL,
 	approval_timeout_minutes INTEGER DEFAULT '30' NOT NULL,
+	never_wait BOOLEAN DEFAULT false NOT NULL,
 	catch_up_minutes INTEGER DEFAULT '60' NOT NULL,
 	retry_limit INTEGER DEFAULT '0' NOT NULL,
 	retry_delay_minutes INTEGER DEFAULT '5' NOT NULL,

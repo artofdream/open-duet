@@ -182,7 +182,7 @@ test("update IPC accepts only the app's own main frame", async () => {
 });
 
 const { EventEmitter } = require("node:events");
-const { createAutoUpdater } = require("../src/auto-updater");
+const { createAutoUpdater, SLOW_RESTART_MS } = require("../src/auto-updater");
 
 function nativeHarness({ check, download, installed = [] } = {}) {
   const emitter = new EventEmitter();
@@ -241,4 +241,58 @@ test("native updater: no newer version reports up to date on a manual check", as
   const state = await updater.check({ manual: true });
   assert.equal(state.status, "idle");
   assert.equal(state.message, "You have the latest version.");
+});
+
+function installHarness({ quit = () => {} } = {}) {
+  const failed = [], slow = [], timers = [];
+  const emitter = new EventEmitter();
+  const native = Object.assign(emitter, {
+    checkForUpdates: async () => emitter.emit("update-available", { version: "0.9.0" }),
+    downloadUpdate: async () => emitter.emit("update-downloaded"),
+    quitAndInstall: () => quit(emitter),
+  });
+  const updater = createAutoUpdater({
+    autoUpdater: native, currentVersion: "0.8.6",
+    onInstallFailed: (message) => failed.push(message), onSlowRestart: () => slow.push(true),
+    setTimer: (run, ms) => { timers.push({ run, ms }); return timers.length; }, clearTimer: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; },
+  });
+  const ready = async () => { await updater.check(); await updater.download(); };
+  return { updater, emitter, failed, slow, timers, ready };
+}
+
+test("native updater: an install error reported later is shown once", async () => {
+  const h = installHarness();
+  await h.ready();
+  await h.updater.install();
+  h.emitter.emit("error", new Error("staging failed"));
+  h.emitter.emit("error", new Error("again"));
+  assert.equal(h.updater.getState().status, "error");
+  assert.equal(h.failed.length, 1);
+  assert.equal(h.timers[0].cleared, true);
+});
+
+test("native updater: a thrown install error is reported and starts no timer", async () => {
+  const h = installHarness({ quit: () => { throw new Error("no"); } });
+  await h.ready();
+  await h.updater.install();
+  assert.equal(h.failed.length, 1);
+  assert.equal(h.timers.length, 0);
+});
+
+test("native updater: a restart that never happens asks the person", async () => {
+  const h = installHarness();
+  await h.ready();
+  await h.updater.install();
+  assert.equal(h.timers[0].ms, SLOW_RESTART_MS);
+  h.timers[0].run();
+  assert.equal(h.slow.length, 1);
+  assert.equal(h.failed.length, 0);
+});
+
+test("native updater: errors outside an install are left to their own handlers", async () => {
+  const h = installHarness();
+  await h.ready();
+  h.emitter.emit("error", new Error("offline"));
+  assert.equal(h.updater.getState().status, "downloaded");
+  assert.equal(h.failed.length, 0);
 });

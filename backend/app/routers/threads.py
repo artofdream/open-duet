@@ -33,8 +33,11 @@ from app.schemas.thread import (
     TurnSteerResponse,
     TurnResponse,
 )
-from app.services import approval_allowlist, attachments
+from app.schemas.trace import TraceResponse, TraceTurn, WorkflowDraft
+from app.services import approval_allowlist, attachments, local_claude_runner, run_trace, workflow_draft
 from app.services.agent_skills import SkillError
+from app.services.agent_workflows import WorkflowError
+from app.services.workflow_replay import ReplayError
 from app.services.attachments import AttachmentError
 from app.services import thread_store as store
 from app.services.local_access_policy import require_local_access
@@ -354,6 +357,7 @@ async def send_turn(
         principal = principal_of(request.scope)
         return await rt.send_turn(
             thread_id, payload.prompt_text, attachment_ids=payload.attachment_ids, skills=payload.skills,
+            workflow=payload.workflow.model_dump() if payload.workflow else None,
             screen_pick=payload.screen_pick,
             configuration_allowed=principal is None or principal.is_admin,
             setup_allowed=_setup_allowed(principal),
@@ -362,6 +366,8 @@ async def send_turn(
             person_is_owner=principal is None or principal.person_id is None or principal.role == "owner",
         )
     except SkillError as error:
+        raise _error(error.status, error.code, error.message)
+    except (WorkflowError, ReplayError) as error:
         raise _error(error.status, error.code, error.message)
     except AttachmentError as error:
         raise _error(error.status, error.code, error.message)
@@ -513,6 +519,52 @@ async def list_events(
     return EventsPageResponse(
         events=events, next_after=events[-1].seq if events else after, has_more=has_more
     )
+
+
+@router.get("/{thread_id}/trace", response_model=TraceResponse)
+async def get_trace(
+    thread_id: int,
+    turn_id: int | None = Query(None, ge=1),
+    rt: ThreadRuntime = Depends(get_runtime),
+):
+    """What the agent did in one turn (the newest unless `turn_id` is given): each tool call with its
+    result and approval, secrets redacted and long values clipped. Read-only; built from stored events.
+    Owner only: it is not on the chat-device allowlist, because tool input can hold private text."""
+    await _thread_or_404(rt, thread_id)
+    async with rt.session() as db:
+        turns = await store.list_turns(db, thread_id)
+        shown = None
+        if turn_id is None:
+            shown = turns[-1] if turns else None
+        else:
+            shown = next((t for t in turns if t.id == turn_id), None)
+            if shown is None:
+                raise HTTPException(status_code=404, detail="Turn not found")
+        events = await store.list_trace_events(db, thread_id, shown.id) if shown is not None else []
+    trace = run_trace.build_trace(events, finished_turns={t.id for t in turns if t.status != "running"})
+    return TraceResponse(
+        thread_id=thread_id,
+        turn_id=shown.id if shown is not None else None,
+        turns=[TraceTurn(id=t.id, seq=t.seq, status=t.status, model=t.model, error_code=t.error_code,
+                         started_at=t.started_at, finished_at=t.finished_at, usage=t.usage) for t in turns],
+        **trace,
+    )
+
+
+@router.get("/{thread_id}/workflow-draft", response_model=WorkflowDraft)
+async def get_workflow_draft(
+    thread_id: int,
+    turn_id: int | None = Query(None, ge=1),
+    rt: ThreadRuntime = Depends(get_runtime),
+):
+    """A reviewable workflow draft from one finished turn (the newest unless `turn_id` is given). Nothing is
+    saved or run. Owner only, like the trace: it holds tool input."""
+    thread = await _thread_or_404(rt, thread_id)
+    workspaces = [thread.workspace_path or "", str(local_claude_runner.workspace_dir())]
+    try:
+        return await workflow_draft.load_draft(rt, thread, turn_id, workspaces)
+    except workflow_draft.DraftError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from None
 
 
 @router.get("/{thread_id}/events/stream")

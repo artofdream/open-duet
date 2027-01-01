@@ -143,6 +143,10 @@ class LaunchAuthMiddleware:
         if scope["type"] == "lifespan" or not profile.active():
             await self.app(scope, receive, send)
             return
+        if scope["type"] == "http" and scope.get(profile.PHONE_SCOPE_KEY):
+            # The network listener never carries the launch token; AuthMiddleware demands a paired device.
+            await self.app(scope, receive, send)
+            return
         if scope["type"] == "http":
             if _authorized(scope) or _computer_tool_authorized(scope):
                 await self.app(scope, receive, send)

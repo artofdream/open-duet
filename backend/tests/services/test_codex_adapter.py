@@ -151,6 +151,41 @@ async def test_codex_waits_for_the_exact_routine_connected_app_server(crt, sessi
     assert "call the matching tool before concluding that the app is unavailable" in started["developerInstructions"]
 
 
+async def test_codex_own_app_connectors_are_off_when_this_apps_connected_tools_are_mounted(crt, sessions, codex, monkeypatch):
+    # Codex's built-in Gmail ignores the account choice and the share of mail, so a turn with our own tools runs without it.
+    thread = await crt.create_thread(provider="codex")
+    adapter = crt.adapters["codex"]
+    run_turn = adapter.run_turn
+
+    async def with_gmail(ctx, sink, gate):
+        ctx.composio_launch = SimpleNamespace(command="composio-mcp", args=[], env={})
+        ctx.composio_apps = {"gmail": "read"}
+        return await run_turn(ctx, sink, gate)
+
+    monkeypatch.setattr(adapter, "run_turn", with_gmail)
+    await crt.send_turn(thread.id, "Check my mail.")
+    await finished(sessions, thread.id)
+    started = codex.received("thread/start")[0]["params"]
+    assert started["config"]["features"]["apps"] is False
+    assert "suparagent_composio" in started["config"]["mcp_servers"]
+
+
+async def test_codex_web_search_is_off_in_a_ticket_turn(crt, sessions, codex, monkeypatch):
+    # Its web search read any public GitHub page, around the owner's reference sources and the GitHub guard.
+    thread = await crt.create_thread(provider="codex")
+    adapter = crt.adapters["codex"]
+    run_turn = adapter.run_turn
+
+    async def as_ticket_turn(ctx, sink, gate):
+        ctx.tickets_only = True
+        return await run_turn(ctx, sink, gate)
+
+    monkeypatch.setattr(adapter, "run_turn", as_ticket_turn)
+    await crt.send_turn(thread.id, "Check the ticket.")
+    await finished(sessions, thread.id)
+    assert codex.received("thread/start")[0]["params"]["config"]["web_search"] == "disabled"
+
+
 async def test_a_chat_turn_then_a_resumed_one(crt, sessions, owner, codex):
     thread = await codex_thread(crt, sessions, owner)
     assert thread.session_state == "new"
@@ -402,10 +437,64 @@ async def test_probe_with_a_hanging_login_check_gives_up(codex):
     assert not probe.ready and probe.signed_in is None
 
 
+async def test_status_retries_once_when_version_check_times_out(codex):
+    codex.plan(version_hang_attempts=1)
+    adapter = CodexAdapter()
+    adapter.version_timeout = 1.5
+
+    status = await adapter.status()
+    assert status.ready and status.installed
+    assert status.version == "codex-cli 0.162.1"
+    version_calls = [e for e in codex.log() if e.get("event") == "argv" and e.get("argv") == ["--version"]]
+    assert len(version_calls) == 2
+
+
+async def test_status_fails_after_retry_when_version_check_keeps_timing_out(codex):
+    codex.plan(version_hang=True)
+    adapter = CodexAdapter()
+    adapter.version_timeout = 0.2
+
+    status = await adapter.status()
+    assert not status.ready and not status.installed
+    assert status.error and "codex --version" in status.error
+    version_calls = [e for e in codex.log() if e.get("event") == "argv" and e.get("argv") == ["--version"]]
+    assert len(version_calls) == 2
+
+
 async def test_probe_without_codex(monkeypatch):
     monkeypatch.setattr(codex_adapter, "resolve_codex_executable", lambda: None)
     probe = await CodexAdapter().probe()
     assert not probe.installed and not probe.ready and "not found" in probe.reason
+
+
+def test_unwrap_windows_npm_codex_shim(monkeypatch, tmp_path):
+    monkeypatch.setattr(codex_adapter, "_is_windows", lambda: True)
+    monkeypatch.setattr(codex_adapter.platform, "machine", lambda: "AMD64")
+
+    npm_dir = tmp_path / "npm"
+    shim = npm_dir / "codex.cmd"
+    codex_pkg = npm_dir / "node_modules" / "@openai" / "codex"
+    (codex_pkg / "bin").mkdir(parents=True)
+    (codex_pkg / "bin" / "codex.js").write_text("// entry", encoding="utf-8")
+    native = npm_dir / "node_modules" / "@openai" / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe"
+    native.parent.mkdir(parents=True)
+    native.write_text("exe", encoding="utf-8")
+    pkg_json = npm_dir / "node_modules" / "@openai" / "codex-win32-x64" / "package.json"
+    pkg_json.write_text('{"name":"@openai/codex-win32-x64"}', encoding="utf-8")
+    shim.write_text('@echo off\r\n"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', encoding="utf-8")
+
+    assert codex_adapter._unwrap_windows_codex(shim) == native
+
+    native.unlink()
+    assert codex_adapter._unwrap_windows_codex(shim) == shim
+
+
+def test_with_local_no_proxy_preserves_existing_and_adds_loopback():
+    from app.services import cli_probe
+
+    assert cli_probe.with_local_no_proxy({"PATH": "/usr/bin"}) == {"PATH": "/usr/bin"}
+    proxied = cli_probe.with_local_no_proxy({"HTTP_PROXY": "http://127.0.0.1:8888", "NO_PROXY": "corp.local"})
+    assert proxied["NO_PROXY"] == "corp.local,127.0.0.1,localhost,::1"
 
 
 async def test_team_mcp_create_uses_one_use_gate_with_host_tools_off(crt, sessions, owner, codex, monkeypatch):
@@ -466,3 +555,44 @@ def test_codex_usage_carries_the_last_calls_context_size_not_the_thread_sum():
     }}}))
     assert turn.usage["context_tokens"] == 31_000
     assert turn.usage["input_tokens"] == 900_000
+
+
+async def test_codex_asks_on_a_card_for_the_memory_servers_draft_tool_only(crt, sessions, codex, monkeypatch):
+    thread = await crt.create_thread(provider="codex")
+    adapter = crt.adapters["codex"]
+    run_turn = adapter.run_turn
+
+    async def with_memory(ctx, sink, gate):
+        ctx.memory_launch = SimpleNamespace(command="memory-mcp", args=[], env={})
+        return await run_turn(ctx, sink, gate)
+
+    monkeypatch.setattr(adapter, "run_turn", with_memory)
+    await crt.send_turn(thread.id, "Hello.")
+    await finished(sessions, thread.id)
+
+    server = codex.received("thread/start")[0]["params"]["config"]["mcp_servers"]["memory"]
+    assert server["default_tools_approval_mode"] == "approve"
+    assert server["tools"] == {"support_ticket_draft_reply": {"approval_mode": "prompt"}}
+
+
+async def test_tool_output_does_not_count_against_the_answer_limit(crt, sessions, owner, codex, monkeypatch):
+    monkeypatch.setattr(settings, "LOCAL_MAX_OUTPUT_BYTES", 1024)
+    codex.plan({"type": "tool_output", "bytes": 100_000}, {"type": "chat", "text": "y" * 2000})
+    thread = await codex_thread(crt, sessions, owner)
+    await crt.send_turn(thread.id, "read")
+    await finished(sessions, thread.id)
+    await crt.send_turn(thread.id, "talk")
+    await finished(sessions, thread.id, 2)
+    events = await events_of(sessions, thread.id)
+    assert data_of(events, "turn.completed")[0]["result"].strip() == "read it"
+    assert data_of(events, "turn.failed")[0]["error"] == "Codex produced more output than allowed"
+
+
+async def test_a_stream_past_its_own_limit_says_it_was_tool_output(crt, sessions, owner, codex, monkeypatch):
+    monkeypatch.setattr(codex_adapter, "TURN_STREAM_LIMIT_BYTES", 50_000)
+    codex.plan({"type": "tool_output", "bytes": 100_000})
+    thread = await codex_thread(crt, sessions, owner)
+    await crt.send_turn(thread.id, "read")
+    await finished(sessions, thread.id)
+    failed = data_of(await events_of(sessions, thread.id), "turn.failed")[0]
+    assert failed["error_code"] == "output_too_large" and "tool output" in failed["error"]

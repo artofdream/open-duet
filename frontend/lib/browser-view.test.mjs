@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buttonName, canDrive, formatAddressDisplay, framePoint, historyMessage, keyMessage, letterbox, mapToPage, modifiers, mouseMessage, navMessage, nextZoom, parseServerText, reloadMessage, retryDelayMs, shouldStream, tabActionMessage, tabLabel, textMessage, viewNote, viewState, wheelMessage } from './browser-view.ts';
+import { browserUploadError, buttonName, canDrive, formatAddressDisplay, framePoint, historyMessage, keyMessage, letterbox, mapToPage, modifiers, mouseMessage, navMessage, nextZoom, parseServerText, reloadMessage, retryDelayMs, shouldStream, tabActionMessage, tabLabel, textMessage, viewNote, viewState, wheelMessage } from './browser-view.ts';
 import { passkeyWallAt, resolveAddressBarInput } from './browser-address.ts';
 
 const rect = { left: 10, top: 20, width: 640, height: 400 };
@@ -80,6 +80,15 @@ test('handing control back returns to watching, and a failed take falls back to 
   assert.equal(viewState('lost', 'take'), 'taking'); // reconnect with the same lease
 });
 
+test('takeover recovers even if the socket drops before its first frame', () => {
+  for (const initial of ['watching', 'driving', 'lost']) {
+    const taking = viewState(initial, 'take');
+    assert.equal(taking, 'taking');
+    assert.equal(viewState(taking, 'drop'), 'lost');
+    assert.equal(viewState(taking, 'frame'), 'driving');
+  }
+});
+
 test('a dropped watch reconnects quietly; only a held session shows lost', () => {
   assert.equal(viewState('watching', 'drop'), 'starting');
   assert.equal(viewState('driving', 'drop'), 'lost');
@@ -143,4 +152,21 @@ test('omnibox resolution, zoom stepping, and extended server events', () => {
     guid: 'g1',
     fileName: 'report.pdf',
   });
+});
+
+test('browser uploads validate metadata and padded base64 length before reading files', () => {
+  const mib = 1024 * 1024;
+  const file = { name: 'report.csv', size: 25 * mib };
+  assert.equal(browserUploadError([file]), null);
+  assert.match(browserUploadError([{ ...file, size: file.size + 1 }]), /25 MiB/);
+  assert.match(browserUploadError(Array(21).fill(file)), /20 files/);
+  assert.match(browserUploadError([{ ...file, name: 'x'.repeat(256) }]), /255/);
+  const names = ['"'.repeat(255), '📁'.repeat(255)];
+  const overhead = Buffer.byteLength(JSON.stringify({ files: names.map(name => ({ name, data_base64: '' })) }));
+  const availableGroups = Math.floor((60 * mib - overhead) / 4);
+  const size = 24 * mib;
+  const files = [{ name: names[0], size }, { name: names[1], size: (availableGroups - size / 3) * 3 }];
+  assert.equal(browserUploadError(files), null);
+  files[1].size++;
+  assert.match(browserUploadError(files), /60 MiB/);
 });

@@ -4,6 +4,7 @@ import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, View } f
 import { KeyboardScreen } from '@/components/keyboard-screen';
 import { Text, TextInput } from '@/components/text';
 import { useAuth } from '@/lib/auth-context';
+import { googleAvailable } from '@/lib/google-sign-in';
 import { createHostedApi, describeAvailability, describeHostedError, HOSTED_ORIGIN, HostedError, isBlocked, type Workspace } from '@/lib/hosted';
 import { clearHostedAccount, loadHostedAccount } from '@/lib/hosted-credentials';
 import { radius, touch, useStyles, useTheme, type Palette } from '@/lib/theme';
@@ -19,7 +20,7 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export default function HostedSignIn() {
   const styles = useStyles(createStyles);
   const theme = useTheme();
-  const { hostedSignIn, hostedContinue } = useAuth();
+  const { hostedSignIn, hostedGoogleSignIn, hostedContinue } = useAuth();
   const api = useMemo(() => createHostedApi(), []);
   const [step, setStep] = useState<Step>('loading');
   const [email, setEmail] = useState('');
@@ -96,7 +97,8 @@ export default function HostedSignIn() {
       }
     } catch (caught) {
       fail(caught);
-      if (alive.current) setStep(caught instanceof HostedError && caught.code === 'session_invalid' ? 'email' : back);
+      // A code the service has already accepted is spent: never leave the person retrying it.
+      if (alive.current) setStep(caught instanceof HostedError && (caught.code === 'session_invalid' || caught.code === 'no_eligible_workspace') ? 'email' : back);
     } finally {
       if (alive.current) setBusy(false);
     }
@@ -105,6 +107,30 @@ export default function HostedSignIn() {
   const signIn = () => {
     if (!codeOk || busy) return;
     void finish(() => hostedSignIn({ email: normalizedEmail, code: normalizedCode, onUpdate: (update) => alive.current && setWorkspace(update) }), 'code');
+  };
+
+  const withGoogle = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await hostedGoogleSignIn({
+        onUpdate: (update) => {
+          if (!alive.current) return;
+          setWorkspace(update);
+          setStep('working');
+        },
+      });
+      if (alive.current && result?.kind === 'waiting') {
+        setWorkspace(result.workspace);
+        setStep('waiting');
+      }
+    } catch (caught) {
+      fail(caught);
+      if (alive.current) setStep('email');
+    } finally {
+      if (alive.current) setBusy(false);
+    }
   };
 
   const carryOn = () => void finish(() => hostedContinue({ onUpdate: (update) => alive.current && setWorkspace(update) }), step === 'resume' ? 'resume' : 'waiting');
@@ -148,7 +174,11 @@ export default function HostedSignIn() {
             <Pressable accessibilityRole="button" style={[styles.primary, (!emailOk || busy) && styles.disabled]} disabled={!emailOk || busy} onPress={() => void sendCode()}>
               {busy ? <ActivityIndicator color={theme.onAccent} /> : <Text style={styles.primaryText}>Send me a code</Text>}
             </Pressable>
-            <Text style={styles.help}>Hosted workspaces need a paid plan. Your computer’s own agents and conversations are not copied; the hosted workspace has its own.</Text>
+            <Pressable accessibilityRole="button" style={[styles.secondary, (!googleAvailable() || busy) && styles.disabled]} disabled={!googleAvailable() || busy} onPress={() => void withGoogle()}>
+              <Text style={styles.secondaryText}>Continue with Google</Text>
+            </Pressable>
+            {googleAvailable() ? null : <Text style={styles.help}>Google sign-in needs the installed app, not Expo Go.</Text>}
+            <Text style={styles.help}>A free account runs its workspace on your own Boat or Muapi key; a paid plan includes the computer. Your computer’s own agents and conversations are not copied; the hosted workspace has its own.</Text>
           </>
         ) : null}
 
@@ -193,11 +223,11 @@ export default function HostedSignIn() {
             <Text style={styles.progressTitle}>{shown.title}</Text>
             <Text style={styles.lead}>{shown.detail}</Text>
             <Pressable accessibilityRole="button" style={[styles.primary, busy && styles.disabled]} disabled={busy} onPress={carryOn}>
-              <Text style={styles.primaryText}>{workspace && isBlocked(workspace.availability) ? 'Check again' : 'Continue'}</Text>
+              <Text style={styles.primaryText}>{workspace?.availability === 'error' ? 'Try again' : workspace && isBlocked(workspace.availability) ? 'Check again' : 'Continue'}</Text>
             </Pressable>
-            {workspace && isBlocked(workspace.availability) ? (
-              <Pressable accessibilityRole="link" style={styles.secondary} onPress={() => void Linking.openURL(`${HOSTED_ORIGIN}/account/billing`)}>
-                <Text style={styles.secondaryText}>Open plan and billing</Text>
+            {workspace && isBlocked(workspace.availability) && workspace.availability !== 'error' ? (
+              <Pressable accessibilityRole="link" style={styles.secondary} onPress={() => void Linking.openURL(`${HOSTED_ORIGIN}/account/${workspace.availability === 'needs_provider' ? 'provider' : 'billing'}`)}>
+                <Text style={styles.secondaryText}>{workspace.availability === 'needs_provider' ? 'Add your key' : 'Open plan and billing'}</Text>
               </Pressable>
             ) : null}
             <Pressable accessibilityRole="button" style={styles.secondary} onPress={() => void another()}>

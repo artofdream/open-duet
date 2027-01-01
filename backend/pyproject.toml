@@ -28,6 +28,7 @@ dependencies = [
     "av>=14,<19",
     "duckdb>=2.0.1",
     "vl-convert-python>=1.7",
+    "playwright>=1.60,<2",
 ]
 
 [project.optional-dependencies]

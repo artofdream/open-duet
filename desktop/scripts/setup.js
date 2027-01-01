@@ -37,6 +37,9 @@ if (uv.error || uv.status !== 0) {
 }
 
 step("Backend: Python environment (uv sync)", "uv", ["sync", "--locked"], paths.backend);
+const meetings = require("node:path").join(paths.backend, "app", "meetings");
+step("Meetings: browser driver (npm ci)", "npm", ["ci", "--ignore-scripts"], meetings);
+step("Meetings: Chromium", "npm", ["run", "setup"], meetings);
 step("Page: dependencies (npm ci)", "npm", ["ci"], paths.frontend);
 step("Desktop shell: dependencies (npm ci)", "npm", ["ci"], paths.desktop);
 // Electron downloads its own binary the first time it is used. Do it here, where

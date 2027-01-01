@@ -13,7 +13,17 @@ computers auto-archive one hour after creation or resume, and can be resumed by
 a later turn when auto-start is enabled. A [boxd](#boxd-cloud-computers) cloud
 computer is another cloud choice. The macOS desktop app also offers a
 separate, explicitly enabled [native desktop preview](NATIVE-DESKTOP.md) that
-acts on this Mac's apps. Remote SSH computers remain unimplemented.
+acts on this Mac's apps.
+
+Two further choices exist:
+
+- **Muapi cloud computer** (Desktop app): a cloud computer on a Muapi account,
+  in 4, 8 or 16 GB sizes, billed by Muapi while it runs. It needs a Muapi API
+  key, saved in the computer settings.
+- **Your own server over SSH** (`vps`): a Docker computer on a Linux server you
+  control. Set `SUPARAGENT_VPS_SSH_ALIAS` to a host alias from `~/.ssh/config`.
+  The app runs `docker` there through your SSH, and its files stay in a Docker
+  volume on that server rather than in a local workspace folder.
 
 Desktop computers also expose structured `browser_*` tools for their own
 Chromium browser. See [the image setup](../desktop-image/README.md) and
@@ -53,7 +63,7 @@ One table, `computer` (migration `4b7e1d9c2a58`), at most one row per agent:
 | Column | Meaning |
 |---|---|
 | `agent_id` | The agent (unique). No foreign key, like `thread.agent_id`: a row outlives its agent until its machine is removed. |
-| `provider` | `docker` for a local isolated computer, or `boat` or `boxd` for a Desktop cloud computer. The native macOS desktop preview is a separate, opt-in app path; SSH computers are not implemented. |
+| `provider` | `docker` for a local isolated computer, `vps` for a Docker computer on your own server, or `boat`, `muapi` or `boxd` for a Desktop cloud computer. The native macOS desktop preview is a separate, opt-in app path. |
 | `image`, `image_id` | The image reference (a digest pins it) and the content id it resolved to when the machine was made. |
 | `cpu_millis`, `memory_mb`, `pids_limit` | Limits. CPU is stored in thousandths so the column is an integer on every database. |
 | `network` | `none` (no network at all, the default) or `default` (Docker's bridge: internet out, nothing in). |
@@ -323,11 +333,6 @@ hibernated or removed; boxd's own idle auto-hibernate setting still applies.
 - **An egress allowlist.** Only `none` and `default` exist. A real allowlist
   needs the container on an internal network with a filtering proxy as its
   only way out; a proxy alone could be bypassed, so it is not offered.
-- **A remote server over SSH.** The provider interface fits it: the same
-  `docker` commands with `-H ssh://<alias>` through the person's own SSH
-  config (host key accepted by hand first, connection sharing and short
-  timeouts, no ports published on the server). The bind mount would then be a
-  folder on the server, not the local workspace.
 - Automatic screen queues across conversations. The Computer panel shows when a
   conversation is using the screen. Desktop and browser calls refuse competing
   conversations while the screen lease is active; refused calls are consumed,

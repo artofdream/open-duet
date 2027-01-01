@@ -17,6 +17,7 @@ import { attachmentProblem, conversationUsage, formatCost, formatTokens, MAX_ATT
 import { FilesPanel } from "./FilesPanel";
 import { UsageView } from "./UsagePanel";
 import { SkillsPanel } from "./SkillsPanel";
+import { runPrompt } from "@/lib/recorded-runs";
 import { Inspector } from "@/components/shell/Inspector";
 import { Button } from "@/components/ui/Button";
 import { Dialog } from "@/components/ui/Dialog";
@@ -33,6 +34,7 @@ import { ComputerView } from "./ComputerPanel";
 import { ApprovalsPanel } from "@/components/approvals/ApprovalsPanel";
 import type { Remembered } from "./items";
 import { Composer } from "./Composer";
+import { MeetingCard } from "./MeetingCard";
 import { Conversation } from "./Conversation";
 import { ForkPanel } from "./ForkPanel";
 import { WaitingRoutineQuestions } from "./WaitingRoutineQuestions";
@@ -284,6 +286,7 @@ export function ChatApp() {
   const [queuedSending, setQueuedSending] = useState(false);
   const [failedQueued, setFailedQueued] = useState<{ threadId: number; id: string } | null>(null);
   const [focusComposer, setFocusComposer] = useState(false);
+  const [meetingOpenThreadId, setMeetingOpenThreadId] = useState<number | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [answering, setAnswering] = useState<string | null>(null);
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
@@ -1066,6 +1069,22 @@ export function ChatApp() {
     setAttachNotice(null);
   };
 
+  // Run one of the agent's recorded runs in this conversation. The steps go with this one message on the server; what
+  // shows here is only the short line. An error text comes back instead of a banner, so the panel can show it in place.
+  const runRecorded = async (name: string, values: Record<string, string>): Promise<string | null> => {
+    if (threadId === null) return "Open a conversation to run it.";
+    const before = liveTurnStarted.current;
+    try {
+      liveTurnStarted.current = true;
+      await api.sendTurn(threadId, runPrompt(name), [], [], undefined, { name, inputs: values });
+      setListTick((n) => n + 1);
+      return null;
+    } catch (err) {
+      liveTurnStarted.current = before;
+      return sendErrorText(err);
+    }
+  };
+
   const send = async () => {
     if (transcript.runningTurnId !== null) {
       if (!canMessageDuringRun || threadId === null) return;
@@ -1672,7 +1691,7 @@ export function ChatApp() {
           <LanguageSelect compact />
           {ready && fullAccess ? (
             <NotificationBell
-              elevated={routinesOpen || panel === "usage"}
+              elevated={routinesOpen}
               onOpen={() => {
                 setRoutinesOpen(false);
                 if (panel === "usage") setPanel(null);
@@ -2017,7 +2036,7 @@ export function ChatApp() {
       )}
       {plannerOpen && agents !== null && <PlannerPanel key={params.get("task")} taskId={parseThreadId(params.get("task"))} agents={agents} threads={threads ?? []} onClose={() => setPlannerOpen(false)} onOpenRoutines={() => { setPlannerOpen(false); setRoutinesOpen(true); }} />}
       {workflowsOpen && agents !== null && (
-        <WorkflowsPanel agents={agents} engines={engines ?? []} onClose={() => setWorkflowsOpen(false)} />
+        <WorkflowsPanel agents={agents} engines={engines ?? []} />
       )}
       {agentsOpen && agents !== null && (
         <AgentsPanel
@@ -2079,6 +2098,7 @@ export function ChatApp() {
               answering={answering}
               approvalErrors={approvalErrors}
               onAnswer={answer}
+              onOpenSignIn={(place) => { setWorkspaceTab(place === "browser" ? "browser" : "screen"); setPanel("computer"); }}
               onReactionReply={sendReactionReply}
               sendingReactionReplyDisabled={sendingReactionReplyDisabled || sending}
               remembered={remembered}
@@ -2086,6 +2106,7 @@ export function ChatApp() {
               onUndo={undoRule}
               onBranch={roomId === null && ready && transcript.runningTurnId === null && !sending ? branchFromMessage : undefined}
               onFork={roomId === null && ready && !sending ? forkSideBySide : undefined}
+              onOpenTrace={roomId === null ? () => { setWorkspaceTab("trace"); setPanel("computer"); } : undefined}
               onReply={(target) => {
                 setReplyTo(target);
                 setFocusComposer(true);
@@ -2201,6 +2222,9 @@ export function ChatApp() {
             onEdit={editFailedSend}
             onDismiss={dismissFailedSend}
           />
+          <MeetingCard key={threadId} threadId={threadId} enabled={thread?.agent_id != null}
+            open={threadId !== null && meetingOpenThreadId === threadId}
+            onClose={() => setMeetingOpenThreadId(null)} />
           <Composer
             draftKey={threadId === null ? "new" : String(threadId)}
             focusRequested={focusComposer}
@@ -2246,6 +2270,9 @@ export function ChatApp() {
             onRemoveCitation={(id) =>
               setCitations((prev) => prev.filter((item) => item.id !== id))
             }
+            onOpenMeetings={threadId !== null && thread?.agent_id != null
+              ? () => setMeetingOpenThreadId((current) => current === threadId ? null : threadId)
+              : undefined}
           />
           </>}
         </main>
@@ -2372,6 +2399,11 @@ export function ChatApp() {
             setFocusComposer(true);
           }}
           computerLive={liveComputerState === "running"}
+          threadId={threadId}
+          threadAgentId={thread?.agent_id ?? null}
+          canRunRecorded={threadId !== null && transcript.runningTurnId === null}
+          onRunRecorded={runRecorded}
+          traceRefreshKey={transcript.items.length}
           requestedDataCard={
             requestedDataCard && activeAgent?.id === requestedDataCard.agentId
               ? { id: requestedDataCard.id, requestId: requestedDataCard.requestId }

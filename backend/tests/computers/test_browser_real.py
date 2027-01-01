@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import time
+from pathlib import Path
 
 import pytest
 
@@ -184,3 +185,14 @@ def test_real_hung_page_is_bounded_and_browser_can_be_restarted(machine):
     assert time.monotonic()-started < 44
     call(s, "browser_restart")
     assert "about:blank" in body(call(s, "browser_tabs", {"action": "list"}))
+
+
+def test_real_xml_without_a_body_is_readable(machine):
+    _, spec, s = machine
+    Path(spec.workspace, "sitemap.xml").write_text(
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">'
+        '<url><loc>https://example.com/a</loc><xhtml:link rel="alternate" hreflang="zh" href="https://example.com/zh/a"/>'
+        '<priority>0.8</priority></url></urlset>')
+    opened = call(s, "browser_open", {"url": "http://127.0.0.1:8765/sitemap.xml"})
+    assert "https://example.com/a" in body(opened)
+    assert "https://example.com/a\n0.8" in body(call(s, "browser_read"))

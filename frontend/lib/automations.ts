@@ -519,6 +519,11 @@ export function firstRunLine(routine: Routine, now = Date.now()): string | null 
   return `First run ${nextWhen(routine.next_run_at, now)}`;
 }
 
+/** A run that has not ended yet: another one cannot be started on top of it. */
+export function isRunInProgress(run: Pick<RoutineRun, "state"> | null | undefined): boolean {
+  return run?.state === "running" || run?.state === "queued";
+}
+
 /** Grey status line under a row: "Working · last ran today 9:02 AM ✓ · next tomorrow 9:00 AM" */
 export function statusLine(routine: Routine, now = Date.now()): string {
   const first = firstRunLine(routine, now);
@@ -536,7 +541,9 @@ export function statusLine(routine: Routine, now = Date.now()): string {
   const parts = [word];
 
   const latest = routine.latest_run;
-  if (latest?.state === "running" || latest?.state === "queued") {
+  if (isRunInProgress(latest)) {
+    // A run started by hand goes ahead even when the schedule is off; say both without "Paused" reading as the run.
+    if (status.state === "paused") return "Running now · schedule paused";
     parts.push("running now");
   } else if (latest) {
     const at = latest.started_at ?? latest.scheduled_for ?? latest.created_at;

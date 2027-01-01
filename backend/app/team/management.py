@@ -147,8 +147,9 @@ async def _call(rt, run, name, args):
             if previous.kind == 'skill' and result['state'] == 'applied':
                 await run.recorder.emit('skill.change.applied', {**result, 'undo_available': undo_available})
             return result
-        if await setup.busy(db, agent.id, except_thread=run.thread_id):
-            raise service.TeamError('agent_busy', 'That agent is working. Try again when it is idle.')
+        # A new routine is saved paused, so it cannot disturb anything the agent is doing.
+        if name != 'create_routine' and await setup.busy(db, agent.id, except_thread=run.thread_id):
+            raise service.TeamError('agent_busy', await setup.busy_message(db, agent.id))
         undo = {}
         receipt_kind = name
         if name in ('propose_profile', 'propose_model'):

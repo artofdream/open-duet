@@ -136,6 +136,14 @@ def test_route_policy_is_default_deny():
     assert not is_public("GET", "/docs")
     assert required_scope("GET", "/api/v1/threads") == "chat"
     assert required_scope("POST", "/api/v1/threads/3/turns") == "chat"
+    # A run trace shows tool input, which can hold private text: owner only, never a chat-only device.
+    assert required_scope("GET", "/api/v1/threads/3/trace") == "admin"
+    assert required_scope("GET", "/api/v1/threads/3/workflow-draft") == "admin"
+    # Saved workflows hold recorded tool input: owner only too.
+    assert required_scope("GET", "/api/v1/agents/3/workflows") == "admin"
+    assert required_scope("POST", "/api/v1/agents/3/workflows/x") == "admin"
+    assert required_scope("PUT", "/api/v1/agents/3/workflows/x/enabled") == "admin"
+    assert required_scope("GET", "/api/v1/agents/3/workflows/x/runs") == "admin"
     assert required_scope("POST", "/api/v1/auth/pairing-codes") == "admin"
     assert required_scope("PUT", "/api/v1/engines/claude/config") == "admin"
     assert required_scope("GET", "/api/v1/some-future-route") == "admin"

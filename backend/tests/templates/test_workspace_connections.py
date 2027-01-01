@@ -85,13 +85,13 @@ async def test_the_muapi_computer_key_does_not_count(db_session):
 
 def needs_nothing(monkeypatch):
     # Every bundled worker needs MuAPI now, so a copy with no requirement stands in for a ready role.
-    template = dataclasses.replace(catalog.get("web-web-developer"), id="web-needs-nothing", requires=())
+    template = dataclasses.replace(catalog.get("marketing-seo"), id="web-needs-nothing", requires=())
     add_template(monkeypatch, template)
     return template
 
 
 def needs_muapi(monkeypatch):
-    template = dataclasses.replace(catalog.get("web-web-developer"), id="web-needs-muapi", requires=("muapi",))
+    template = dataclasses.replace(catalog.get("marketing-seo"), id="web-needs-muapi", requires=("muapi",))
     add_template(monkeypatch, template)
     return template
 
@@ -102,7 +102,7 @@ def add_template(monkeypatch, template):
 
 
 def needs_email(monkeypatch):
-    template = dataclasses.replace(catalog.get("web-web-developer"), id="web-needs-email", requires=("email",))
+    template = dataclasses.replace(catalog.get("marketing-seo"), id="web-needs-email", requires=("email",))
     add_template(monkeypatch, template)
     return template
 
@@ -155,7 +155,7 @@ async def test_the_list_route_reports_missing_connections_per_workspace(db_sessi
         assert by_id[mailroom.id]["available"] is False
         assert by_id[mailroom.id]["missing"] == ["email"]
         assert by_id[ready.id]["missing"] == []
-        assert by_id["web-web-developer"]["missing"] == ["muapi"]
+        assert by_id["marketing-seo"]["missing"] == ["muapi"]
 
         await install(db_session)
         body = (await http.get("/api/v1/templates")).json()
@@ -167,5 +167,5 @@ async def test_the_single_template_route_reports_missing_connections(db_session,
     async with client(db_session) as http:
         found = (await http.get(f"/api/v1/templates/{template.id}")).json()
         assert found["available"] is True and found["missing"] == ["muapi"]
-        assert (await http.get("/api/v1/templates/web-web-developer")).json()["missing"] == ["muapi"]
+        assert (await http.get("/api/v1/templates/marketing-seo")).json()["missing"] == ["muapi"]
         assert (await http.get("/api/v1/templates/nope-missing")).status_code == 404

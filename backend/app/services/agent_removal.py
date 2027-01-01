@@ -4,7 +4,7 @@ import asyncio
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.services import agent_memory, agent_skills, agent_store as store, onboarding
+from app.services import agent_memory, agent_skills, agent_workflows, agent_store as store, onboarding
 from app.services.data_engine import data_engine
 
 logger = get_logger(__name__)
@@ -33,7 +33,7 @@ async def clear_hosted_data(rt, agent_id: int) -> bool:
 
 
 async def remove_agent(rt, agent_id: int) -> None:
-    """Raises agent_store.AgentNotFound. Conversations stay, unlinked; notes, skills and
+    """Raises agent_store.AgentNotFound. Conversations stay, unlinked; notes, skills, workflows and
     the agent's computer go; the project folder never does."""
     async with rt.session() as db:
         await store.delete_agent(db, agent_id)
@@ -42,6 +42,7 @@ async def remove_agent(rt, agent_id: int) -> None:
     rt.capture.drop_agent(agent_id)
     agent_memory.remove_memory(agent_id)
     agent_skills.remove_all(agent_id)
+    agent_workflows.remove_all(agent_id)
     try:
         await data_engine.delete_agent(agent_id)
     except Exception:  # noqa: BLE001

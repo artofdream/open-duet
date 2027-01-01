@@ -530,3 +530,45 @@ def export_items(agent_id: int) -> list[dict]:
         {"name": s.name, "description": s.description, "body": s.body, **({"triggers": s.triggers} if s.triggers else {})}
         for s in list_skills(agent_id)
     ]
+
+
+SUPPORT_SOURCE_PREFIX = "template:support-"
+SUPPORT_NAME_PREFIX = "care-"
+_HEAD_BYTES = 2048
+
+
+def _source_of_head(path) -> str:
+    """The `source:` line from the front of a skill file, reading only its first bytes."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(_HEAD_BYTES).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+    for line in head.splitlines()[:12]:
+        key, sep, value = line.partition(":")
+        if sep and key.strip() == "source":
+            return value.strip()
+    return ""
+
+
+def is_support_worker(agent_id: int) -> bool:
+    """The one rule for a Customer support worker: it has an installed skill named `care-...` or one that came from a
+    `support-...` template (hired from the Customer support template). Reads the skills folder names and, only for
+    other names, the first bytes of each skill file; nothing is parsed in full and nothing is written."""
+    try:
+        root = _skills_root(agent_id)
+        if not root.is_dir():
+            return False
+        for entry in os.listdir(root)[:MAX_SKILLS]:
+            if not NAME_RE.match(entry):
+                continue
+            if entry.startswith(SUPPORT_NAME_PREFIX):
+                return True
+            path = root / entry / SKILL_FILE
+            if path.is_symlink() or (root / entry).is_symlink():
+                continue
+            if _source_of_head(path).startswith(SUPPORT_SOURCE_PREFIX):
+                return True
+    except (SkillError, OSError):
+        return False
+    return False

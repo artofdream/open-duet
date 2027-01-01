@@ -45,6 +45,7 @@ import { RoutineChangeCard } from "./RoutineChangeCard";
 import { SkillChangeCard } from "./SkillChangeCard";
 import { AppConnectionCard } from "./AppConnectionCard";
 import { SettingRequestCard } from "./SettingRequestCard";
+import { SignInCard, type SignInPlace } from "./SignInCard";
 import { useInterfaceMode } from "@/lib/use-interface-mode";
 import { AutoContinueNote } from "./AutoContinueNote";
 import { CheckBackCard } from "./CheckBackCard";
@@ -54,6 +55,8 @@ import { useToast } from "@/components/ui/Toast";
 import { listSavedApps, saveApp, saveErrorMessage, type SavedApp } from "@/lib/saved-apps";
 import { CONTINUE_TEXT, continuableTurnEndKey } from "@/lib/everyday";
 import { DelegationCard, AgentCreatedCard, TeamNoticeCard, TeamSetupCard } from "./TeamCards";
+import { RecordingPill } from "./RecordingPill";
+import { recordingCount } from "@/lib/run-trace";
 
 const STICK_DISTANCE_PX = 80;
 
@@ -105,12 +108,14 @@ export function Conversation({
   approvalErrors,
   onAnswer,
   onReactionReply,
+  onOpenSignIn,
   sendingReactionReplyDisabled,
   remembered = {},
   undoneRules = [],
   onUndo,
   onBranch,
   onFork,
+  onOpenTrace,
   onReply,
   onAddCitation,
   onOpenDataResult,
@@ -129,6 +134,8 @@ export function Conversation({
 }: {
   // Edit a past message and resend it in a new branch.
   onBranch?: (turnId: number, text: string) => Promise<boolean>;
+  // Open the Steps tab; when given, a running turn shows how many steps it has taken so far.
+  onOpenTrace?: () => void;
   onFork?: (turnId: number, opts: { inclusive: boolean }) => void;
   onReply?: (target: ReplyTarget) => void;
   onAddCitation?: (citation: CitationAttachment) => void;
@@ -156,6 +163,8 @@ export function Conversation({
   approvalErrors: Record<string, string>;
   onAnswer: (approvalId: string, decision: "allow" | "deny", remember?: boolean) => void;
   onReactionReply: (message: string) => Promise<boolean>;
+  // Opens the browser or screen where the person signs in for a sign-in card.
+  onOpenSignIn?: (place: SignInPlace) => void;
   sendingReactionReplyDisabled: boolean;
   // "Always allow" outcomes by approval id, from answers given on this page.
   remembered?: Record<string, Remembered>;
@@ -353,6 +362,9 @@ export function Conversation({
                 case "routine_change":
                   node = <RoutineChangeCard key={item.key} item={item} />;
                   break;
+                case "sign_in":
+                  node = <SignInCard key={item.key} item={item} onOpen={onOpenSignIn} onContinue={onReactionReply} sendDisabled={sendingReactionReplyDisabled} />;
+                  break;
                 case "setting_request":
                   node = <SettingRequestCard key={item.key} item={item} threadId={threadId} onContinue={onReactionReply} sendDisabled={sendingReactionReplyDisabled} />;
                   break;
@@ -468,6 +480,9 @@ export function Conversation({
 
           {transcript.runningTurnId !== null && (working || waitingOnYou) && (
             <WorkingStatus key={transcript.runningTurnId} phase={workingPhase(transcript.items)} turnId={transcript.runningTurnId} />
+          )}
+          {onOpenTrace && transcript.runningTurnId !== null && (
+            <RecordingPill count={recordingCount(transcript.items, transcript.runningTurnId)} onOpen={onOpenTrace} />
           )}
         </div>
       </div>

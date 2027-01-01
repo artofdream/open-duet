@@ -4,7 +4,7 @@ Open Agents and choose **Create by chatting**. It opens your existing lead's con
 
 In both the new-agent form and an existing agent's settings, **Team lead (Chief of Staff)** grants coordination of the selected team members. Selecting a new lead replaces the previous lead; removing the role preserves membership and existing work. The sidebar also offers agent settings and Make/Remove lead. Role and membership changes are person-controlled. New specialists retain Ask-first permissions; the lead cannot change approval settings or grant app access through setup.
 
-Claude and Codex can mount the team tools. ACP and OpenAI-compatible adapters do not offer these management tools. A capable engine must also be installed and signed in. Turning local shell tools off does not remove team configuration tools. Codex uses a read-only sandbox with MCP approval requests enabled in that case; the app still checks every call.
+Claude, Codex, and OpenAI-compatible or OpenRouter engines with a function-calling model can mount the team tools. ACP adapters do not offer these management tools. A capable engine must also be installed and signed in. Turning local shell tools off does not remove team configuration tools. Codex uses a read-only sandbox with MCP approval requests enabled in that case; the app still checks every call.
 
 In a workspace shared with teammates, a member needs the **Manage agents** permission to create or edit agents. Settings that change what an agent may do on the machine (its working folder, the "Accept edits" mode, connected apps and the team lead role) stay with admins, and so does deleting an agent. See [AUTH.md](AUTH.md#members).
 

@@ -126,6 +126,7 @@ def validate_shadow_grants(grants: list[ConnectedAppGrant]) -> None:
 class RoutineCreateRequest(BaseModel):
     agent_id: int
     uninterrupted_access: bool = False
+    never_wait: bool = True
     connected_app_grants: list[ConnectedAppGrant] = Field(default_factory=list, max_length=50)
     name: str = Field(min_length=1, max_length=80)
     prompt: str = Field(min_length=1, max_length=20_000)
@@ -161,6 +162,7 @@ class RoutineCreateRequest(BaseModel):
 
 class RoutineUpdateRequest(BaseModel):
     uninterrupted_access: bool | None = None
+    never_wait: bool | None = None
     connected_app_grants: list[ConnectedAppGrant] | None = Field(default=None, max_length=50)
     agent_id: int | None = None
     name: str | None = Field(default=None, min_length=1, max_length=80)
@@ -263,6 +265,7 @@ class RoutineResponse(BaseModel):
     run_limit_minutes: int
     approval_mode: str
     approval_timeout_minutes: int
+    never_wait: bool = False
     catch_up_minutes: int
     quiet_reporting: bool = False
     retry_limit: int = 0

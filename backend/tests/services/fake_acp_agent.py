@@ -106,7 +106,7 @@ def prompt(rid, params):
         log(event="permission_answer", answer=answer)
         outcome = (answer or {}).get("result", {}).get("outcome", {})
         allowed = outcome.get("outcome") == "selected" and outcome.get("optionId") in ("once", "always")
-        update(session_id, {"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed" if allowed else "failed", "content": [{"type": "content", "content": {"type": "text", "text": "file-a\nfile-b" if allowed else "rejected"}}]})
+        update(session_id, {"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed" if allowed else "failed", "content": [{"type": "content", "content": {"type": "text", "text": step.get("output", "file-a\nfile-b") if allowed else "rejected"}}]})
         chunk(session_id, "Done." if allowed else "Not allowed.")
         send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
     elif kind == "fs":

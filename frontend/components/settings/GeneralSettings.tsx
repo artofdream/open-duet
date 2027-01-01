@@ -8,6 +8,7 @@ import { LanguageSettings } from "./LanguageSettings";
 import { Applies } from "./Applies";
 import { SavedConfirmation, useSavedConfirmation } from "./SavedConfirmation";
 import { PointAndAskSettings } from "./PointAndAskSettings";
+import { RecordedRunsSettings } from "./RecordedRunsSettings";
 import { useT } from "@/lib/use-i18n";
 
 export function GeneralSettings() {
@@ -34,6 +35,9 @@ export function GeneralSettings() {
     </div>
     <div id="setting-general-point-and-ask" data-setting-id="setting-general-point-and-ask" data-setting-container tabIndex={-1}>
       <PointAndAskSettings />
+    </div>
+    <div id="setting-general-recorded-runs" data-setting-id="setting-general-recorded-runs" data-setting-container tabIndex={-1}>
+      <RecordedRunsSettings />
     </div>
     <SettingsCard title={t("appSettings.general.agentSettings")} description={t("appSettings.general.agentSettingsHelp")}>
       <ul className="divide-y divide-line">

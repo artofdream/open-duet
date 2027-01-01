@@ -58,7 +58,7 @@ async def test_a_malformed_value_is_refused(api, scopes):  # noqa: F811
 
 
 async def test_an_engine_that_cannot_mount_them_is_refused(api):  # noqa: F811
-    agent = await new_agent(api, provider="openai_compat")
+    agent = await new_agent(api, provider="acp")
     response = await api.patch(f"/api/v1/agents/{agent['id']}", json={"connector_scopes": {"github": "read"}})
     assert response.status_code == 409 and code_of(response) == "engine_without_connected_apps"
 
@@ -66,7 +66,7 @@ async def test_an_engine_that_cannot_mount_them_is_refused(api):  # noqa: F811
 async def test_moving_an_allowed_agent_to_another_engine_is_refused(api):  # noqa: F811
     agent = await new_agent(api)
     await api.patch(f"/api/v1/agents/{agent['id']}", json={"connector_scopes": {"github": "read"}})
-    response = await api.patch(f"/api/v1/agents/{agent['id']}", json={"provider": "openai_compat"})
+    response = await api.patch(f"/api/v1/agents/{agent['id']}", json={"provider": "acp"})
     assert response.status_code == 409 and code_of(response) == "engine_without_connected_apps"
     assert (await api.get(f"/api/v1/agents/{agent['id']}")).json()["provider"] == "claude"
 
@@ -134,6 +134,29 @@ async def test_invalid_or_ungranted_account_ids_are_refused(api, monkeypatch, ap
     assert response.status_code == 422 and code_of(response) == "invalid_connector_account_scopes"
     assert response.json().get("connector_account_scopes", {}) == {}
 
+
+async def test_a_removed_account_the_agent_still_holds_does_not_block_other_changes(api, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    from app.services import composio_service
+
+    accounts = [SimpleNamespace(id="ca_gmail_old", toolkit="gmail", status="ACTIVE"),
+                SimpleNamespace(id="ca_github", toolkit="github", status="ACTIVE")]
+
+    async def connected_accounts(*_args):
+        return list(accounts)
+
+    monkeypatch.setattr(composio_service, "accounts", connected_accounts)
+    agent = await new_agent(api)
+    url = f"/api/v1/agents/{agent['id']}"
+    await api.patch(url, json={"connector_scopes": {"gmail": "read"},
+                               "connector_account_scopes": {"gmail": ["ca_gmail_old"]}})
+    accounts.pop(0)  # disconnected since
+    saved = await api.patch(url, json={
+        "connector_scopes": {"gmail": "read", "github": "read"},
+        "connector_account_scopes": {"gmail": ["ca_gmail_old"], "github": ["ca_github"]},
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["connector_account_scopes"] == {"github": ["ca_github"]}
 
 # -- apps without curated tools -----------------------------------------------------------------------------------
 

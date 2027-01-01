@@ -91,6 +91,16 @@ def test_link_code_expires_and_five_wrong_attempts_cancel_it():
     assert not codes.redeem(code)
 
 
+def test_link_code_rejects_non_ascii_digits_without_raising():
+    codes = LinkCodes(clock=lambda: 0.0)
+    code, _ = codes.issue()
+    non_ascii = "\u0661\u0662\u0663\u0664\u0665\u0666"  # Arabic-Indic digits matched by \d
+    for _ in range(5):
+        assert codes.redeem(non_ascii) is False
+    assert not codes.active
+    assert codes.redeem(code) is False
+
+
 async def test_http_api_uses_bot_auth_and_disables_mentions():
     requests = []
 

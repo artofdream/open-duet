@@ -78,7 +78,8 @@ def automatic(tool: str, mode: str | None, levels: dict | None, arguments: objec
         return "denied", "app_not_allowed"
     if not composio_tools.allows(level, found.kind):
         return "denied", "write_not_allowed"
-    if name in (composio_tools.TRIAGE_MARK, composio_tools.SENT_REPLIES, composio_tools.LESSON_PROPOSE) and mode == "plan":
+    if name in (composio_tools.TRIAGE_MARK, composio_tools.SENT_REPLIES, composio_tools.LESSON_PROPOSE,
+                composio_tools.TICKET_CLOSE, composio_tools.TICKET_CLASSIFY) and mode == "plan":
         return "denied", "plan_mode"  # they record in this app's database or count against the owner's allowance; a plan changes nothing
     if found.kind == "read":
         return "allowed", "composio_read"

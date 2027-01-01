@@ -49,7 +49,7 @@ from app.services.provider_adapter import (
     TurnContext,
     TurnOutcome,
 )
-from app.services.stdio_rpc import RpcClosed, RpcError, StdioRpc
+from app.services.stdio_rpc import TURN_STREAM_LIMIT_BYTES, RpcClosed, RpcError, StdioRpc
 from app.services.thread_store import cap_tool_output
 from app.services.turn_clock import TurnClock
 
@@ -60,7 +60,6 @@ MAX_ERROR_CHARS = 2000
 STARTUP_TIMEOUT_SECONDS = 120.0
 PROBE_INIT_TIMEOUT_SECONDS = 8.0
 CANCEL_GRACE_SECONDS = 3.0
-RAW_STREAM_SIZE_FACTOR = 8
 MAX_COMMAND_CHARS = 1000
 MAX_LABEL_CHARS = 60
 # How much of the conversation an agent that cannot load sessions is given.
@@ -396,7 +395,7 @@ class _AcpTurn:
         from app.core import turn_sandbox
         try:
             self.rpc = await StdioRpc.spawn(
-                self.argv, cwd=str(self.workspace), max_bytes=self.max_text * RAW_STREAM_SIZE_FACTOR, env=self.env,
+                self.argv, cwd=str(self.workspace), max_bytes=TURN_STREAM_LIMIT_BYTES, env=self.env,
                 diagnostic=self.adapter.diagnostic if self.adapter.redact_diagnostics else None,
                 sandbox=True,
                 sandbox_writable=turn_sandbox.mailbox_mounts((self.ctx.team_launch, self.ctx.memory_launch, self.ctx.pages_launch, self.ctx.checkback_launch, self.ctx.chrome_launch)),
@@ -709,9 +708,14 @@ class _AcpTurn:
             if self.ctx.team_launch is not None:
                 from app.team.bridge import match_acp_team_tool
                 matched_team = match_acp_team_tool(title=title, kind=update.get("kind"))
+            memory_name = memory_bridge.tool_of(title) if self.ctx.memory_launch is not None and memory_bridge.is_memory_call(title=title, raw=raw) else None
             if matched_team:
                 from app.services.local_claude_stream import summarize_tool
                 tool_name = f"mcp__team__{matched_team}"
+                summary = summarize_tool(tool_name, raw)
+            elif memory_name:
+                from app.services.local_claude_stream import summarize_tool
+                tool_name = memory_bridge.TOOL_PREFIX + memory_name
                 summary = summarize_tool(tool_name, raw)
             elif getattr(self.ctx.computer, "provider", None) == "native":
                 from app.computers import native as native_computer
@@ -773,15 +777,22 @@ class _AcpTurn:
         call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         kind = call.get("kind") if isinstance(call.get("kind"), str) else "other"
         raw = call.get("rawInput") if isinstance(call.get("rawInput"), dict) else {}
-        if (
+        memory_call = (
             self.ctx.memory_launch is not None
-            and allow_id is not None
             and kind in ("other", "read", "search", "fetch")
             and memory_bridge.is_memory_call(title=call.get("title"), raw=raw)
-        ):
-            # A read-only call to this turn's own memory server: no card, whatever the
-            # approval mode (it only reads the agent's own history, memory_bridge.py).
+        )
+        memory_name = memory_bridge.tool_of(call.get("title")) if memory_call else None
+        # The memory server's Gmail draft tool is the one call that needs the owner's card: it goes through the approval gate below
+        # as mcp__memory__support_ticket_draft_reply with the exact arguments, never through the no-card shortcut.
+        memory_card = memory_call and memory_name in memory_bridge.CARD_TOOLS
+        if memory_call and allow_id is not None and not memory_card:
+            # Any other call to this turn's own memory server: no card, whatever the approval mode (reads, and local ticket
+            # records the tool policy allows; memory_bridge.py checks the rest on the server).
             self.rpc.respond(rid, payload(True))
+            return
+        if memory_card and (self.mode == "plan" or allow_id is None):
+            self.rpc.respond(rid, payload(False))
             return
         if (
             self.ctx.pages_launch is not None
@@ -824,7 +835,7 @@ class _AcpTurn:
         if self.ctx.team_launch is not None:
             from app.team.bridge import match_acp_team_tool
             matched_team = match_acp_team_tool(title=title, kind=kind)
-        if matched_team is None and (not self.tools or self.mode == "plan"):
+        if matched_team is None and not memory_card and (not self.tools or self.mode == "plan"):
             self.rpc.respond(rid, payload(False))
             return
         locations = [loc.get("path") for loc in call.get("locations") or [] if isinstance(loc, dict)]
@@ -848,6 +859,10 @@ class _AcpTurn:
             tool = f"mcp__team__{matched_team}"
             tool_input = raw
             approval_kind = "other"
+            title = summarize_tool(tool, tool_input)
+        elif memory_card:
+            from app.services.local_claude_stream import summarize_tool
+            tool, tool_input, approval_kind = memory_bridge.TOOL_PREFIX + memory_name, raw, "other"
             title = summarize_tool(tool, tool_input)
         elif matched_native:
             from app.computers import native as native_computer
@@ -924,8 +939,10 @@ class _AcpTurn:
             return failed("Local run failed unexpectedly", "runner_error")
         if self.timed_out:
             return failed(f"Timed out after {app_settings.get('LOCAL_TASK_TIMEOUT_SECONDS')} seconds", "timeout")
-        if self.over_text or (self.rpc is not None and self.rpc.over_limit):
+        if self.over_text:
             return failed("The agent produced more output than allowed", "output_too_large")
+        if self.rpc is not None and self.rpc.over_limit:
+            return failed("The agent stopped: its tool output passed the size limit for one run", "output_too_large")
         if self.prompt_error is not None:
             return failed(f"The agent reported an error: {self.prompt_error}", "engine_signed_out" if getattr(self, "prompt_auth_error", False) else "acp_error")
         if not self.finished:

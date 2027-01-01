@@ -24,14 +24,17 @@ export function attachmentProblem(name: string, mime: string, size: number | und
 }
 
 /** One file as a `multipart/form-data` body. Built by hand because `expo/fetch` cannot send `{ uri }` parts. */
-export function buildMultipart(field: string, name: string, mime: string, bytes: Uint8Array): { body: Uint8Array; contentType: string } {
+export function buildMultipart(field: string, name: string, mime: string, bytes: Uint8Array, fields: Record<string, string> = {}): { body: Uint8Array; contentType: string } {
   const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
   let boundary = '----Suparagent';
   for (let i = 0; i < 24; i++) boundary += alphabet[Math.floor(Math.random() * alphabet.length)];
   // A quote, backslash or line break in a name would end the header early.
   const safeName = name.replace(/["\\\r\n]/g, '_');
   const head = new TextEncoder().encode(
-    `--${boundary}\r\nContent-Disposition: form-data; name="${field}"; filename="${safeName}"\r\nContent-Type: ${mime.replace(/[\r\n]/g, '')}\r\n\r\n`,
+    Object.entries(fields)
+      .map(([key, value]) => `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value.replace(/[\r\n]/g, '')}\r\n`)
+      .join('') +
+      `--${boundary}\r\nContent-Disposition: form-data; name="${field}"; filename="${safeName}"\r\nContent-Type: ${mime.replace(/[\r\n]/g, '')}\r\n\r\n`,
   );
   const tail = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
   const body = new Uint8Array(head.length + bytes.length + tail.length);

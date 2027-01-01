@@ -8,7 +8,16 @@ const { describeError } = require("./updater");
 
 const RELEASES_PAGE = "https://github.com/Anil-matcha/suparagent/releases/tag/";
 
-function createAutoUpdater({ autoUpdater, currentVersion, beforeInstall = async () => {}, onState = () => {} }) {
+// How long a restart may take before the person is asked what to do. Staging a large download on macOS is slow.
+const SLOW_RESTART_MS = 2 * 60 * 1000;
+
+// `beforeInstall` closes the windows and stops the server, so after it nothing inside the app can speak to the person:
+// `onInstallFailed` and `onSlowRestart` are how the caller tells them and brings the app back.
+function createAutoUpdater({
+  autoUpdater, currentVersion, beforeInstall = async () => {}, onState = () => {},
+  onInstallFailed = () => {}, onSlowRestart = () => {}, setTimer = setTimeout, clearTimer = clearTimeout,
+}) {
+  let slowTimer = null;
   let state = { status: "idle", current: currentVersion };
   let busy = false;
   let manualCheck = false;
@@ -46,6 +55,19 @@ function createAutoUpdater({ autoUpdater, currentVersion, beforeInstall = async 
   autoUpdater.on("update-downloaded", () => {
     set({ status: "downloaded", percent: 100, verified: true, message: undefined });
   });
+
+  // Once per attempt: the same failure can arrive both as a thrown error and as an event.
+  function installFailed(error) {
+    if (state.status !== "installing") return;
+    clearTimer(slowTimer);
+    busy = false;
+    const message = describeError(error);
+    set({ status: "error", message });
+    onInstallFailed(message);
+  }
+  // quitAndInstall returns nothing and, on macOS, reports a failure only through this event. Check and download
+  // failures also arrive here, and their own promises already handle them.
+  autoUpdater.on("error", installFailed);
 
   async function check({ manual = false } = {}) {
     if (busy || ["downloading", "downloaded", "installing"].includes(state.status)) return state;
@@ -85,9 +107,9 @@ function createAutoUpdater({ autoUpdater, currentVersion, beforeInstall = async 
       set({ status: "installing", message: "Restarting to finish the update…" });
       await beforeInstall();
       autoUpdater.quitAndInstall(false, true);
+      if (state.status === "installing") slowTimer = setTimer(() => onSlowRestart(), SLOW_RESTART_MS);
     } catch (error) {
-      set({ status: "error", message: describeError(error) });
-      busy = false;
+      installFailed(error);
     }
     return state;
   }
@@ -100,4 +122,4 @@ function createAutoUpdater({ autoUpdater, currentVersion, beforeInstall = async 
   return { check, download, install, reset, getState: () => state };
 }
 
-module.exports = { createAutoUpdater };
+module.exports = { createAutoUpdater, SLOW_RESTART_MS };

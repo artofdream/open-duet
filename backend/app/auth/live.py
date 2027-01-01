@@ -40,6 +40,10 @@ def close_sessions(session_ids: Iterable[int]) -> None:
             stop.set()
 
 
+def close_all_sessions() -> None:
+    close_sessions(list(_open))
+
+
 async def serve_while_valid(
     app: ASGIApp, scope: Scope, receive: Receive, send: Send, session_id: int,
     still_valid: Callable[[], Awaitable[bool]],

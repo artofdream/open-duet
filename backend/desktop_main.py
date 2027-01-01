@@ -15,6 +15,9 @@ def _bundle_motion_env() -> None:
         os.environ.setdefault("SUPARAGENT_MOTION_PLAYBOOK", os.path.join(bundled, "motion"))
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--meeting-speech"]:
+        from app.meetings.speech import main as meeting_speech
+        sys.exit(meeting_speech())
     if sys.argv[1:2] == ["--native-mcp"]:
         from app.computers.native import main as native_mcp
         sys.exit(native_mcp(sys.argv[2:]))

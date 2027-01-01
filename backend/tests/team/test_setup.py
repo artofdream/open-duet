@@ -118,6 +118,16 @@ async def test_busy_target_is_refused(sessions, owner, team):
     assert exc.value.code == 'agent_busy'
 
 
+async def test_busy_message_names_the_waiting_job(sessions, owner, team):
+    lead, worker = team
+    async with sessions() as db:
+        db.add(AgentJob(owner_id=owner, requester_agent_id=lead, requester_thread_id=1, requester_turn_id=1,
+                        assignee_agent_id=worker, brief='Baseline audit', brief_hash='h', status='needs_input', question='q'))
+        await db.commit()
+        said = await setup.busy_message(db, worker)
+    assert 'Baseline audit' in said and "person's answer" in said
+
+
 async def test_undo_restores_and_refuses_when_stale_or_used(sessions, owner, team):
     lead, worker = team
     plan = {'operations': [{'op': 'create', 'name': 'Temp'}, {'op': 'update', 'agent_id': worker, 'fields': {'instructions': 'Changed'}}]}

@@ -102,6 +102,23 @@ test("no new windows, no embedded views, no permissions", () => {
   }
 });
 
+test("only the app window can enter panel fullscreen", () => {
+  const contents = fakeWebContents();
+  let request, check;
+  lockDown(contents, ORIGIN, {
+    setPermissionRequestHandler: (fn) => { request = fn; },
+    setPermissionCheckHandler: (fn) => { check = fn; },
+  });
+  for (const [sender, url, main, expected] of [
+    [contents, ORIGIN, true, true], [contents, ORIGIN, false, false],
+    [{}, ORIGIN, true, false], [contents, "https://example.com", true, false],
+  ]) {
+    const details = { requestingUrl: url, isMainFrame: main };
+    assert.equal(check(sender, "fullscreen", url, details), expected);
+    request(sender, "fullscreen", (value) => assert.equal(value, expected), details);
+  }
+});
+
 test("launch token covers matching WebSockets only", () => {
   assert.equal(withToken({ url: "ws://127.0.0.1:51234/api/v1/computers/1/viewer", requestHeaders:{} }, ORIGIN, TOKEN)[HEADER],TOKEN);
   for (const url of ["ws://127.0.0.1:51235/x", "wss://127.0.0.1:51234/x", "ws://evil.example/x"]) assert.equal(HEADER in withToken({url,requestHeaders:{}},ORIGIN,TOKEN),false);

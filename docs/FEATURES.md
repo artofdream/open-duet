@@ -33,6 +33,10 @@ platform and release qualification limits.
 - **Skills.** Save or import reviewed Markdown instructions for an agent and
   choose them explicitly for a message. Skills do not execute scripts or grant
   permissions. See [skills](SKILLS.md).
+- **Recorded runs (experimental).** See the steps an agent took in an answer, save
+  them, and ask the agent to repeat them with new values. A repeat is a guided turn:
+  every action still asks for approval, and the result is compared with the
+  recording. Off by default. See [recorded runs](RECORDED_RUNS.md).
 
 ## Engines, approvals and computers
 
@@ -80,8 +84,8 @@ platform and release qualification limits.
   grants](AUTH.md#hosted-workspace-grants) and [self-hosting](SELF-HOSTING.md).
 - **Phone app.** An early, source-only app pairs with your server as a chat-only
   device to list and start conversations, follow answers live, stop one, and
-  allow or deny tool calls. No push notifications, no store release, and not yet
-  tried on iOS or a physical phone. See [the phone app guide](MOBILE.md).
+  allow or deny tool calls. Opt-in alerts, voice and sharing into the app are
+  untried on a device. No store release, and not yet tried on iOS. See [the phone app guide](MOBILE.md).
 - **Desktop app.** The app has first-run setup, engine settings, a doctor
   command, SQLite storage and unsigned Windows/macOS installers. The `v0.3.0`
   prerelease has a Windows x64 installer; the newest macOS arm64 DMG is

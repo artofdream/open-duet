@@ -76,6 +76,15 @@ browser after thirty minutes without browser-tool calls. Computer idle-stop
 and removal also stop its processes. This initial tool set uses the existing
 desktop viewer; a separate browser-only streaming panel is not included.
 
+## Signing in to sites
+
+In a chat you started, an agent that meets a login page calls `request_sign_in` and ends its turn. The chat shows a card;
+**Open sign-in window** opens the agent's own browser profile in the Browser panel. Press **Take over**, sign in, then
+press **I've signed in**. Passwords and codes go to the site only. The window closes when the agent's next turn starts
+(a routine starting then closes it too), and the sign-in stays in the profile until the site ends it. Cookies that would end with the window are
+kept for 30 days. **Clear profile data** in the panel's profile settings removes it. Routines cannot ask: they
+report that a sign-in is needed.
+
 ## Verification
 
 Source reviewed 2026-10-25 at `0ffb841`: both engines mount the computer MCP

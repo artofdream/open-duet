@@ -584,3 +584,44 @@ async def test_a_stopped_turn_stays_stopped_after_the_backend_restarts(rt, sessi
         assert (await reload(sessions, Turn, second.id)).result == "Back after the restart"
     finally:
         await restarted.shutdown()
+
+
+# --- messages sent during a Claude turn ----------------------------------------------
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_a_message_sent_during_a_claude_turn_runs_in_that_turn(rt, sessions, cli, owner, tools_on, late):
+    rt.adapters["claude"]._steerable_cli = True
+    thread = await new_thread(sessions, owner)
+    cli.script({"type": "steered", "late": late})
+    turn = await rt.send_turn(thread.id, "start")
+    await wait_until(lambda: cli.log("waiting"))
+    assert await rt.steer_turn(thread.id, "one more thing") == turn.id
+    await finished(sessions, thread.id)
+
+    done = await reload(sessions, Turn, turn.id)
+    assert (done.status, done.result) == ("succeeded", "Also did: one more thing")
+    assert done.usage["output_tokens"] == (4 if late else 2)
+    history = store.history_items(await events_of(sessions, thread.id))
+    assert [h["text"] for h in history if h["role"] == "user"] == ["start", "one more thing"]
+    assert cli.log("exit_clean")
+    assert rt.adapters["claude"]._steering == {}
+
+
+async def test_a_claude_turn_without_a_new_enough_cli_refuses_a_message(rt, sessions, cli, owner, tools_on):
+    thread = await new_thread(sessions, owner)
+    cli.script({"type": "hang"})
+    await rt.send_turn(thread.id, "start")
+    await wait_until(lambda: cli.log("hanging"))
+    with pytest.raises(thread_runtime.SteerRejected):
+        await rt.steer_turn(thread.id, "one more thing")
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [("2.1.282 (Claude Code)", True), ("2.1.281 (Claude Code)", False), ("fake", False), (None, False)],
+)
+def test_claude_steering_needs_a_cli_that_echoes_messages(version, expected):
+    from app.services.claude_adapter import _can_steer
+
+    assert _can_steer(version) is expected

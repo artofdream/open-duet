@@ -160,6 +160,14 @@ class ThreadDetailResponse(ThreadResponse):
     active_turn_id: int | None = None
 
 
+class WorkflowReplayRequest(BaseModel):
+    """Run one of the agent's saved workflows with this message. Values for its inputs, by name; a missing one
+    uses the example saved with it. Never applied unless named here, and only when the workflow is switched on."""
+
+    name: str = Field(max_length=48)
+    inputs: dict[str, str] = Field(default_factory=dict, max_length=32)
+
+
 class TurnCreateRequest(BaseModel):
     prompt_text: str = Field(min_length=1, max_length=100_000)
     # Ids from POST /threads/{id}/attachments (docs/EVERYDAY.md), at most 8.
@@ -169,6 +177,7 @@ class TurnCreateRequest(BaseModel):
     skills: list[str] = Field(default_factory=list, max_length=3)
     # Where the person pointed on their own screen (Point and ask). Its `picture` must be one of `attachment_ids`.
     screen_pick: ScreenPick | None = None
+    workflow: WorkflowReplayRequest | None = None
 
     @field_validator("prompt_text")
     @classmethod

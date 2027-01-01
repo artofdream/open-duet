@@ -127,6 +127,11 @@ function stopEverything() {
   return shutdown;
 }
 
+function relaunchApp() {
+  app.relaunch();
+  app.exit(0);
+}
+
 // Leave once everything is stopped. `app.exit` ends the process directly: a
 // second `app.quit()` after a cancelled quit is not reliable.
 function leave() {
@@ -406,6 +411,22 @@ async function main() {
         autoUpdater: require("electron-updater").autoUpdater,
         currentVersion: app.getVersion(),
         beforeInstall: stopEverything,
+        // The update did not install and everything is already stopped, so start the app again.
+        onInstallFailed: (message) => {
+          dialog.showErrorBox("The update could not be installed", `${message}\n\nSuparagent will restart on the current version.`);
+          relaunchApp();
+        },
+        onSlowRestart: async () => {
+          const { response } = await dialog.showMessageBox({
+            type: "warning",
+            message: "The update is taking longer than expected",
+            detail: "You can keep waiting, or restart Suparagent now and try the update again later.",
+            buttons: ["Keep waiting", "Restart Suparagent"],
+            defaultId: 0,
+            cancelId: 0,
+          });
+          if (response === 1) relaunchApp();
+        },
         onState: sendUpdateState,
       })
     : createUpdater({

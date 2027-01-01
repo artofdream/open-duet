@@ -16,10 +16,11 @@ import json
 import re
 import uuid
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import composio_catalog, composio_generic, composio_tools
+from app import agent_shares, composio_catalog, composio_generic, composio_tools
+from app.db.models import Agent
 from app.db.models.user_credential import UserCredential
 from app.db.transactions import begin_write
 from app.services import user_credential_service
@@ -311,6 +312,8 @@ def _choose(active: list[Account], alias: str | None, app: str, prefer: str | No
     names = sorted(a.alias or a.id for a in active)
     if alias is not None:
         match = [a for a in active if (a.alias or "").lower() == alias.lower()]
+        if not match:  # the account id (as the Tickets sort lines show it) names an account too; `active` is already the permitted set
+            match = [a for a in active if a.id == alias]
         if len(match) != 1:
             return None, {"error": "No connected account has that name. Connected: " + ", ".join(names), "code": "unknown_account"}
         return match[0], None
@@ -546,6 +549,13 @@ async def run_tool(db: AsyncSession, owner_id: str, make_client, tool, arguments
             # After the account rules, the share rule and the routine's receipt: no session and no Composio call.
             from app.services import shadow_marks
             return await shadow_marks.record(db, owner_id, arguments, account.id, rule, mark_context)
+        if tool.special == "ticket_close":
+            # This app's own record only, after the account and share rules: no session and no Composio call.
+            from app.services import support_tickets
+            return await support_tickets.close_from_tool(db, owner_id, arguments, account.id, rule, mark_context)
+        if tool.special == "ticket_classify":
+            from app.services import support_tickets
+            return await support_tickets.classify_from_tool(db, owner_id, arguments, account.id, rule, mark_context)
         session_id, record = await _session(db, owner_id, client, record)
         if tool.special == "sent_replies":
             # The owner opted in separately, so the share of the mailbox is not applied; the opt-in's own bounds are.
@@ -589,6 +599,22 @@ async def run_tool(db: AsyncSession, owner_id: str, make_client, tool, arguments
     return {"error": "Composio did not run this call.", "code": "not_run"}
 
 
+async def _drop_from_agents(db: AsyncSession, owner_id: str, account_id: str) -> None:
+    """Take a removed account out of every agent's selection, so none keeps pointing at it.
+    The app access level stays: the person only has to pick another account."""
+    await begin_write(db)
+    rows = await db.scalars(select(Agent).where(Agent.owner_id == owner_id).execution_options(populate_existing=True))
+    for agent in rows:
+        selected = agent.connector_account_scopes if isinstance(agent.connector_account_scopes, dict) else {}
+        if not any(isinstance(ids, list) and account_id in ids for ids in selected.values()):
+            continue
+        kept = {app: [i for i in ids if i != account_id] for app, ids in selected.items() if isinstance(ids, list)}
+        agent.connector_account_scopes = {app: ids for app, ids in kept.items() if ids}
+        shares = agent.connector_shares if isinstance(agent.connector_shares, dict) else {}
+        agent.connector_shares = agent_shares.clean(shares, agent.connector_scopes, agent.connector_account_scopes)
+    await db.commit()
+
+
 async def disconnect(db: AsyncSession, owner_id: str, make_client, account_id: str) -> None:
     record = await _needed(db, owner_id)
     client = make_client(record["api_key"])
@@ -599,6 +625,7 @@ async def disconnect(db: AsyncSession, owner_id: str, make_client, account_id: s
         await client.delete_account(account_id)
         from app.services import composio_actions
         await composio_actions.forget(db, owner_id, account_id=account_id)
+        await _drop_from_agents(db, owner_id, account_id)
         async with lock:
             latest = await load(db, owner_id)
             if latest is not None:

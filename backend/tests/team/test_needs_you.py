@@ -327,7 +327,7 @@ async def test_local_completions_use_owner_day_and_refresh_quietly(sessions, rt,
     assert len(card["items"]) == 1 and "2 completed today" in card["items"][0]["title"]
     assert card["items"][0]["routine_id"] == routine.id
     assert card["items"][0]["source"] == "Routine runs"
-    assert card["sources"] == {"local": "available", "calendar": "unavailable", "gmail": "unavailable"}
+    assert card["sources"] == {"local": "available", "calendar": "no_access", "gmail": "no_access"}
     clock.advance(minutes=1)
     await ny.tick()
     assert len(await events(sessions, thread_id)) == 1
@@ -511,7 +511,16 @@ async def test_provider_quiet_failure_grant_revocation_and_owner_isolation(sessi
         await db.commit()
         before = len(calls)
         _, sources = await collect()
-        assert sources["gmail"] == sources["calendar"] == "unavailable" and len(calls) == before
+        assert sources["gmail"] == sources["calendar"] == "no_access" and len(calls) == before
+        agent.connector_scopes = {"gmail": "read"}
+        await db.commit()
+        _, sources = await collect()
+        assert sources["gmail"] == "no_account" and len(calls) == before
+        agent.connector_account_scopes = {"gmail": ["ca_removed"]}
+        await db.commit()
+        _, sources = await collect()
+        assert sources["gmail"] == "disconnected"
+        before = len(calls)
         _, sources = await collect(owner + "other")
         assert sources["gmail"] == sources["calendar"] == "unavailable" and len(calls) == before
 
@@ -550,7 +559,7 @@ async def test_provider_cache_throttles_refresh_preserves_failure_and_invalidate
         agent.connector_account_scopes = {"googlecalendar": ["account_googlecalendar"]}
         await db.commit()
     revoked = await ny.read()
-    assert revoked["sources"]["gmail"] == "unavailable" and len(calls) == 5
+    assert revoked["sources"]["gmail"] == "no_access" and len(calls) == 5
 
 
 def test_provider_timestamps_and_links_do_not_invent_missing_values():
@@ -585,7 +594,7 @@ async def test_granted_unknown_provider_creates_visible_card_without_attention_a
     cards = await events(sessions, opened['thread_id'])
     assert len(cards) == 1 and cards[0].data['items'] == []
     card = cards[0].data
-    assert card['sources']['gmail'] == ('failed' if problem == 'failure' else 'unavailable')
+    assert card['sources']['gmail'] == {'failure': 'failed', 'missing_account': 'disconnected'}.get(problem, 'unavailable')
     assert 'unknown' in card['empty_text'] and card['empty_text'] != needs_you.EMPTY_TEXT
     # Repeated failure remains visible without another card or alert.
     assert await ny.render(create=False) == opened
@@ -605,3 +614,11 @@ async def test_successfully_checked_empty_providers_do_not_create_a_finding(sess
     async with sessions() as db:
         assert await db.get(NeedsYouState, owner) is None
         assert not list(await db.scalars(select(Notification).where(Notification.owner_id == owner)))
+
+
+def test_health_scan_title_names_the_failing_tool():
+    title = needs_you._failure_title
+    assert title({"title": "structured error response · fields: error",
+                  "tool": "mcp:memory.support_knowledge_save"}) == "support knowledge save keeps failing"
+    assert title({"title": "timed out", "tool": "mcp__composio__gmail_fetch_emails"}) == "gmail fetch emails: timed out"
+    assert title({"title": "turn failed: unknown", "tool": None}) == "turn failed: unknown"

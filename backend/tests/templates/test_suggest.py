@@ -52,9 +52,9 @@ def test_free_text_is_matched_as_words_and_nothing_stated_returns_nothing():
 
 
 def test_order_is_stable_and_limited():
-    first = suggest.suggest(["research", "content", "briefing"], limit=3)
+    first = suggest.suggest(["research", "content", "support"], limit=3)
     assert len(first) == 3
-    assert first == suggest.suggest(["research", "content", "briefing"], limit=3)
+    assert first == suggest.suggest(["research", "content", "support"], limit=3)
     assert [f.score for f in first] == sorted((f.score for f in first), reverse=True)
 
 
@@ -62,7 +62,8 @@ def test_setup_depth_cap_leaves_out_heavier_workers():
     everything = {f.template_id for f in suggest.suggest(list(suggest.GOALS), limit=8)}
     quick = {f.template_id for f in suggest.suggest(list(suggest.GOALS), max_setup="express", limit=8)}
     assert any(catalog.get(i).setup_depth != "express" for i in everything)
-    assert quick and all(catalog.get(i).setup_depth == "express" for i in quick)
+    # No bundled worker is express now, so the tightest cap suggests nobody.
+    assert quick == set()
 
 
 async def test_endpoint_returns_only_known_ids_and_creates_nothing(api):
@@ -95,8 +96,8 @@ def test_team_lead_tool_is_listed_read_only_and_validates():
     assert "suggest_workers" in setup.TOOLS and "suggest_workers" not in setup.WRITES
     member = policy.TurnTeam(1, 2, False, False)
     assert policy.automatic("mcp__team__suggest_workers", "plan", member, {})[0] == "allowed"
-    result = setup.suggest_workers({"goals": ["briefing"]})
-    assert result["suggestions"][0]["template_id"] == "operations-analyst"
+    result = setup.suggest_workers({"goals": ["support"]})
+    assert result["suggestions"][0]["template_id"] == "support-customer-satisfaction"
     assert {s["template_id"] for s in result["suggestions"]} <= KNOWN
     for bad in ({"goals": "leads"}, {"goals": ["x"] * 9}, {"about": 5}, {"max_setup": "slow"}, {"create": True}):
         with pytest.raises(service.TeamError):

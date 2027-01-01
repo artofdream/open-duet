@@ -88,8 +88,8 @@ class LocalServer:
         if not isinstance(arguments, dict):
             return _text("Tool arguments must be an object.", error=True)
         problem = browser.validate(name, arguments)
-        if not problem and guard.opens_page(name, arguments):
-            problem = self.page_refusal()
+        if not problem and guard.opens_page(name, arguments) and guard.memory_low(guard.memory_state()):
+            problem = guard.LOW_MEMORY
         if not problem and name == "browser_open" and self.url_check:
             problem = self.url_check(arguments["url"])
         if problem:
@@ -99,16 +99,18 @@ class LocalServer:
         return self.run(name, arguments)
 
     def page_refusal(self) -> str | None:
-        """A plain refusal when memory is low or the tab cap is reached, else None."""
-        if guard.memory_low(guard.memory_state()):
-            return guard.LOW_MEMORY
+        """Check the tab limit only after approval and while holding the driver lock."""
         if not self.local.running():
-            return None  # a fresh browser has one blank tab
+            from app.computers.local_browser import shared_panel_port
+            if shared_panel_port(self.state_dir) is None:
+                return None  # a fresh browser has one blank tab
         try:
             reply = self.local.request({"name": "browser_tabs", "args": {"action": "list"}, "owner": self.screen.turn_id, "epoch": 0})
             text = reply["content"][0]["text"]
             tabs = len(json.loads(text[text.index("{"):])["tabs"])
-        except (LocalBrowserError, KeyError, IndexError, ValueError, TypeError):
+        except LocalBrowserError as exc:
+            return str(exc)
+        except (KeyError, IndexError, ValueError, TypeError):
             return None
         return guard.check_tabs(tabs, self.max_tabs)
 
@@ -122,6 +124,12 @@ class LocalServer:
             if owner.get("until", 0) > time.time() and owner.get("turn_id") != self.screen.turn_id:
                 self.screen.needs_observation = True
                 return _text(screen.BUSY_REFUSAL, error=True)
+            # Even listing tabs can connect to a shared, signed-in browser.
+            # Check the grant and person takeover before the first broker call.
+            if guard.opens_page(name, args):
+                refusal = self.page_refusal()
+                if refusal:
+                    return _text(refusal, error=True)
             if name in browser.INPUT_NAMES:
                 if self.screen.actions >= self.screen.max_actions:
                     return _text("This turn reached its screen action limit.", error=True)

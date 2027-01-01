@@ -137,7 +137,7 @@ export function DesktopSetup({ settings, onSaved, onFinished }: {
 
       {step === 2 && (
         <div className="space-y-4">
-          <Checkbox label="Allow tools on this computer" description="When off, local CLIs stay read only. API endpoints are chat only. Tool-capable engines use their own permissions and the app's approval cards." checked={tools} disabled={busy} onChange={(event) => setTools(event.target.checked)} />
+          <Checkbox label="Allow tools on this computer" description="When off, local CLIs stay read only. API endpoints get no file or shell tools. Tool-capable engines use their own permissions and the app's approval cards." checked={tools} disabled={busy} onChange={(event) => setTools(event.target.checked)} />
           <Checkbox label="Create a starter agent with the selected engine" checked={createAgent === true} disabled={busy || createAgent === null} onChange={(event) => setCreateAgent(event.target.checked)} />
           {createAgent && provider === "claude" && (
             <Checkbox label="Leads a team: can create specialists and delegate with the team approval settings" checked={leadsTeam} disabled={busy} onChange={(event) => setLeadsTeam(event.target.checked)} />

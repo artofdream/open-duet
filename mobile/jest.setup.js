@@ -15,6 +15,16 @@ jest.mock('expo-clipboard', () => ({
   getStringAsync: jest.fn().mockResolvedValue(''),
 }));
 
+// Recording and speaking are native; a test replaces these when it needs them to do something.
+jest.mock('expo-audio', () => ({
+  RecordingPresets: { HIGH_QUALITY: {} },
+  useAudioRecorder: jest.fn(() => ({ uri: null, prepareToRecordAsync: jest.fn(), record: jest.fn(), stop: jest.fn() })),
+  requestRecordingPermissionsAsync: jest.fn(async () => ({ granted: true })),
+  setAudioModeAsync: jest.fn(async () => {}),
+}));
+
+jest.mock('expo-speech', () => ({ speak: jest.fn(), stop: jest.fn(async () => {}), maxSpeechInputLength: 4000 }));
+
 jest.mock('expo-secure-store', () => {
   const store = new Map();
   return {

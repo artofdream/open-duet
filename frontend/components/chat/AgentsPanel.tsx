@@ -54,6 +54,7 @@ import { AgentEditorFooter } from "./agents/AgentEditorFooter";
 import { ConnectedAppsSection } from "./agents/ConnectedAppsSection";
 import { ShadowResultsPanel } from "./agents/ShadowResultsPanel";
 import { WorkerLabelsPanel } from "./agents/WorkerLabelsPanel";
+import { TicketsPanel } from "./agents/TicketsPanel";
 import { HistoryLearningPanel, LessonsPanel } from "./agents/HistoryLearningPanel";
 import { filterAgents, shouldShowAgentSearch, unavailableEnginesInUse } from "./agents/agent-list";
 import { draftSignature } from "./agents/draft-state";
@@ -77,6 +78,7 @@ type Draft = {
   workspace_path: string;
   approval_mode: ApprovalMode;
   memory_enabled: boolean;
+  coding_tools: boolean;
   fallback_provider: string | null;
   fallback_model: string | null;
   // A named Claude account id; null is the default account (owner only).
@@ -120,6 +122,7 @@ const EMPTY: Draft = {
   workspace_path: "",
   approval_mode: "ask",
   memory_enabled: true,
+  coding_tools: false,
   fallback_provider: null,
   fallback_model: null,
   claude_account: null,
@@ -149,6 +152,7 @@ function toDraft(agent: Agent): Draft {
     workspace_path: agent.workspace_path ?? "",
     approval_mode: !approvalModesForProvider(agent.provider).some((mode) => mode.value === agent.approval_mode) ? "ask" : agent.approval_mode,
     memory_enabled: agent.memory_enabled ?? true,
+    coding_tools: agent.coding_tools ?? false,
     fallback_provider: agent.fallback_provider ?? null,
     fallback_model: agent.fallback_model ?? null,
     claude_account: agent.claude_account ?? null,
@@ -192,6 +196,7 @@ function toInput(draft: Draft, admin = false): AgentInput {
     input.tool_scope = draft.tool_scope;
     input.outbound_policy = draft.outbound_policy;
     input.check_work = draft.check_work;
+    input.coding_tools = draft.coding_tools;
   }
   if (draft.id === null && draft.starter_notes.trim()) input.starter_notes = draft.starter_notes;
   if (draft.id !== null) {
@@ -508,6 +513,7 @@ export function AgentsPanel({
       title: template.role,
       description: template.description,
       instructions: template.instructions,
+      coding_tools: template.coding_tools ?? false,
       starter_notes: template.starter_notes ?? "",
     };
     setDraft(onConnectedEngine(templateDraft, engines));
@@ -1245,6 +1251,7 @@ export function AgentsPanel({
                           setOriginalDraft((current) => current ? { ...current, connector_shares } : current);
                         }}
                       />
+                      <TicketsPanel agentId={draft.id} connectorScopes={draft.connector_scopes} isSupportWorker={agents.find((a) => a.id === draft.id)?.is_support_worker === true} />
                       <WorkerLabelsPanel agentId={draft.id} connectorScopes={draft.connector_scopes} />
                       <HistoryLearningPanel agentId={draft.id} connectorScopes={draft.connector_scopes} />
                       <LessonsPanel agentId={draft.id} connectorScopes={draft.connector_scopes} />
@@ -1274,6 +1281,17 @@ export function AgentsPanel({
                       />
                       Use notes: load this agent&apos;s MEMORY.md into each conversation
                     </label>
+                    {admin && (
+                      <label className="flex cursor-pointer items-center gap-2 rounded-md border border-line p-3 text-sm text-ink touch:min-h-11">
+                        <input
+                          type="checkbox"
+                          checked={draft.coding_tools}
+                          disabled={busy}
+                          onChange={() => setDraft({ ...draft, coding_tools: !draft.coding_tools })}
+                        />
+                        Coding tools: web search, subagents, skills and a to-do list
+                      </label>
+                    )}
                   </TabPanel>
 
                   <TabPanel value="advanced" className="space-y-4">

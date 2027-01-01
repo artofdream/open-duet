@@ -85,6 +85,7 @@ export function Composer({
   onUpdateCitation,
   onRemoveCitation,
   onNavigateCitation,
+  onOpenMeetings,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -140,6 +141,7 @@ export function Composer({
   onUpdateCitation?: (id: string, next: CitationAttachment) => void;
   onRemoveCitation?: (id: string) => void;
   onNavigateCitation?: (citation: CitationAttachment) => boolean;
+  onOpenMeetings?: () => void;
 }) {
   const t = useT();
   const box = useRef<HTMLTextAreaElement>(null);
@@ -717,6 +719,18 @@ export function Composer({
             </div>
 
             <div className="flex items-center gap-2">
+              {onOpenMeetings && (
+                <Tooltip content="Open Google Meet notes" description="Join a meeting or review its transcript and notes.">
+                  <button
+                    type="button"
+                    onClick={onOpenMeetings}
+                    aria-label="Open Google Meet notes"
+                    className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition-colors duration-(--dur-fast) hover:bg-hover hover:text-ink touch:size-10"
+                  >
+                    <VideoIcon size={18} aria-hidden="true" />
+                  </button>
+                </Tooltip>
+              )}
               {recording ? (
                 <div className="flex items-center gap-2 rounded-full border border-danger/40 bg-danger/10 px-3 py-1 text-xs font-medium text-danger animate-pulse">
                   <span className="size-2 rounded-full bg-danger animate-ping" />

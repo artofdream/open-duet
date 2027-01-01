@@ -11,12 +11,12 @@ fills the new-agent form from a template and the person creates the agent.
 (see app/templates/suggest.py). It is read-only and creates nothing.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.routers.agents import get_runtime
+from app.routers.agents import _restricted, get_runtime
 from app.services import worker_suggestions, workspace_connections
 from app.services.local_access_policy import require_local_access
 from app.services.thread_runtime import ThreadRuntime
@@ -70,6 +70,7 @@ class TemplateResponse(BaseModel):
     suggested_apps: list[str]
     # The one connected app that fits this role best (a Composio app key), or None.
     primary_app: str | None
+    coding_tools: bool
     setup_depth: str
     setup_text: str | None
 
@@ -111,6 +112,7 @@ def _response(template: catalog.Template, ready: frozenset[str]) -> TemplateResp
         suggested_tools=list(template.suggested_tools),
         suggested_apps=list(template.suggested_apps),
         primary_app=template.primary_app,
+        coding_tools=template.coding_tools,
         setup_depth=template.setup_depth,
         setup_text=template.setup_text,
     )
@@ -144,11 +146,12 @@ class HireResponse(BaseModel):
 
 
 @router.post("/hire", response_model=HireResponse, status_code=201)
-async def hire_workers(payload: HireRequest, rt: ThreadRuntime = Depends(get_runtime)):
+async def hire_workers(payload: HireRequest, request: Request, rt: ThreadRuntime = Depends(get_runtime)):
     """Add the chosen workers together, or none of them. A failure names the worker
     it happened on (`worker` in the error detail) and leaves nothing behind."""
     try:
-        hired = await hire.hire(rt, payload.template_ids, provider=payload.provider, model=payload.model)
+        hired = await hire.hire(rt, payload.template_ids, provider=payload.provider, model=payload.model,
+                                  allow_coding_tools=not _restricted(request))
     except hire.HireError as exc:
         detail = {"error_code": exc.code, "message": exc.message}
         if exc.worker is not None:

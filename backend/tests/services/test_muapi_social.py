@@ -196,3 +196,13 @@ def test_the_card_text_says_the_price_is_listed_and_falls_back_to_the_default():
     api._listed["youtube"] = (0.0, 0.01)
     assert api.listed_price_note(7) == "listed price about $0.01"
     assert api.listed_price_note("x") == "listed price about $0.02"
+
+
+async def test_an_ai_generated_post_is_sent_marked_and_others_are_unchanged():
+    for value, sent in ((True, True), (False, None), (None, None)):
+        fake = Fake()
+        await fake.call_tool("muapi_social_schedule", args(**({} if value is None else {"ai_generated": value})))
+        body = next(c for c in fake.calls if c[2] == "publish")
+        assert f"'{api.AI_LABEL_FIELD}': True" in repr(body) if sent else api.AI_LABEL_FIELD not in repr(body)
+    with pytest.raises(api.MuapiError):
+        await Fake().call_tool("muapi_social_schedule", args(ai_generated="yes"))

@@ -59,7 +59,9 @@ export async function waitForWorkspace(
 
   let workspace = await readStatus(api, token);
   update(workspace);
-  if (workspace.availability === 'ready' || isBlocked(workspace.availability)) return workspace;
+  // A failed start is tried once more when the person asks (waking), as "Try again" does on the web.
+  const retry = options.wake && workspace.availability === 'error';
+  if (workspace.availability === 'ready' || (isBlocked(workspace.availability) && !retry)) return workspace;
   if (!isStarting(workspace.availability)) {
     // Asleep (or stopped): only an explicit wake changes that.
     if (!options.wake) return workspace;

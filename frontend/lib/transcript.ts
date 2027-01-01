@@ -6,7 +6,7 @@
 // preview that the stored assistant.message replaces.
 import type { ThreadEvent } from "./api";
 import type { RecalledNote, RecalledPassage } from "./memory";
-import { parseAppConnection, parseSettingRequest } from "./app-connection.ts";
+import { parseAppConnection, parseSettingRequest, type SettingName } from "./app-connection.ts";
 import type { NeedsYouRow } from "./needs-you";
 
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired" | "cancelled";
@@ -96,8 +96,9 @@ export type TranscriptItem =
   | { kind: "team_setup"; key: string; turnId: number | null; requestId: string; state: "pending" | "rejected" | "applied"; version?: number; plan?: TeamSetupPlan; undoAvailable: boolean; rows: { action: string; agentId: number; name: string; firstTask?: string; changes?: { field: string; before: unknown; after: unknown }[] }[] }
   | { kind: "skill_change"; key: string; turnId: number | null; requestId: string; name: string; action: string; description: string; previousDescription: string | null; warnings: string[]; note: string }
   | { kind: "routine_change"; key: string; turnId: number | null; requestId: string; routineId: number; name: string; action: string; paused: boolean; note: string }
-  | { kind: "setting_request"; key: string; turnId: number | null; requestId: string; setting: "history_learning"; reason: string; agentId: number; agentName: string }
-  | { kind: "app_connection"; key: string; turnId: number | null; requestId: string; app: string; state: "needs_key" | "needs_connection" | "needs_access" | "ready"; reason: string; agentId: number; agentName: string; another?: boolean }
+  | { kind: "sign_in"; key: string; turnId: number | null; requestId: string; site: string; host: string; place: "browser" | "computer" | "chrome"; reason: string; agentId: number; agentName: string }
+  | { kind: "setting_request"; key: string; turnId: number | null; requestId: string; setting: SettingName; reason: string; agentId: number; agentName: string; needs?: string[]; tools?: string[] }
+  | { kind: "app_connection"; key: string; turnId: number | null; requestId: string; app: string; state: "needs_key" | "needs_connection" | "needs_access" | "ready"; reason: string; agentId: number; agentName: string; another?: boolean; level?: "read" | "write" }
   | { kind: "agent_created"; key: string; turnId: number | null; agentId: number; name: string; title: string }
   | { kind: "user"; key: string; turnId: number | null; text: string; attachments: AttachmentRef[]; skills?: string[]; ts?: string; person?: string }
   | {
@@ -481,6 +482,16 @@ export function applyEvent(state: Transcript, event: ThreadEvent): Transcript {
       if (!request) return base;
       const previous = state.items.find((item): item is Extract<TranscriptItem, { kind: "setting_request" }> => item.kind === "setting_request" && item.requestId === request.requestId);
       const card = { kind: "setting_request" as const, key: previous?.key ?? key, turnId: previous?.turnId ?? id, ...request };
+      return { ...base, items: previous ? state.items.map(item => item === previous ? card : item) : [...state.items, card] };
+    }
+
+    case "signin.requested": {
+      const { request_id: requestId, site, host, place, reason, agent_id: agentId, agent_name: agentName } = data as Record<string, unknown>;
+      if (typeof requestId !== "string" || typeof site !== "string" || typeof host !== "string" || typeof agentId !== "number"
+        || (place !== "browser" && place !== "computer" && place !== "chrome")) return base;
+      const previous = state.items.find((item): item is Extract<TranscriptItem, { kind: "sign_in" }> => item.kind === "sign_in" && item.requestId === requestId);
+      const card = { kind: "sign_in" as const, key: previous?.key ?? key, turnId: previous?.turnId ?? id, requestId, site, host, place: place as "browser" | "computer" | "chrome",
+        reason: typeof reason === "string" ? reason : "", agentId, agentName: typeof agentName === "string" ? agentName : "" };
       return { ...base, items: previous ? state.items.map(item => item === previous ? card : item) : [...state.items, card] };
     }
 

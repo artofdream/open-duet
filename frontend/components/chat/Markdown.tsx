@@ -3,7 +3,8 @@
 import { createContext, Fragment, memo, useContext, useState, type ReactNode } from "react";
 import { copyToClipboard } from "@/lib/clipboard";
 import { api, ApiError } from "@/lib/api";
-import { isVideoPath, parseMarkdown, workspaceRelativePath, workspaceVideoPath, type Block, type Inline } from "@/lib/markdown";
+import { isVideoPath, parseMarkdown, remoteMediaKind, workspaceRelativePath, workspaceVideoPath, type Block, type Inline } from "@/lib/markdown";
+import { RemoteMediaPreview } from "./RemoteMediaPreview";
 import { WorkspaceVideo } from "./WorkspaceVideo";
 
 const WorkspaceDownloadContext = createContext<{ threadId: number | null; workspacePath: string | null }>({
@@ -79,18 +80,22 @@ function renderInline(nodes: Inline[]): ReactNode {
         return <em key={i}>{renderInline(node.children)}</em>;
       case "del":
         return <del key={i}>{renderInline(node.children)}</del>;
-      case "link":
+      case "link": {
+        const kind = remoteMediaKind(node.href);
         return (
-          <a
-            key={i}
-            href={node.href}
-            target="_blank"
-            rel="noopener noreferrer nofollow"
-            className="text-accent underline underline-offset-2 hover:opacity-80"
-          >
-            {renderInline(node.children)}
-          </a>
+          <Fragment key={i}>
+            <a
+              href={node.href}
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+              className="text-accent underline underline-offset-2 hover:opacity-80"
+            >
+              {renderInline(node.children)}
+            </a>
+            {kind !== null && <RemoteMediaPreview key={node.href} href={node.href} kind={kind} />}
+          </Fragment>
         );
+      }
       case "workspace-file":
         return (
           <WorkspaceFileDownload key={i} path={node.path}>

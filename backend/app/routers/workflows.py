@@ -1,9 +1,12 @@
 """Multi-step workflow endpoints with condition evaluation, branching, and approval checkpoints."""
+import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.routers.threads import get_runtime
+from app.db import tenant_schema
+from app.core.config import settings
 from app.schemas.workflow import (
     WorkflowApprovalDecisionRequest,
     WorkflowCreateRequest,
@@ -59,7 +62,7 @@ async def update_workflow(workflow_id: int, payload: WorkflowUpdateRequest, rt=D
 @router.delete("/{workflow_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_workflow(workflow_id: int, rt=Depends(get_runtime)):
     async with rt.session() as db:
-        deleted = await WorkflowService.delete_workflow(db, rt.owner_id, workflow_id)
+        deleted = await WorkflowService.delete_workflow(db, rt.owner_id, workflow_id, rt=rt)
         if not deleted:
             raise _error(404, "workflow_not_found", "Workflow not found")
         return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -123,7 +126,7 @@ async def resolve_approval(run_id: int, payload: WorkflowApprovalDecisionRequest
 async def cancel_run(run_id: int, rt=Depends(get_runtime)):
     async with rt.session() as db:
         try:
-            run = await WorkflowService.cancel_run(db, rt.owner_id, run_id)
+            run = await WorkflowService.cancel_run(db, rt.owner_id, run_id, rt=rt)
             return WorkflowRunResponse.model_validate(run)
         except ValueError as exc:
             raise _error(422, "workflow_cancel_failed", str(exc)) from None
@@ -147,16 +150,39 @@ async def run_single_step(
             raise _error(404, "step_run_failed", str(exc)) from None
 
 
+@router.post("/{workflow_id}/triggers/{step_id}/webhook-secret")
+async def rotate_workflow_webhook_secret(
+    workflow_id: int, step_id: str, request: Request, rt=Depends(get_runtime)
+):
+    async with rt.session() as db:
+        try:
+            _, secret = await WorkflowService.rotate_webhook_secret(db, rt.owner_id, workflow_id, step_id)
+        except ValueError as exc:
+            message = str(exc)
+            raise _error(404, "workflow_trigger_not_found", message) from None
+    base = str(request.base_url).rstrip("/")
+    tenant = tenant_schema.current_schema()
+    hook_path = f"/hooks/workflows/{workflow_id}"
+    if settings.TENANT_SCHEMAS_ENABLED and tenant and tenant.startswith("u_"):
+        hook_path = f"/hooks/t/{tenant[2:]}/workflows/{workflow_id}"
+    return Response(
+        content=json.dumps({
+            "url": f"{base}{hook_path}",
+            "secret": secret,
+        }),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.post("/{workflow_id}/trigger", response_model=WorkflowRunResponse, status_code=status.HTTP_201_CREATED)
 async def webhook_trigger(
     workflow_id: int, payload: dict[str, Any] | None = None, rt=Depends(get_runtime)
 ):
-    """External webhook trigger endpoint for executing a workflow."""
-    async with rt.session() as db:
-        try:
-            run = await WorkflowService.start_run(
-                db, rt.owner_id, workflow_id, input_data=payload or {}, trigger="webhook", rt=rt, background=True
-            )
-            return WorkflowRunResponse.model_validate(run)
-        except ValueError as exc:
-            raise _error(422, "webhook_trigger_failed", str(exc)) from None
+    """Legacy local endpoint retained so callers receive a clear signed-hook migration response."""
+    del workflow_id, payload, rt
+    raise _error(
+        status.HTTP_410_GONE,
+        "workflow_webhook_unavailable",
+        "Use the workflow's signed webhook URL under /hooks/workflows/{workflow_id}.",
+    )

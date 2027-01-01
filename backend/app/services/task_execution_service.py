@@ -476,8 +476,10 @@ def _local_run_values(
     error: str | None = None
     if output.timed_out:
         error = f"Timed out after {app_settings.get('LOCAL_TASK_TIMEOUT_SECONDS')} seconds"
-    elif output.output_truncated or normalizer.over_limit:
+    elif normalizer.over_limit:
         error = "Claude produced more output than allowed"
+    elif output.output_truncated:
+        error = "Claude stopped: its tool output passed the size limit for one run"
     elif final is None:
         if stderr:
             error = stderr

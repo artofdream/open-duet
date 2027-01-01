@@ -59,6 +59,9 @@ TOOLS_ARGS = [
     "--disable-slash-commands",
 ]
 
+# Added for an agent with "Coding tools" on. Skills need slash commands, so that switch is left out too.
+CODING_TOOL_NAMES = "WebSearch,WebFetch,Task,Agent,TodoWrite,TaskCreate,TaskGet,TaskList,TaskUpdate,Skill"
+
 # With a computer, the host's own tools are all off (`--tools ""`): the only
 # tools are the computer's, from one MCP server bound to the agent's machine,
 # and each call is asked about like any other.
@@ -78,15 +81,11 @@ _NOT_FOUND_DESKTOP = (
     "Claude CLI not found. Install Claude Code, or choose its executable in Settings, "
     "then choose Check again."
 )
-
-# stream-json repeats the answer (deltas, snapshots, final result) and adds
-# bookkeeping events, so the raw stream is allowed to be larger than the text
-# it carries. The text itself is capped separately, at LOCAL_MAX_OUTPUT_BYTES.
-RAW_STREAM_SIZE_FACTOR = 8
 # Binary results do not count as answer text, but the wire still has finite
 # limits so an unfinished or repeated image cannot exhaust the backend.
 MAX_STREAM_LINE_BYTES = 16 * 1024 * 1024
 MAX_RAW_STREAM_BYTES = 256 * 1024 * 1024
+MAX_STDERR_BYTES = 8 * 1024 * 1024
 
 
 def _stream_text_bytes(line: bytes) -> int:
@@ -418,7 +417,7 @@ def run_blocking(
             if not chunk:
                 return
             total += len(chunk)
-            if total > max_output_bytes:
+            if total > (max_output_bytes if fatal_on_overflow else min(max_output_bytes, MAX_STDERR_BYTES)):
                 if fatal_on_overflow:
                     state["truncated"] = True
                     _kill_tree(proc)
@@ -526,6 +525,8 @@ def build_args(
     computer=None,
     mcp_servers: dict | None = None,
     mcp_only: bool = False,
+    coding: bool = False,
+    replay: bool = False,
 ) -> list[str]:
     # The prompt goes in on stdin, never on the command line. `resume` continues
     # the conversation that already holds `session_id`; otherwise the CLI is
@@ -552,11 +553,18 @@ def build_args(
     tools_args[tools_args.index("--permission-mode") + 1] = cli_permission_mode(approval_mode)
     if computer is not None or mcp_only:
         tools_args[tools_args.index("--tools") + 1] = ""
+    elif coding:
+        tools_args[tools_args.index("--tools") + 1] = f"{TOOL_NAMES},{CODING_TOOL_NAMES}"
+        tools_args.remove("--disable-slash-commands")
     servers = dict(mcp_servers or {})
     if computer is not None:
         servers[COMPUTER_SERVER] = computer
     if servers:
         tools_args += ["--mcp-config", mcp_config(servers)]
+    if replay:
+        # Echoes each stdin message as a model call takes it in, so a message
+        # sent during the turn is not lost when the turn is about to end.
+        tools_args.append("--replay-user-messages")
     return [*common, "--output-format", "stream-json", *tools_args]
 
 
@@ -579,7 +587,7 @@ def computer_mcp_config(launch) -> str:
     return json.dumps({"mcpServers": {COMPUTER_SERVER: server}}, ensure_ascii=False)
 
 
-def user_message_line(prompt: str, images: list[dict] | None = None) -> str:
+def user_message_line(prompt: str, images: list[dict] | None = None, uuid: str | None = None) -> str:
     """The prompt as the one stream-json message a run starts with. With
     images, the content is a text block followed by one base64 image block per
     image (the Messages API content-block shape the CLI accepts on stdin)."""
@@ -596,10 +604,10 @@ def user_message_line(prompt: str, images: list[dict] | None = None) -> str:
             }
             for image in images
         ]
-    return json.dumps(
-        {"type": "user", "message": {"role": "user", "content": content}},
-        ensure_ascii=False,
-    )
+    message = {"type": "user", "message": {"role": "user", "content": content}}
+    if uuid:
+        message["uuid"] = uuid
+    return json.dumps(message, ensure_ascii=False)
 
 
 def _status_blocking() -> CliStatus:
@@ -662,6 +670,8 @@ def _run_blocking(
     images: list[dict] | None = None,
     mcp_only: bool = False,
     config_dir: Path | None = None,
+    coding: bool = False,
+    replay: bool = False,
 ) -> RunOutput:
     if workspace is not None:
         from app.services.workspaces import require_workspace
@@ -678,6 +688,10 @@ def _run_blocking(
         extra["model"] = model
     if system_prompt:
         extra["system_prompt"] = system_prompt
+    if coding:
+        extra["coding"] = True
+    if replay:
+        extra["replay"] = True
     if computer is not None:
         tools = True
         extra["computer"] = computer  # unset: build_args behaves as before
@@ -704,7 +718,8 @@ def _run_blocking(
         stdin_text=user_message_line(prompt, images) if tools or images else prompt,
         cwd=workspace_dir() if workspace is None else workspace,
         timeout_seconds=app_settings.get("LOCAL_TASK_TIMEOUT_SECONDS"),
-        max_output_bytes=app_settings.get("LOCAL_MAX_OUTPUT_BYTES") * RAW_STREAM_SIZE_FACTOR,
+        # The answer text is capped by the caller's normalizer, not here.
+        max_output_bytes=MAX_RAW_STREAM_BYTES,
         on_stdout_line=on_stdout_line,
         control=control,
         keep_stdin_open=tools if control is not None else None,
@@ -729,6 +744,8 @@ async def run_prompt(
     images: list[dict] | None = None,
     mcp_only: bool = False,
     config_dir: Path | None = None,
+    coding: bool = False,
+    replay: bool = False,
 ) -> RunOutput:
     """Chat-only by default. Passing a `RunControl` runs with tools on: the CLI
     then asks over stdin/stdout before each tool call, and the caller answers
@@ -754,4 +771,6 @@ async def run_prompt(
         images,
         mcp_only,
         config_dir,
+        coding,
+        replay,
     )

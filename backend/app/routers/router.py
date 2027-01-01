@@ -8,12 +8,16 @@ from app.routers.providers import router as providers_router
 from app.routers.agents import router as agents_router
 from app.routers.shadow import router as shadow_router
 from app.routers.worker_labels import router as worker_labels_router
+from app.routers.support_tickets import router as support_tickets_router
+from app.routers.knowledge_base import router as knowledge_base_router
 from app.routers.check_backs import router as check_backs_router
 from app.routers.saved_apps import router as saved_apps_router
 from app.routers.page_rpc import router as page_rpc_router
 from app.routers.history_learning import router as history_learning_router
 from app.routers.agent_skills import router as agent_skills_router
+from app.routers.agent_workflows import router as agent_workflows_router
 from app.routers.threads import router as threads_router
+from app.routers.meetings import router as meetings_router
 from app.routers.settings import router as settings_router
 from app.routers.decisions import router as decisions_router
 from app.routers.approval_rules import router as approval_rules_router
@@ -38,6 +42,7 @@ from app.routers.workspace_backup import router as workspace_backup_router
 from app.routers.environment import router as environment_router
 from app.routers.images import router as images_router
 from app.routers.speech import router as speech_router
+from app.routers.push import router as push_router
 from app.routers.usage import router as usage_router
 from app.routers.history_export import router as history_export_router
 from app.routers.profile import router as profile_router
@@ -55,6 +60,7 @@ def health():
 
 
 router.include_router(auth_router)
+router.include_router(push_router)
 router.include_router(people_join_router)
 router.include_router(people_router)
 router.include_router(sandbox_router)
@@ -67,12 +73,16 @@ router.include_router(providers_router)
 router.include_router(agents_router)
 router.include_router(shadow_router)
 router.include_router(worker_labels_router)
+router.include_router(support_tickets_router)
+router.include_router(knowledge_base_router)
 router.include_router(saved_apps_router)
 router.include_router(check_backs_router)
 router.include_router(page_rpc_router)
 router.include_router(history_learning_router)
 router.include_router(agent_skills_router)
+router.include_router(agent_workflows_router)
 router.include_router(threads_router)
+router.include_router(meetings_router)
 router.include_router(settings_router)
 router.include_router(decisions_router)
 router.include_router(approval_rules_router)
@@ -147,6 +157,8 @@ from app.routers.chrome import router as chrome_router
 from app.routers.mcp import router as mcp_router
 from app.routers.mcp_oauth import router as mcp_oauth_router
 router.include_router(onboarding_router)
+from app.routers.phone_access import router as phone_access_router
+router.include_router(phone_access_router)
 router.include_router(engine_install_router)
 router.include_router(desktop_account_router)
 router.include_router(workflows_router)
